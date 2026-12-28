@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>S Domino's Ordering — Live Store Delivery</title>
+  <meta name="description" content="Real-time Domino's India ordering with live pincode & coordinate resolution, automatic store menu & pricing sync, wallet UPI QR, live rider tracking, Profile bulk orders, and support chat." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='6' fill='%23E11D2E'/%3E%3Cpath d='M5 12H19' stroke='%23fff' stroke-width='2'/%3E%3Ccircle cx='9' cy='7.8' r='1.7' fill='%23fff'/%3E%3Ccircle cx='15' cy='7.8' r='1.7' fill='%23fff'/%3E%3Ccircle cx='12' cy='16.2' r='1.9' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ==================== STICKY TOP HEADER ==================== -->
+  <header class="hdr" id="hdr">
+    <div class="hdr-inner">
+      <button class="brand" id="brandBtn" type="button" aria-label="S Domino's Ordering Home">
+        <span class="brand-tile" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="20" height="20" rx="6" fill="#E11D2E"/>
+            <path d="M5 12H19" stroke="#fff" stroke-width="2"/>
+            <circle cx="9" cy="7.8" r="1.7" fill="#fff"/>
+            <circle cx="15" cy="7.8" r="1.7" fill="#fff"/>
+            <circle cx="12" cy="16.2" r="1.9" fill="#fff"/>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <strong>S Domino's Ordering</strong>
+          <small>Real-Time Store Delivery</small>
+        </span>
+      </button>
+
+      <button class="loc-trigger" id="locationPill" type="button">
+        <span class="loc-pin" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+        </span>
+        <span class="loc-copy">
+          <strong id="headerStoreName">Choose Delivery Location</strong>
+          <small id="headerStoreMeta">Enter pincode, landmark, or GPS</small>
+        </span>
+        <span class="loc-chev" aria-hidden="true">▾</span>
+      </button>
+
+      <nav class="desk-nav" aria-label="Primary navigation">
+        <button class="nav-pill active" data-view="menu" id="tabMenu" type="button">Order</button>
+        <button class="nav-pill" data-view="wallet" id="tabWallet" type="button">Wallet</button>
+        <button class="nav-pill" data-view="orders" id="tabOrders" type="button">Track</button>
+        <button class="nav-pill" data-view="profile" id="tabProfile" type="button">Profile</button>
+        <button class="nav-pill" data-view="support" id="tabSupport" type="button">Support</button>
+        <button class="nav-pill nav-admin hidden" data-view="admin" id="tabAdmin" type="button">Admin</button>
+      </nav>
+
+      <div class="hdr-actions">
+        <span class="conn-dot-pill warn hidden" id="globalConnBadge">OFFLINE</span>
+        <button class="cart-trigger" id="openCartBtn" type="button" disabled>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6"/></svg>
+          <span class="cart-count" id="cartCountLabel">0</span>
+        </button>
+        <button class="auth-trigger" id="authBtn" type="button">Sign in</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- ==================== VIEW: ORDER MENU ==================== -->
+    <section class="view active" id="viewMenu">
+      <div class="hero">
+        <div class="hero-left">
+          <div class="hero-eyebrow"><span class="pulse-dot" id="heroDot"></span><span id="heroEyebrowText">Live Domino's Store &amp; Pincode Resolver</span></div>
+          <h1>Fresh from your nearest Domino's, priced in real time.</h1>
+          <p class="hero-sub">Enter any 6-digit Indian pincode, search a landmark, or tap GPS. We resolve exact coordinates and pull the store's live menu, pricing, and stock automatically.</p>
+
+          <div class="resolver-card">
+            <div class="ac-wrap">
+              <div class="resolver-row">
+                <svg class="search-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="heroLocationInput" type="text" autocomplete="off" placeholder="Pincode (110001) or landmark..." />
+                <button class="btn btn-primary" id="heroResolveBtn" type="button">Check Store</button>
+              </div>
+              <div class="ac-menu hidden" id="heroAutoMenu"></div>
+            </div>
+            <div class="resolver-foot">
+              <button class="btn-link" id="useGpsBtn" type="button">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+                Use current GPS location
+              </button>
+              <span class="geo-tag hidden" id="heroGeoReadout"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-right">
+          <div class="hero-photo-frame">
+            <img src="/images/combo-feast.jpg" alt="Freshly baked pizza combo" />
+            <div class="hero-glass">
+              <div>
+                <small id="heroEtaLabel">Live Store Sync</small>
+                <strong id="heroStoreBadge">Ready for your location</strong>
+              </div>
+              <span class="glass-badge">INR ₹</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Store Sync Telemetry Bar -->
+      <div class="sync-bar" id="syncBar">
+        <div class="sync-bar-l">
+          <span class="status-led warn" id="syncLed"></span>
+          <div>
+            <strong id="syncStoreTitle">Waiting for your delivery location</strong>
+            <small id="syncStoreDetail">Live pincode &amp; coordinate resolution powered by India Post, OpenStreetMap &amp; Open-Meteo.</small>
+          </div>
+        </div>
+        <span class="sync-chip warn" id="syncChip">Enter location</span>
+      </div>
+
+      <!-- Compact Capability Strip (purely informational, zero mock items) -->
+      <div class="trust-strip" id="trustStrip">
+        <div class="trust-item">
+          <span class="trust-ico red" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+          </span>
+          <div>
+            <strong>Exact Pincode &amp; GPS Lookup</strong>
+            <small>Checks real store serviceability, removes out-of-stock items automatically, and syncs live prices.</small>
+          </div>
+        </div>
+        <div class="trust-item">
+          <span class="trust-ico cobalt" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+          </span>
+          <div>
+            <strong>Wallet &amp; Instant UPI QR</strong>
+            <small>Top up any amount via UPI QR or pay directly per order with screenshot / UTR verification.</small>
+          </div>
+        </div>
+        <div class="trust-item">
+          <span class="trust-ico emerald" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          </span>
+          <div>
+            <strong>Live Order &amp; Rider Tracking</strong>
+            <small>Track every milestone, rider phone number, live map link, and Profile bulk bundles in real time.</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Connection Stepper Card (ZERO fake menu items!) -->
+      <div class="surface setup-card hidden" id="liveConnectState">
+        <div class="setup-head">
+          <span class="setup-badge warn" id="liveStateBadge">CONNECTION REQUIRED</span>
+          <h2 id="liveStateTitle">Domino's Live Connection Blocked</h2>
+          <p id="liveStateMsg" class="muted"></p>
+          <div class="coord-chip hidden" id="liveStateGeoChip"></div>
+        </div>
+        <div class="setup-steps">
+          <div class="s-step">
+            <span class="s-num">1</span>
+            <div>
+              <strong>Connect Indian Egress</strong>
+              <small>Run on an Indian server/PC (no proxy) or paste an Indian HTTP/HTTPS proxy in Admin → Proxy &amp; MCP.</small>
+            </div>
+          </div>
+          <div class="s-step">
+            <span class="s-num">2</span>
+            <div>
+              <strong>Verify Real SMS OTP</strong>
+              <small>Enter a 10-digit Indian mobile number in Admin → Sessions &amp; Live OTP and verify the 6-digit SMS code.</small>
+            </div>
+          </div>
+          <div class="s-step">
+            <span class="s-num">3</span>
+            <div>
+              <strong>Auto-Sync Live Menu</strong>
+              <small>Stores, prices, stock, and captured product images sync straight into this grid automatically.</small>
+            </div>
+          </div>
+        </div>
+        <div class="btn-row center-row mt-20">
+          <button class="btn btn-primary" id="liveStateRetryBtn" type="button">Retry Live Check</button>
+          <button class="btn btn-dark hidden" id="liveStateAdminBtn" type="button">Open Proxy &amp; OTP Setup</button>
+        </div>
+        <div class="optin-box hidden mt-16" id="quickProxyOptInBox">
+          <div class="row-between">
+            <strong>Test with Indian Proxy IP (Opt-In)</strong>
+            <span class="pill-tag" id="quickEgressPill">Exit IP: checking...</span>
+          </div>
+          <div class="inline-row mt-8" style="flex-wrap:wrap">
+            <input id="quickProxyUrlInput" type="text" placeholder="http://user:pass@indian-ip:port" style="flex:1;min-width:220px" />
+            <button class="btn btn-cobalt btn-sm" id="quickProxyApplyBtn" type="button">Apply IP &amp; Test Live</button>
+            <button class="btn btn-outline btn-sm" id="quickProxyDirectBtn" type="button">Use Direct IP</button>
+          </div>
+          <div class="mono-box mt-8 hidden" id="quickProxyResult"></div>
+        </div>
+      </div>
+
+      <!-- Unserviceable Location Card -->
+      <div class="surface empty-card hidden" id="unserviceableBox">
+        <div class="empty-icon red">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
+        </div>
+        <h3>Domino's doesn't deliver to <span id="unserviceableQueryLabel">this area</span></h3>
+        <p class="muted">Try another nearby landmark or 6-digit pincode to find a store delivering near you.</p>
+        <div class="retry-row mt-16">
+          <input id="unservRetryInput" type="text" placeholder="Enter another pincode or landmark" />
+          <button class="btn btn-primary" id="unservRetryBtn" type="button">Check Area</button>
+        </div>
+      </div>
+
+      <!-- Menu Controls & Grid -->
+      <div class="filter-rail hidden" id="menuFilterBar">
+        <div class="cat-scroll" id="categoryPills"></div>
+        <div class="filter-end">
+          <button class="toggle-chip" id="vegOnlyBtn" type="button"><span class="veg-mini"></span>Veg Only</button>
+          <input class="menu-search" id="menuSearchInput" type="search" placeholder="Filter menu..." />
+        </div>
+      </div>
+      <div class="menu-grid" id="menuGrid"></div>
+    </section>
+
+    <!-- ==================== VIEW: WALLET & UPI QR ==================== -->
+    <section class="view" id="viewWallet">
+      <div class="view-head">
+        <div>
+          <h2>Wallet &amp; UPI QR</h2>
+          <p class="muted">Instant balance for single or bulk orders. Generate a UPI QR for any amount and submit your UTR or proof screenshot.</p>
+        </div>
+      </div>
+
+      <div class="two-pane-wallet">
+        <div class="stack-col">
+          <div class="wallet-black-card">
+            <div class="wbc-top">
+              <span class="wbc-label">Available Balance</span>
+              <span class="wbc-chip">INR</span>
+            </div>
+            <div class="wbc-amount" id="walletBalanceValue">₹0.00</div>
+            <div class="wbc-foot">
+              <span id="walletUpiId">UPI not configured</span>
+              <button class="wbc-copy" id="copyUpiBtn" type="button">Copy UPI</button>
+            </div>
+          </div>
+
+          <div class="surface">
+            <h3>Add Funds via UPI QR</h3>
+            <div class="amt-pills mt-12">
+              <button class="amt-pill" data-amt="250" type="button">₹250</button>
+              <button class="amt-pill" data-amt="500" type="button">₹500</button>
+              <button class="amt-pill" data-amt="1000" type="button">₹1,000</button>
+              <button class="amt-pill" data-amt="2500" type="button">₹2,500</button>
+              <button class="amt-pill" data-amt="5000" type="button">₹5,000</button>
+            </div>
+            <div class="inline-row mt-12">
+              <input id="depositAmountInput" type="number" min="10" max="100000" value="500" placeholder="Amount (₹)" />
+              <button class="btn btn-primary" id="generateWalletQrBtn" type="button">Generate QR</button>
+            </div>
+
+            <div class="qr-stage hidden mt-16" id="walletQrBox">
+              <img id="walletQrImage" alt="UPI QR Code" />
+              <strong id="walletQrAmountLabel">Pay ₹500.00</strong>
+              <small class="muted" id="walletQrPayeeLabel"></small>
+              <a class="btn btn-outline btn-sm" id="walletUpiDeepLink" href="#">Open in UPI App</a>
+              <form id="walletProofForm" class="stack-form full-w mt-12">
+                <label>UTR / Reference ID
+                  <input id="depositUtrInput" type="text" placeholder="12-digit UPI UTR" />
+                </label>
+                <label>Payment Screenshot (optional)
+                  <input id="depositProofInput" type="file" accept="image/*" />
+                </label>
+                <button class="btn btn-cobalt btn-block" type="submit">Submit Deposit for Approval</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack-col">
+          <div class="surface">
+            <h3>Deposit Requests</h3>
+            <div class="tbl-wrap mt-12">
+              <table class="tbl">
+                <thead><tr><th>Date</th><th>Amount</th><th>UTR</th><th>Type</th><th>Status</th></tr></thead>
+                <tbody id="walletRequestsBody"><tr><td colspan="5" class="muted">Sign in to view your deposit requests.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="surface">
+            <h3>Transaction Ledger</h3>
+            <div class="tbl-wrap mt-12">
+              <table class="tbl">
+                <thead><tr><th>Date</th><th>Type</th><th>Note</th><th>Amount</th><th>Balance</th></tr></thead>
+                <tbody id="walletLedgerBody"><tr><td colspan="5" class="muted">Sign in to view your transaction history.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW: TRACK ORDERS ==================== -->
+    <section class="view" id="viewOrders">
+      <div class="view-head">
+        <div>
+          <h2>Orders &amp; Live Tracking</h2>
+          <p class="muted">Follow every order from confirmation to doorstep delivery, including rider phone numbers and cancellations.</p>
+        </div>
+        <button class="btn btn-outline btn-sm" id="refreshOrdersBtn" type="button">Refresh</button>
+      </div>
+      <div class="orders-list" id="userOrdersList"></div>
+    </section>
+
+    <!-- ==================== VIEW: PROFILE & BULK ORDER ==================== -->
+    <section class="view" id="viewProfile">
+      <div class="view-head">
+        <div>
+          <h2>My Profile</h2>
+          <p class="muted">Save your delivery address, receiver contact, or place an optional bulk party order.</p>
+        </div>
+      </div>
+
+      <div class="two-col-eq">
+        <div class="surface">
+          <div class="prof-head">
+            <span class="prof-avatar" id="profileAvatar">S</span>
+            <div>
+              <h3 id="profileDisplayName">Your Account</h3>
+              <small class="muted" id="profileEmailLabel">Sign in with Google to save details.</small>
+            </div>
+          </div>
+          <form id="profileForm" class="stack-form mt-16">
+            <label>Full Name<input id="profName" type="text" placeholder="Your name" /></label>
+            <div class="two-col-gap">
+              <label>Flat / House No<input id="profHouse" type="text" placeholder="e.g. 12B" /></label>
+              <label>Floor / Tower<input id="profFloor" type="text" placeholder="e.g. 3rd Floor" /></label>
+            </div>
+            <label>Area / Street<input id="profStreet" type="text" placeholder="Street or locality" /></label>
+            <label>Landmark<input id="profLandmark" type="text" placeholder="Nearby landmark" /></label>
+            <div class="two-col-gap">
+              <label>City<input id="profCity" type="text" placeholder="City" /></label>
+              <label>Pincode<input id="profPincode" type="text" placeholder="6-digit pincode" /></label>
+            </div>
+            <label>Receiver Phone<input id="profPhone" type="text" placeholder="10-digit mobile number" /></label>
+            <button class="btn btn-primary" type="submit">Save Profile &amp; Address</button>
+          </form>
+        </div>
+
+        <div class="surface">
+          <div class="row-between">
+            <div>
+              <h3>Bulk Order Option</h3>
+              <small class="muted">Order multiple combos or party bundles in a single checkout.</small>
+            </div>
+            <span class="pill-tag cobalt">Optional</span>
+          </div>
+          <hr class="sep" />
+          <div class="stack-form">
+            <label>Select Combo / Item
+              <select id="bulkItemSelect"><option value="">Connect a live store location first</option></select>
+            </label>
+            <div class="two-col-gap">
+              <label>Size / Variant
+                <select id="bulkSizeSelect"><option value="">Select item first</option></select>
+              </label>
+              <label>Bundle Count (2–25)
+                <input id="bulkQtyInput" type="number" min="2" max="25" value="10" />
+              </label>
+            </div>
+            <div class="estimate-panel" id="bulkEstimateBox">Select your delivery location on the Order tab to load live bulk pricing.</div>
+            <button class="btn btn-cobalt" id="openBulkCheckoutBtn" type="button">Proceed to Bulk Checkout</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW: SUPPORT ==================== -->
+    <section class="view" id="viewSupport">
+      <div class="view-head">
+        <div>
+          <h2>Help &amp; Support</h2>
+          <p class="muted">Message our desk with order questions or attach screenshots.</p>
+        </div>
+        <span class="sync-chip" id="supportLimitBadge">6 msgs/min · 8 imgs/hr</span>
+      </div>
+
+      <div class="support-layout">
+        <div class="surface faq-panel">
+          <h3>Quick Answers</h3>
+          <details open>
+            <summary>How are prices and availability checked?</summary>
+            <p>Once you enter a pincode, landmark, or GPS location, we query the nearest Domino's store directly and hide any out-of-stock items automatically.</p>
+          </details>
+          <details>
+            <summary>Where is the Bulk Order option?</summary>
+            <p>Open <strong>Profile</strong> and use the <strong>Bulk Order Option</strong> card to order 2–25 meal bundles at once.</p>
+          </details>
+          <details>
+            <summary>When will I see my rider's phone number?</summary>
+            <p>As soon as Domino's assigns a delivery partner, their name, phone number, ETA, and map link appear live under <strong>Track</strong>.</p>
+          </details>
+          <details>
+            <summary>What if an order is cancelled?</summary>
+            <p>The cancellation reason displays on your order card, and approved refunds credit back to your Wallet.</p>
+          </details>
+        </div>
+
+        <div class="surface chat-shell">
+          <div class="chat-top">
+            <div>
+              <strong>Support Chat</strong>
+              <small class="muted" id="supportThreadTitle">Start a thread or pick an existing conversation</small>
+            </div>
+            <button class="btn btn-outline btn-sm" id="newThreadBtn" type="button">+ New</button>
+          </div>
+          <div class="thread-chips" id="userThreadsRow"></div>
+          <div class="chat-log" id="userChatMessages"></div>
+          <div class="muted small hidden" id="userChatImgPreview"></div>
+          <form class="chat-bar" id="userChatForm">
+            <input id="userChatImage" type="file" accept="image/*" hidden />
+            <button class="btn btn-outline btn-icon" id="userAttachImgBtn" type="button" title="Attach image">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+            </button>
+            <input id="userChatInput" type="text" placeholder="Type your message..." />
+            <button class="btn btn-primary" type="submit">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW: ADMIN OPS CONSOLE ==================== -->
+    <section class="view" id="viewAdmin">
+      <div class="admin-shell">
+        <aside class="admin-side">
+          <div class="aside-head">
+            <strong>Ops Console</strong>
+            <small>S Domino's Ordering</small>
+          </div>
+          <nav class="aside-nav" id="adminSubnav">
+            <button class="aside-btn active" data-atab="health" type="button">Overview &amp; Health</button>
+            <button class="aside-btn" data-atab="accounts" type="button">Sessions &amp; Live OTP</button>
+            <button class="aside-btn" data-atab="orders" type="button">Orders &amp; Dispatch</button>
+            <button class="aside-btn" data-atab="connections" type="button">Proxy &amp; MCP Lab</button>
+            <button class="aside-btn" data-atab="promos" type="button">Hidden Promos</button>
+            <button class="aside-btn" data-atab="giftcards" type="button">Gift Cards</button>
+            <button class="aside-btn" data-atab="wallets" type="button">Wallet &amp; QR</button>
+            <button class="aside-btn" data-atab="support" type="button">Support Inbox</button>
+          </nav>
+          <button class="btn btn-outline btn-sm full-w mt-16" id="adminRefreshAllBtn" type="button">Refresh All Data</button>
+        </aside>
+
+        <div class="admin-main">
+          <!-- Admin: Overview & Health -->
+          <div class="atab-pane active" id="atabHealth">
+            <div class="kpi-grid" id="adminKpiRow"></div>
+            <div class="surface mt-16">
+              <div class="row-between">
+                <div>
+                  <h3>Live System Health &amp; Speed Diagnostics</h3>
+                  <small class="muted">Real-time memory, session pool, queue depth, Direct vs Proxy speed, and Domino's MCP status.</small>
+                </div>
+                <button class="btn btn-primary btn-sm" id="runHealthCheckBtn" type="button">Run Health Check</button>
+              </div>
+              <div class="health-banner mt-12" id="healthOverallBanner">Loading health diagnostics...</div>
+              <div class="health-grid mt-16" id="healthChecksGrid"></div>
+            </div>
+          </div>
+
+          <!-- Admin: Sessions & 6-Box Live OTP Studio -->
+          <div class="atab-pane" id="atabAccounts">
+            <div class="surface otp-studio">
+              <div class="row-between">
+                <div>
+                  <h3>Live Domino's SMS OTP Studio</h3>
+                  <small class="muted">Step 1: Enter a 10-digit Indian mobile number and send the real Domino's SMS OTP. Step 2: Enter the 6-digit SMS code to verify and save the session.</small>
+                </div>
+                <span class="pill-tag" id="otpProxyStatusPill">Checking proxy...</span>
+              </div>
+
+              <form id="otpOnboardSendForm" class="otp-form mt-16">
+                <label>Indian Mobile Number
+                  <div class="phone-input-group">
+                    <span class="cc-prefix">+91</span>
+                    <input id="otpOnbPhone" type="tel" maxlength="14" placeholder="9876543210" required />
+                  </div>
+                </label>
+                <label>Category
+                  <select id="otpOnbCategory">
+                    <option value="fresh">Fresh</option>
+                    <option value="used">Used</option>
+                    <option value="old">Old</option>
+                  </select>
+                </label>
+                <label>Label
+                  <input id="otpOnbLabel" type="text" placeholder="Optional label" />
+                </label>
+                <label>Daily Cap
+                  <input id="otpOnbCap" type="number" min="1" max="50" value="5" />
+                </label>
+                <button class="btn btn-primary" id="otpOnbSendBtn" type="submit">Send Real SMS OTP</button>
+              </form>
+
+              <!-- Step 2: 6-Box OTP Code Input -->
+              <div class="otp-step2 hidden mt-16" id="otpOnbVerifyDrawer">
+                <div class="row-between">
+                  <div>
+                    <strong>Enter 6-digit Domino's SMS OTP sent to <code id="otpOnbTargetPhone">—</code></strong>
+                    <small class="muted" id="otpOnbHint"></small>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" id="otpOnbCancelBtn" type="button">Cancel</button>
+                </div>
+                <form id="otpOnbVerifyForm" class="otp-boxes-form mt-12">
+                  <input type="hidden" id="otpOnbAccountId" />
+                  <div class="otp-boxes" id="onboardOtpBoxes">
+                    <input class="otp-box" type="text" inputmode="numeric" maxlength="1" aria-label="Digit 1" />
+                    <input class="otp-box" type="text" inputmode="numeric" maxlength="1" aria-label="Digit 2" />
+                    <input class="otp-box" type="text" inputmode="numeric" maxlength="1" aria-label="Digit 3" />
+                    <input class="otp-box" type="text" inputmode="numeric" maxlength="1" aria-label="Digit 4" />
+                    <input class="otp-box" type="text" inputmode="numeric" maxlength="1" aria-label="Digit 5" />
+                    <input class="otp-box" type="text" inputmode="numeric" maxlength="1" aria-label="Digit 6" />
+                  </div>
+                  <button class="btn btn-emerald" type="submit">Verify &amp; Save Session</button>
+                </form>
+              </div>
+
+              <!-- Live OTP Trace Box -->
+              <div class="trace-box hidden mt-12" id="otpLiveTraceBox">
+                <span id="otpLiveTraceText"></span>
+                <button class="btn btn-dark btn-sm hidden" id="otpFixProxyBtn" type="button">Configure Indian Proxy →</button>
+              </div>
+            </div>
+
+            <div class="surface mt-16">
+              <div class="row-between">
+                <h3>Active Session Pool</h3>
+                <div class="btn-row">
+                  <button class="btn btn-outline btn-sm" id="closeIdleSessionsBtn" type="button">Close Idle Sessions</button>
+                  <button class="btn btn-cobalt btn-sm" id="checkAllSessionsBtn" type="button">Check All Sessions</button>
+                </div>
+              </div>
+              <div class="tbl-wrap mt-12">
+                <table class="tbl">
+                  <thead><tr><th>Label</th><th>Phone</th><th>Cat</th><th>Token</th><th>Status</th><th>Today</th><th>Actions</th></tr></thead>
+                  <tbody id="adminAccountsBody"><tr><td colspan="7" class="muted">No real sessions saved yet. Send an OTP above to add one.</td></tr></tbody>
+                </table>
+              </div>
+              <details class="mt-12">
+                <summary class="sum-link">Or import an existing Domino's sessionToken manually</summary>
+                <form id="adminAddAccountForm" class="grid-5 mt-12">
+                  <input id="accLabel" type="text" placeholder="Label" />
+                  <input id="accPhone" type="text" placeholder="10-digit mobile" required />
+                  <select id="accCategory"><option value="fresh">Fresh</option><option value="used">Used</option><option value="old">Old</option></select>
+                  <input id="accCap" type="number" value="5" min="1" max="50" />
+                  <input id="accToken" type="text" placeholder="sessionToken" />
+                  <button class="btn btn-outline" type="submit">Save Token</button>
+                </form>
+              </details>
+            </div>
+          </div>
+
+          <!-- Admin: Orders & Dispatch -->
+          <div class="atab-pane" id="atabOrders">
+            <div class="orders-list" id="adminOrdersList"></div>
+          </div>
+
+          <!-- Admin: Proxy & MCP Lab -->
+          <div class="atab-pane" id="atabConnections">
+            <div class="two-col-eq">
+              <div class="surface">
+                <h3>Proxy, Speed &amp; Rate Limits</h3>
+                <form id="adminSettingsForm" class="stack-form mt-12">
+                  <label>Domino's MCP Endpoint<input id="cfgMcpEndpoint" type="url" /></label>
+                  <label>Indian HTTP/HTTPS Proxy URL<input id="cfgProxyUrl" type="text" placeholder="http://user:pass@in-proxy:8080" /></label>
+                  <div class="two-col-gap">
+                    <label class="check-line"><input id="cfgProxyEnabled" type="checkbox" /> Enable Proxy</label>
+                    <label class="check-line"><input id="cfgSplitItems" type="checkbox" /> Auto-split per combo/item</label>
+                  </div>
+                  <div class="two-col-gap">
+                    <label>Session Strategy
+                      <select id="cfgSessionStrategy">
+                        <option value="least_used">Least Used First</option>
+                        <option value="round_robin">Round Robin</option>
+                        <option value="category_priority">Fresh → Used → Old</option>
+                      </select>
+                    </label>
+                    <label>Bulk Concurrency (1–10)<input id="cfgBulkConc" type="number" min="1" max="10" /></label>
+                    <label>User req/min<input id="cfgUserRpm" type="number" /></label>
+                    <label>Global req/min<input id="cfgGlobalRpm" /></label>
+                    <label>Daily Req Cap<input id="cfgDailyReqs" type="number" /></label>
+                    <label>Daily MB Cap<input id="cfgDailyMB" type="number" /></label>
+                    <label>Bulk Delay (ms)<input id="cfgBulkDelay" type="number" /></label>
+                    <label>Support msgs/min<input id="cfgSupMsgs" type="number" /></label>
+                  </div>
+                  <hr class="sep" />
+                  <h4>Web REST Adapters</h4>
+                  <label>Gift Card Balance URL<input id="cfgGcBalUrl" type="text" /></label>
+                  <label>Gift Card Apply URL<input id="cfgGcApplyUrl" type="text" placeholder="Paste endpoint from sanitized HAR" /></label>
+                  <label>Web Logout URL<input id="cfgLogoutUrl" type="text" placeholder="Optional logout endpoint" /></label>
+                  <div class="btn-row">
+                    <button class="btn btn-primary" type="submit">Save Settings</button>
+                    <button class="btn btn-cobalt" id="probeMcpBtn" type="button">Test Live MCP</button>
+                  </div>
+                </form>
+                <div class="mono-box mt-12" id="probeResultBox">Click "Test Live MCP" to check real connectivity.</div>
+              </div>
+
+              <div class="stack-col">
+                <div class="surface">
+                  <h3>Official 16 Domino's MCP Tools</h3>
+                  <div class="stack-form mt-12">
+                    <div class="two-col-gap">
+                      <select id="runnerToolSelect"></select>
+                      <select id="runnerAccountSelect"></select>
+                    </div>
+                    <textarea id="runnerArgsInput" rows="3" spellcheck="false">{}</textarea>
+                    <button class="btn btn-dark btn-sm" id="runMcpToolBtn" type="button">Run Tool</button>
+                    <pre class="console-out" id="runnerOutput">Ready...</pre>
+                  </div>
+                </div>
+                <div class="surface">
+                  <h3>Captured Product Image Upload</h3>
+                  <form id="adminUploadImgForm" class="inline-row mt-12">
+                    <input id="imgSkuInput" type="text" placeholder="SKU ID" required style="max-width:140px" />
+                    <input id="imgFileInput" type="file" accept="image/*" required />
+                    <button class="btn btn-outline btn-sm" type="submit">Upload</button>
+                  </form>
+                  <hr class="sep" />
+                  <h4>Import Live Menu Snapshot (JSON)</h4>
+                  <textarea id="importMenuJson" rows="3" class="mt-8" placeholder='{"storeInfo":{"storeId":"...","name":"..."},"rawProducts":[]}'></textarea>
+                  <button class="btn btn-outline btn-sm mt-8" id="importMenuBtn" type="button">Import &amp; Cache Images</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface mt-16">
+              <h3>Store Sync &amp; Out-of-Stock Audit</h3>
+              <div id="adminMenuAuditBox" class="muted small mt-8">No stores synced yet.</div>
+            </div>
+            <div class="surface mt-16">
+              <h3>Recent Proxy &amp; MCP Logs</h3>
+              <div class="tbl-wrap mt-12">
+                <table class="tbl">
+                  <thead><tr><th>Time</th><th>User</th><th>Endpoint</th><th>Status</th><th>Size</th><th>Latency</th><th>Route</th><th>Note</th></tr></thead>
+                  <tbody id="adminProxyLogsBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Admin: Hidden Promos -->
+          <div class="atab-pane" id="atabPromos">
+            <div class="surface">
+              <div class="row-between"><h3>Hidden Promo Rules</h3><span class="pill-tag dark">Admin Only</span></div>
+              <form id="adminAddPromoForm" class="grid-4 mt-12">
+                <input id="prmCode" type="text" placeholder="Code" required />
+                <input id="prmDesc" type="text" placeholder="Note" />
+                <select id="prmCat"><option value="fresh">Fresh</option><option value="used">Used</option><option value="old">Old</option><option value="all">All</option></select>
+                <input id="prmMinCart" type="number" value="299" placeholder="Min ₹" />
+                <select id="prmType"><option value="flat">Flat ₹</option><option value="percent">% Off</option></select>
+                <input id="prmVal" type="number" value="100" placeholder="Value" />
+                <input id="prmMax" type="number" value="150" placeholder="Cap ₹" />
+                <input id="prmUses" type="number" value="200" placeholder="Max Uses" />
+                <button class="btn btn-primary" type="submit">Add Rule</button>
+              </form>
+              <div class="tbl-wrap mt-16">
+                <table class="tbl">
+                  <thead><tr><th>Code</th><th>Category</th><th>Min</th><th>Discount</th><th>Used</th><th>Status</th><th></th></tr></thead>
+                  <tbody id="adminPromosBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Admin: Gift Cards -->
+          <div class="atab-pane" id="atabGiftcards">
+            <div class="surface">
+              <h3>Gift Card Vault</h3>
+              <form id="adminAddGcForm" class="grid-5 mt-12">
+                <input id="gcCode" type="text" placeholder="Card / Voucher Number" required />
+                <input id="gcPin" type="password" placeholder="PIN" />
+                <input id="gcVal" type="number" value="500" min="1" placeholder="Value ₹" required />
+                <input id="gcExp" type="date" value="2027-12-31" />
+                <button class="btn btn-primary" type="submit">Add Card</button>
+              </form>
+              <div class="tbl-wrap mt-16">
+                <table class="tbl">
+                  <thead><tr><th>Card</th><th>PIN</th><th>Balance</th><th>Status</th><th>Order</th><th>Expiry</th><th></th></tr></thead>
+                  <tbody id="adminGcBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Admin: Wallet & QR -->
+          <div class="atab-pane" id="atabWallets">
+            <div class="surface">
+              <h3>Merchant UPI QR Settings</h3>
+              <form id="adminUpiForm" class="inline-row mt-12">
+                <input id="adminUpiIdInput" type="text" placeholder="yourname@upi" />
+                <input id="adminUpiNameInput" type="text" placeholder="Payee Name" />
+                <button class="btn btn-primary" type="submit">Save UPI</button>
+              </form>
+            </div>
+            <div class="surface mt-16">
+              <h3>Payment &amp; Deposit Approvals</h3>
+              <div class="tbl-wrap mt-12">
+                <table class="tbl">
+                  <thead><tr><th>User</th><th>Type</th><th>Amount</th><th>UTR / Proof</th><th>Status</th><th>Action</th></tr></thead>
+                  <tbody id="adminWalletReqBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="surface mt-16">
+              <h3>Users &amp; Balances</h3>
+              <div class="tbl-wrap mt-12">
+                <table class="tbl">
+                  <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Balance</th><th>Adjust</th></tr></thead>
+                  <tbody id="adminUsersBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Admin: Support Inbox -->
+          <div class="atab-pane" id="atabSupport">
+            <div class="support-layout">
+              <div class="surface">
+                <h3>Threads</h3>
+                <div class="threads-col mt-12" id="adminThreadsList"></div>
+              </div>
+              <div class="surface chat-shell">
+                <div class="chat-top">
+                  <strong id="adminActiveThreadTitle">Select a thread</strong>
+                  <button class="btn btn-outline btn-sm" id="adminResolveThreadBtn" type="button">Resolve</button>
+                </div>
+                <div class="chat-log" id="adminChatMessages"></div>
+                <form class="chat-bar" id="adminChatForm">
+                  <input id="adminChatImage" type="file" accept="image/*" hidden />
+                  <button class="btn btn-outline btn-icon" id="adminAttachImgBtn" type="button">Img</button>
+                  <input id="adminChatInput" type="text" placeholder="Reply..." />
+                  <button class="btn btn-primary" type="submit">Send</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MOBILE BOTTOM NAV ==================== -->
+  <nav class="mob-nav" aria-label="Mobile navigation">
+    <button class="mob-btn active" data-view="menu" type="button">Order</button>
+    <button class="mob-btn" data-view="wallet" type="button">Wallet</button>
+    <button class="mob-btn" data-view="orders" type="button">Track</button>
+    <button class="mob-btn" data-view="profile" type="button">Profile</button>
+    <button class="mob-btn" data-view="support" type="button">Support</button>
+    <button class="mob-btn mob-admin hidden" data-view="admin" type="button">Admin</button>
+  </nav>
+
+  <!-- ==================== MODALS ==================== -->
+  <div class="modal-bg hidden" id="customizeModal">
+    <div class="modal">
+      <div class="modal-hd"><h3 id="custItemName">Customize</h3><button class="x-btn" data-close="customizeModal" type="button">&times;</button></div>
+      <div class="modal-bd">
+        <img class="cust-photo" id="custItemImg" alt="" />
+        <p class="muted mt-8" id="custItemDesc"></p>
+        <label class="mt-12">Size<select id="custSizeSelect"></select></label>
+        <label class="mt-12">Crust<select id="custCrustSelect"></select></label>
+        <label class="mt-12">Quantity<input id="custQtyInput" type="number" min="1" max="20" value="1" /></label>
+      </div>
+      <div class="modal-ft"><strong id="custComputedPrice">₹0</strong><button class="btn btn-primary" id="custAddBtn" type="button">Add to Cart</button></div>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="checkoutModal">
+    <div class="modal modal-lg">
+      <div class="modal-hd"><h3 id="checkoutModalTitle">Your Order</h3><button class="x-btn" data-close="checkoutModal" type="button">&times;</button></div>
+      <div class="modal-bd checkout-split">
+        <div>
+          <div class="row-between"><h4 id="checkoutItemsHeading">Items</h4><button class="btn btn-ghost btn-sm hidden" id="clearBulkDraftBtn" type="button">Use Cart</button></div>
+          <div class="stack-col mt-12" id="checkoutSlotsContainer"></div>
+        </div>
+        <div>
+          <h4>Delivery Address</h4>
+          <div class="two-col-gap mt-8">
+            <input id="addrHouse" type="text" placeholder="Flat / House No *" />
+            <input id="addrFloor" type="text" placeholder="Floor / Tower" />
+          </div>
+          <input id="addrStreet" type="text" class="mt-8" placeholder="Area / Street" />
+          <input id="addrLandmark" type="text" class="mt-8" placeholder="Landmark *" />
+          <div class="two-col-gap mt-8">
+            <input id="addrCity" type="text" placeholder="City *" />
+            <input id="addrPincode" type="text" placeholder="Pincode *" />
+          </div>
+          <div class="two-col-gap mt-8">
+            <select id="addrType"><option value="Home">Home</option><option value="Work">Work</option><option value="Hostel">Hostel</option><option value="Other">Other</option></select>
+            <input id="addrInstructions" type="text" placeholder="Delivery notes" />
+          </div>
+          <h4 class="mt-16">Receiver</h4>
+          <label class="check-line mt-8"><input id="recSomeoneElse" type="checkbox" /> Ordering for someone else</label>
+          <div class="two-col-gap mt-8">
+            <input id="recName" type="text" placeholder="Receiver Name *" />
+            <input id="recPhone" type="text" placeholder="10-digit Mobile *" />
+          </div>
+          <input id="recAltPhone" type="text" class="mt-8" placeholder="Alternate phone (optional)" />
+          <h4 class="mt-16">Payment</h4>
+          <div class="pay-stack mt-8">
+            <label class="pay-tile"><input type="radio" name="payMethod" value="qr_direct" checked /><div><strong>Pay via UPI QR</strong><small class="muted">Processed right after confirmation</small></div></label>
+            <label class="pay-tile"><input type="radio" name="payMethod" value="wallet" /><div><strong>Pay from Wallet</strong><small class="muted" id="checkoutWalletLabel">Balance: ₹0.00</small></div></label>
+          </div>
+          <div class="bill-box mt-16">
+            <div><span>Subtotal</span><strong id="billSubtotal">₹0.00</strong></div>
+            <div><span>GST (5%)</span><strong id="billTaxes">₹0.00</strong></div>
+            <div class="bill-grand"><span>Total</span><strong id="billTotal">₹0.00</strong></div>
+          </div>
+          <button class="btn btn-primary btn-block mt-12" id="placeOrderSubmitBtn" type="button">Place Order</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="orderQrModal">
+    <div class="modal">
+      <div class="modal-hd"><h3>Complete Payment</h3><button class="x-btn" data-close="orderQrModal" type="button">&times;</button></div>
+      <div class="modal-bd center-col">
+        <strong id="orderQrCodeLabel">Order</strong>
+        <img class="qr-lg" id="orderQrImg" alt="UPI QR" />
+        <div class="wbc-amount dark" id="orderQrAmount">₹0.00</div>
+        <small class="muted" id="orderQrPayee"></small>
+        <form id="orderProofForm" class="stack-form full-w mt-12">
+          <input type="hidden" id="orderProofOrderId" />
+          <label>UTR / Reference<input id="orderProofUtr" type="text" placeholder="12-digit UPI UTR" /></label>
+          <label>Screenshot (optional)<input id="orderProofFile" type="file" accept="image/*" /></label>
+          <button class="btn btn-primary btn-block" type="submit">I Have Paid — Submit</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="authModal">
+    <div class="modal">
+      <div class="modal-hd"><h3>Sign in with Google</h3><button class="x-btn" data-close="authModal" type="button">&times;</button></div>
+      <form id="customGoogleLoginForm" class="modal-bd stack-form">
+        <p class="muted small">Enter your Google account email to access Wallet, Orders, Profile Bulk Orders, and Admin tools.</p>
+        <label>Google Email<input id="loginEmailInput" type="email" placeholder="you@gmail.com" required /></label>
+        <label>Full Name<input id="loginNameInput" type="text" placeholder="Your Name" /></label>
+        <button class="btn btn-primary" type="submit">Continue</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="locationModal">
+    <div class="modal">
+      <div class="modal-hd"><h3>Delivery Location</h3><button class="x-btn" data-close="locationModal" type="button">&times;</button></div>
+      <div class="modal-bd">
+        <div class="ac-wrap">
+          <div class="inline-row">
+            <input id="modalLocInput" type="text" autocomplete="off" placeholder="6-digit pincode or landmark" />
+            <button class="btn btn-primary" id="modalResolveBtn" type="button">Check</button>
+          </div>
+          <div class="ac-menu hidden" id="modalAutoMenu"></div>
+        </div>
+        <button class="btn btn-outline btn-block mt-12" id="modalGpsBtn" type="button">Use Current GPS Coordinates</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="otpVerifyModal">
+    <div class="modal">
+      <div class="modal-hd"><h3>Verify 6-Digit SMS OTP</h3><button class="x-btn" data-close="otpVerifyModal" type="button">&times;</button></div>
+      <form id="otpVerifyModalForm" class="modal-bd stack-form">
+        <input type="hidden" id="otpModalAccId" />
+        <p class="muted small">Enter the 6-digit Domino's SMS code sent to <code id="otpModalPhone">—</code>.</p>
+        <input id="otpModalCode" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required style="letter-spacing:0.3em;text-align:center;font-size:20px;font-weight:700" />
+        <button class="btn btn-emerald" type="submit">Verify &amp; Save Session</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="cancelOrderModal">
+    <div class="modal">
+      <div class="modal-hd"><h3>Cancel &amp; Refund</h3><button class="x-btn" data-close="cancelOrderModal" type="button">&times;</button></div>
+      <form id="cancelOrderForm" class="modal-bd stack-form">
+        <input type="hidden" id="cancelOrderId" />
+        <label>Reason<input id="cancelReasonInput" type="text" value="Cancelled by Domino's store" required /></label>
+        <label class="check-line"><input id="cancelRefundCheck" type="checkbox" checked /> Refund to customer wallet</label>
+        <button class="btn btn-danger" type="submit">Confirm Cancellation</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-bg hidden" id="walletAdjustModal">
+    <div class="modal">
+      <div class="modal-hd"><h3>Adjust Wallet</h3><button class="x-btn" data-close="walletAdjustModal" type="button">&times;</button></div>
+      <form id="walletAdjustForm" class="modal-bd stack-form">
+        <input type="hidden" id="walAdjUserId" />
+        <p class="muted small" id="walAdjUserLabel">—</p>
+        <label>Amount (+ credit / - debit)<input id="walAdjAmount" type="number" step="0.01" required /></label>
+        <label>Note<input id="walAdjNote" type="text" value="Admin adjustment" /></label>
+        <button class="btn btn-primary" type="submit">Apply</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="toasts" id="toastStack"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

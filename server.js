@@ -1,0 +1,1415 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import multer from 'multer';
+import QRCode from 'qrcode';
+import { store, uid, UPLOAD_DIR } from './server/store.js';
+import {
+  proxiedFetch,
+  isAllowedImageUrl,
+  checkSupportRateLimit,
+  getRateLimitSnapshot,
+  maskProxyUrl,
+  resetProxyAgent
+} from './server/proxy.js';
+import { searchIndiaPlaces, reverseGeocodeIndia } from './server/geocoder.js';
+import {
+  probeConnection,
+  getLastProbeResult,
+  callDominosTool,
+  resolveStoreLive,
+  syncLiveMenuForStore,
+  normalizeIndianMobile,
+  captureAndCacheMenuImages,
+  CATALOG_IMG_DIR,
+  closeMcpTransportSession,
+  getAutoSyncStatus,
+  startMenuAutoSyncScheduler,
+  runGiftCardAdapter,
+  runLogoutAdapter,
+  MCP_TOOLS_SPEC
+} from './server/dominosClient.js';
+import {
+  engineEvents,
+  dispatchOrderBatch,
+  pauseBatch,
+  retryLeg,
+  syncLiveOrderTracking,
+  isBatchActive,
+  getEngineTelemetry,
+  closeIdleAccountSessions
+} from './server/bulkEngine.js';
+import { normalizeLiveMcpMenu } from './server/catalog.js';
+
+const app = express();
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.HOST || '0.0.0.0';
+const SIGN_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+app.use(express.json({ limit: '4mb' }));
+app.use(express.static(path.resolve(process.cwd(), 'public')));
+app.use('/uploads', express.static(UPLOAD_DIR));
+app.use('/catalog-images', express.static(CATALOG_IMG_DIR));
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '.png').toLowerCase().replace(/[^.a-z0-9]/g, '') || '.png';
+    cb(null, `${Date.now()}_${crypto.randomBytes(5).toString('hex')}${ext}`);
+  }
+});
+const upload = multer({
+  storage,
+  limits: { fileSize: 4 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ok = /^image\/(png|jpe?g|webp|gif)$/i.test(file.mimetype);
+    cb(ok ? null : new Error('Only PNG, JPEG, WebP, or GIF images are allowed.'), ok);
+  }
+});
+
+function signUserToken(userId) {
+  const payload = Buffer.from(JSON.stringify({ uid: userId, iat: Date.now() })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SIGN_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyUserToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [payload, sig] = token.split('.');
+  const expected = crypto.createHmac('sha256', SIGN_SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return store.state.users.find((u) => u.id === data.uid) || null;
+  } catch {
+    return null;
+  }
+}
+
+function getAuthUser(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) {
+    const u = verifyUserToken(auth.slice(7).trim());
+    if (u) return u;
+  }
+  const cookie = req.headers.cookie || '';
+  const match = cookie.match(/(?:^|;\s*)sdo_session=([^;]+)/);
+  if (match) return verifyUserToken(decodeURIComponent(match[1]));
+  if (req.query?.token) return verifyUserToken(String(req.query.token));
+  return null;
+}
+
+function isUserAdmin(user) {
+  if (!user) return false;
+  return user.role === 'admin' || (store.state.settings.adminEmails || []).includes(user.email.toLowerCase());
+}
+
+function requireAuth(req, res, next) {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Please sign in with Google to continue.' });
+  req.user = user;
+  next();
+}
+
+function requireAdmin(req, res, next) {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Sign in required.' });
+  if (!isUserAdmin(user)) return res.status(403).json({ error: 'Admin access required.' });
+  req.user = user;
+  next();
+}
+
+function buildUpiUri(amount, note = "S Domino's Ordering") {
+  const { upiId, upiName } = store.state.settings;
+  if (!upiId) throw new Error('Merchant UPI ID is not configured yet. Admin must set it in Admin Panel → Wallet & QR.');
+  const params = new URLSearchParams({
+    pa: upiId,
+    pn: upiName || "S Domino's Ordering",
+    am: Number(amount).toFixed(2),
+    cu: 'INR',
+    tn: String(note).slice(0, 60)
+  });
+  return `upi://pay?${params.toString()}`;
+}
+
+async function generateQrDataUrl(amount, note) {
+  const uri = buildUpiUri(amount, note);
+  const qrDataUrl = await QRCode.toDataURL(uri, {
+    width: 260,
+    margin: 2,
+    color: { dark: '#0B1E36', light: '#FFFFFF' }
+  });
+  return { uri, qrDataUrl, upiId: store.state.settings.upiId, upiName: store.state.settings.upiName };
+}
+
+function computeOrderTotals(rawItems, menuData) {
+  const menuMap = new Map((menuData?.items || []).map((i) => [i.skuId, i]));
+  const normalized = [];
+  let subtotal = 0;
+
+  for (const line of rawItems) {
+    const qty = Math.max(1, Math.min(20, Number(line.quantity || 1)));
+    const catalogItem = menuMap.get(line.skuId);
+    if (!catalogItem) {
+      throw new Error(`Item "${line.name || line.skuId}" is not available in the live store menu.`);
+    }
+    const sizeObj = (catalogItem.sizes || []).find((s) => String(s.sizeId) === String(line.sizeId)) || catalogItem.sizes[0];
+    const crustObj = (catalogItem.crusts || []).find((c) => (typeof c === 'string' ? c : c.name) === line.crust) || catalogItem.crusts?.[0] || null;
+    const crustName = typeof crustObj === 'string' ? crustObj : crustObj?.name || '';
+    const crustPrice = typeof crustObj === 'object' ? Number(crustObj?.price || 0) : 0;
+    const unitPrice = Math.round((Number(sizeObj.price) + crustPrice) * 100) / 100;
+    const lineTotal = Math.round(unitPrice * qty * 100) / 100;
+    subtotal += lineTotal;
+    normalized.push({
+      skuId: catalogItem.skuId,
+      name: catalogItem.name,
+      menuType: catalogItem.menuType,
+      sizeId: sizeObj.sizeId,
+      sizeName: sizeObj.name,
+      crust: crustName,
+      quantity: qty,
+      unitPrice,
+      lineTotal,
+      image: catalogItem.image
+    });
+  }
+
+  subtotal = Math.round(subtotal * 100) / 100;
+  const taxes = Math.round(subtotal * 0.05 * 100) / 100;
+  const payableTotal = Math.round((subtotal + taxes) * 100) / 100;
+  return { items: normalized, subtotal, taxes, payableTotal };
+}
+
+// ---------- Health & SSE ----------
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    proxyEnabled: Boolean(store.state.settings.proxyEnabled && store.state.settings.proxyUrl),
+    activeSessions: store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length,
+    firebaseConfigured: fs.existsSync(path.resolve(process.cwd(), 'firebase-applet-config.json')),
+    rateLimit: getRateLimitSnapshot(),
+    lastProbe: getLastProbeResult(),
+    autoSync: getAutoSyncStatus()
+  });
+});
+
+const sseClients = new Set();
+engineEvents.on('event', (evt) => {
+  const payload = `data: ${JSON.stringify(evt)}\n\n`;
+  for (const client of sseClients) {
+    if (client.isAdmin || !evt.userId || evt.userId === client.userId) {
+      try { client.res.write(payload); } catch { sseClients.delete(client); }
+    }
+  }
+});
+
+app.get('/api/stream', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).end();
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`data: ${JSON.stringify({ type: 'connected', at: new Date().toISOString() })}\n\n`);
+  const entry = { res, userId: user.id, isAdmin: isUserAdmin(user) };
+  sseClients.add(entry);
+  const keepalive = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { clearInterval(keepalive); sseClients.delete(entry); }
+  }, 25_000);
+  req.on('close', () => { clearInterval(keepalive); sseClients.delete(entry); });
+});
+
+// ---------- SSRF-Safe Image Proxy ----------
+app.get('/api/image-proxy', async (req, res) => {
+  const rawUrl = String(req.query.url || '');
+  if (!isAllowedImageUrl(rawUrl)) return res.status(400).json({ error: 'Image domain not allowed.' });
+  const user = getAuthUser(req);
+  try {
+    const resp = await proxiedFetch(rawUrl, { method: 'GET' }, {
+      userId: user?.id || req.ip || 'anon',
+      endpoint: 'image-proxy',
+      timeoutMs: 10_000
+    });
+    const ct = resp.headers.get('content-type') || '';
+    if (!resp.ok || !ct.startsWith('image/') || resp.buffer.byteLength > 5 * 1024 * 1024) {
+      return res.status(502).end();
+    }
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Cache-Control', 'public, max-age=600');
+    res.send(resp.buffer);
+  } catch {
+    res.status(502).end();
+  }
+});
+
+// ---------- Auth ----------
+app.get('/api/auth/session', (req, res) => {
+  const user = getAuthUser(req);
+  if (!user) return res.json({ user: null, rateLimit: getRateLimitSnapshot() });
+  res.json({ user: { ...user, isAdmin: isUserAdmin(user) }, rateLimit: getRateLimitSnapshot(user.id) });
+});
+
+app.post('/api/auth/google-login', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const name = String(req.body?.name || '').trim() || (email.split('@')[0] || 'User').replace(/[._]/g, ' ');
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Valid Google email is required.' });
+  }
+  let user = store.state.users.find((u) => u.email.toLowerCase() === email);
+  const adminMatch = (store.state.settings.adminEmails || []).map((e) => e.toLowerCase()).includes(email);
+  if (!user) {
+    user = {
+      id: uid('usr'),
+      email,
+      name,
+      picture: String(req.body?.picture || ''),
+      role: adminMatch ? 'admin' : 'user',
+      walletBalance: 0,
+      createdAt: new Date().toISOString()
+    };
+    store.state.users.push(user);
+    store.save();
+  } else if (adminMatch && user.role !== 'admin') {
+    user.role = 'admin';
+    store.save();
+  }
+  const token = signUserToken(user.id);
+  res.setHeader('Set-Cookie', `sdo_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
+  res.json({ token, user: { ...user, isAdmin: isUserAdmin(user) }, rateLimit: getRateLimitSnapshot(user.id) });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.setHeader('Set-Cookie', 'sdo_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+
+// ---------- REAL Geocoding & Coordinate Search (OpenStreetMap Nominatim India) ----------
+app.get('/api/location/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) return res.json({ places: [] });
+  try {
+    const places = await searchIndiaPlaces(q, 6);
+    res.json({ places });
+  } catch (err) {
+    res.status(502).json({ error: err.message, places: [] });
+  }
+});
+
+app.get('/api/location/reverse', async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return res.status(400).json({ error: 'Valid lat & lng required.' });
+  }
+  try {
+    const place = await reverseGeocodeIndia(lat, lng);
+    res.json({ place });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// ---------- LIVE Domino's Store & Menu Resolution (ZERO MOCK FALLBACK) ----------
+app.post('/api/location/resolve', async (req, res) => {
+  const user = getAuthUser(req);
+  try {
+    const { searchQuery, lat, lng, placeId, forceRefresh } = req.body || {};
+    const resolved = await resolveStoreLive({ searchQuery, lat, lng, placeId }, user?.id || 'guest');
+
+    if (!resolved.store?.deliverable) {
+      return res.json({
+        connected: true,
+        source: 'live_mcp',
+        geo: resolved.geo,
+        store: resolved.store,
+        menu: { source: 'live_mcp', store: resolved.store, items: [], removedUnavailable: [], categories: [], syncedAt: new Date().toISOString() },
+        rateLimit: getRateLimitSnapshot(user?.id)
+      });
+    }
+
+    const menu = await syncLiveMenuForStore(resolved.store, {
+      forceRefresh: Boolean(forceRefresh),
+      userId: user?.id || 'guest'
+    });
+    res.json({
+      connected: true,
+      source: 'live_mcp',
+      geo: resolved.geo,
+      store: resolved.store,
+      menu,
+      rateLimit: getRateLimitSnapshot(user?.id)
+    });
+  } catch (err) {
+    // Return REAL geocoded coordinates/address alongside the exact honest upstream error (ZERO fake store/menu data).
+    const status = err.code === 'LOCATION_NOT_FOUND' ? 404 : err.code === 'LOCATION_REQUIRED' ? 400 : err.status || 502;
+    res.status(status).json({
+      connected: false,
+      error: err.message,
+      code: err.code || 'UPSTREAM_ERROR',
+      geo: err.geo || null,
+      rateLimit: getRateLimitSnapshot(user?.id)
+    });
+  }
+});
+
+app.get('/api/menu', async (req, res) => {
+  const user = getAuthUser(req);
+  const storeId = String(req.query.storeId || '').trim();
+  if (!storeId) return res.status(400).json({ error: 'storeId is required.' });
+  const cached = store.state.menuCache[storeId];
+  if (!cached) {
+    return res.status(404).json({ error: 'No live menu cached for this store yet. Resolve a location with an active Domino\'s connection first.' });
+  }
+  if (req.query.refresh === '1') {
+    try {
+      const fresh = await syncLiveMenuForStore(cached.store, { forceRefresh: true, userId: user?.id || 'guest' });
+      return res.json({ source: 'live_mcp', store: cached.store, menu: fresh, rateLimit: getRateLimitSnapshot(user?.id) });
+    } catch (err) {
+      return res.status(err.status || 502).json({ error: err.message, code: err.code || 'SYNC_FAILED' });
+    }
+  }
+  res.json({ source: cached.source, store: cached.store, menu: cached, rateLimit: getRateLimitSnapshot(user?.id) });
+});
+
+// ---------- User Profile ----------
+app.get('/api/profile', requireAuth, (req, res) => {
+  res.json({
+    user: { ...req.user, isAdmin: isUserAdmin(req.user) },
+    savedAddress: req.user.savedAddress || null,
+    savedReceiver: req.user.savedReceiver || null
+  });
+});
+
+app.put('/api/profile', requireAuth, (req, res) => {
+  const { name, savedAddress, savedReceiver } = req.body || {};
+  if (name) req.user.name = String(name).trim().slice(0, 80);
+  if (savedAddress && typeof savedAddress === 'object') {
+    req.user.savedAddress = {
+      houseNo: String(savedAddress.houseNo || '').trim().slice(0, 120),
+      floorTower: String(savedAddress.floorTower || '').trim().slice(0, 80),
+      street: String(savedAddress.street || '').trim().slice(0, 140),
+      landmark: String(savedAddress.landmark || '').trim().slice(0, 140),
+      city: String(savedAddress.city || '').trim().slice(0, 80),
+      pincode: String(savedAddress.pincode || '').trim().slice(0, 12),
+      addressType: String(savedAddress.addressType || 'Home').slice(0, 24),
+      instructions: String(savedAddress.instructions || '').trim().slice(0, 200)
+    };
+  }
+  if (savedReceiver && typeof savedReceiver === 'object') {
+    req.user.savedReceiver = {
+      name: String(savedReceiver.name || '').trim().slice(0, 80),
+      phone: String(savedReceiver.phone || '').trim().slice(0, 20)
+    };
+  }
+  store.save();
+  res.json({ ok: true, user: { ...req.user, isAdmin: isUserAdmin(req.user) } });
+});
+
+// ---------- Wallet & Direct UPI QR ----------
+app.get('/api/wallet', requireAuth, (req, res) => {
+  res.json({
+    balance: req.user.walletBalance,
+    upiId: store.state.settings.upiId,
+    upiName: store.state.settings.upiName,
+    requests: store.state.walletRequests.filter((r) => r.userId === req.user.id).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
+    ledger: store.state.walletLedger.filter((l) => l.userId === req.user.id).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+  });
+});
+
+app.post('/api/wallet/qr', requireAuth, async (req, res) => {
+  const amount = Math.round(Number(req.body?.amount || 0) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 10 || amount > 100000) {
+    return res.status(400).json({ error: 'Enter an amount between Rs 10 and Rs 1,00,000.' });
+  }
+  try {
+    const qr = await generateQrDataUrl(amount, req.body?.orderId ? `Order ${req.body.orderId}` : `Wallet Topup ${req.user.name}`);
+    res.json({ amount, purpose: req.body?.purpose || 'wallet_deposit', orderId: req.body?.orderId || null, ...qr });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/wallet/deposit', requireAuth, upload.single('proof'), (req, res) => {
+  const amount = Math.round(Number(req.body?.amount || 0) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 10 || amount > 100000) {
+    return res.status(400).json({ error: 'Deposit amount must be between Rs 10 and Rs 1,00,000.' });
+  }
+  const utr = String(req.body?.utr || '').trim().slice(0, 64);
+  if (!utr && !req.file) {
+    return res.status(400).json({ error: 'Provide a UPI UTR reference number or payment screenshot.' });
+  }
+  const record = {
+    id: uid('wr'),
+    userId: req.user.id,
+    userEmail: req.user.email,
+    userName: req.user.name,
+    amount,
+    purpose: 'wallet_deposit',
+    orderId: null,
+    utr,
+    proofUrl: req.file ? `/uploads/${req.file.filename}` : null,
+    status: 'pending',
+    adminNote: '',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  store.state.walletRequests.unshift(record);
+  store.save();
+  engineEvents.emit('event', { type: 'wallet_request', userId: req.user.id, requestId: record.id });
+  res.json({ ok: true, request: record });
+});
+
+// ---------- Orders (Uses ONLY real live cached store menu) ----------
+app.post('/api/orders', requireAuth, async (req, res) => {
+  try {
+    const { storeId, address, receiver, paymentMethod, legsInput } = req.body || {};
+    if (!address?.houseNo || !address?.landmark || !address?.city || !address?.pincode) {
+      return res.status(400).json({ error: 'Complete delivery address is required (house no, landmark, city, pincode).' });
+    }
+    if (!receiver?.name || !/^\+?\d[\d\s-]{7,14}$/.test(String(receiver?.phone || '').trim())) {
+      return res.status(400).json({ error: 'Valid receiver name and mobile number are required.' });
+    }
+    const menuData = store.state.menuCache[String(storeId || '')];
+    if (!menuData || !menuData.items?.length) {
+      return res.status(400).json({ error: 'Live store menu is not loaded yet. Connect Domino\'s MCP proxy and resolve a deliverable location first.' });
+    }
+
+    const rawLegs = Array.isArray(legsInput) && legsInput.length ? legsInput : [];
+    if (!rawLegs.length || rawLegs.length > 25) {
+      return res.status(400).json({ error: 'Provide between 1 and 25 order bundles.' });
+    }
+
+    let expandedLegs = rawLegs;
+    if (store.state.settings.bulkDefaults?.splitPerItemOrCombo !== false && rawLegs.length === 1 && req.body?.orderKind !== 'bulk') {
+      const onlyLeg = rawLegs[0];
+      const totalItemsQty = (onlyLeg.items || []).reduce((sum, it) => sum + Number(it.quantity || 1), 0);
+      if (totalItemsQty > 1 && totalItemsQty <= 20) {
+        expandedLegs = [];
+        for (const it of onlyLeg.items) {
+          const qty = Math.max(1, Number(it.quantity || 1));
+          for (let q = 0; q < qty; q++) {
+            expandedLegs.push({ label: `Order Leg #${expandedLegs.length + 1} (${it.name})`, preferredCategory: 'any', items: [{ ...it, quantity: 1 }] });
+          }
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const orderId = uid('ord');
+    const orderCode = `SDO-${Math.floor(10000 + Math.random() * 89999)}`;
+    const builtLegs = [];
+    let grandSubtotal = 0;
+    let grandTaxes = 0;
+    let grandTotal = 0;
+
+    expandedLegs.forEach((rawLeg, i) => {
+      const totals = computeOrderTotals(rawLeg.items || [], menuData);
+      grandSubtotal += totals.subtotal;
+      grandTaxes += totals.taxes;
+      grandTotal += totals.payableTotal;
+      builtLegs.push({
+        id: uid('leg'),
+        index: i + 1,
+        label: String(rawLeg.label || `Order Leg #${i + 1}`).slice(0, 60),
+        preferredCategory: ['fresh', 'used', 'old', 'any'].includes(rawLeg.preferredCategory) ? rawLeg.preferredCategory : 'any',
+        items: totals.items,
+        itemTotal: totals.subtotal,
+        taxes: totals.taxes,
+        payableTotal: totals.payableTotal,
+        status: paymentMethod === 'wallet' ? 'PAYMENT_CONFIRMED' : 'PENDING_PAYMENT',
+        stepLabel: paymentMethod === 'wallet' ? 'Payment received — awaiting confirmation' : 'Awaiting UPI QR payment confirmation',
+        assignedAccountId: null,
+        assignedAccountLabel: null,
+        assignedAccountCategory: null,
+        hiddenPromoCode: null,
+        hiddenPromoDiscount: 0,
+        hiddenGiftCardId: null,
+        hiddenGiftCardCode: null,
+        hiddenGiftCardAmount: 0,
+        dominosOrderId: null,
+        etaMinutes: menuData.store?.etaMinutes || null,
+        riderName: null,
+        riderPhone: null,
+        mapUrl: null,
+        cancellationReason: null,
+        updatedAt: now,
+        timeline: [{ at: now, status: 'CREATED', note: 'Order leg created', userNote: 'Order received' }]
+      });
+    });
+
+    grandSubtotal = Math.round(grandSubtotal * 100) / 100;
+    grandTaxes = Math.round(grandTaxes * 100) / 100;
+    grandTotal = Math.round(grandTotal * 100) / 100;
+
+    let paymentStatus = 'pending';
+    if (paymentMethod === 'wallet') {
+      if (req.user.walletBalance < grandTotal) {
+        return res.status(400).json({ error: `Insufficient wallet balance (Rs ${req.user.walletBalance.toFixed(2)}). Need Rs ${grandTotal.toFixed(2)}.` });
+      }
+      store.adjustWallet(req.user.id, -grandTotal, `Order ${orderCode}`, orderId);
+      paymentStatus = 'confirmed';
+    }
+
+    const order = {
+      id: orderId,
+      orderCode,
+      type: builtLegs.length > 1 ? 'bulk' : 'single',
+      batchSize: builtLegs.length,
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userName: req.user.name,
+      store: menuData.store,
+      address: {
+        houseNo: String(address.houseNo).trim().slice(0, 120),
+        floorTower: String(address.floorTower || '').trim().slice(0, 80),
+        street: String(address.street || '').trim().slice(0, 140),
+        landmark: String(address.landmark).trim().slice(0, 140),
+        city: String(address.city).trim().slice(0, 80),
+        pincode: String(address.pincode).trim().slice(0, 12),
+        instructions: String(address.instructions || '').trim().slice(0, 200),
+        addressType: String(address.addressType || 'Home').slice(0, 24)
+      },
+      receiver: {
+        forSomeoneElse: Boolean(receiver.forSomeoneElse),
+        name: String(receiver.name).trim().slice(0, 80),
+        phone: String(receiver.phone).trim().slice(0, 20),
+        altPhone: String(receiver.altPhone || '').trim().slice(0, 20),
+        email: req.user.email
+      },
+      paymentMethod: paymentMethod === 'wallet' ? 'wallet' : 'qr_direct',
+      paymentStatus,
+      utr: '',
+      proofUrl: null,
+      status: paymentStatus === 'confirmed' ? 'PAYMENT_CONFIRMED' : 'PENDING_PAYMENT',
+      subtotal: grandSubtotal,
+      taxes: grandTaxes,
+      grandTotal,
+      etaMinutes: menuData.store?.etaMinutes || null,
+      riderName: null,
+      riderPhone: null,
+      mapUrl: null,
+      cancellationReason: null,
+      createdAt: now,
+      updatedAt: now,
+      legs: builtLegs
+    };
+
+    store.state.orders.unshift(order);
+    store.save();
+
+    let qr = null;
+    if (order.paymentMethod === 'qr_direct') {
+      qr = await generateQrDataUrl(grandTotal, `Order ${orderCode}`);
+    }
+    engineEvents.emit('event', { type: 'order_created', orderId: order.id, userId: req.user.id, status: order.status });
+    res.json({ ok: true, order: store.sanitizeOrderForUser(order), qr, walletBalance: req.user.walletBalance });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/payment-proof', requireAuth, upload.single('proof'), (req, res) => {
+  const order = store.state.orders.find((o) => o.id === req.params.id && o.userId === req.user.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (['confirmed', 'refunded'].includes(order.paymentStatus) || ['CANCELLED', 'DELIVERED'].includes(order.status)) {
+    return res.status(400).json({ error: `Cannot submit payment proof for an order that is already ${order.status.toLowerCase()} / ${order.paymentStatus}.` });
+  }
+  const utr = String(req.body?.utr || '').trim().slice(0, 64);
+  if (!utr && !req.file) return res.status(400).json({ error: 'Enter UTR or attach payment screenshot.' });
+  order.utr = utr;
+  if (req.file) order.proofUrl = `/uploads/${req.file.filename}`;
+  order.updatedAt = new Date().toISOString();
+  store.state.walletRequests.unshift({
+    id: uid('wr'),
+    userId: req.user.id,
+    userEmail: req.user.email,
+    userName: req.user.name,
+    amount: order.grandTotal,
+    purpose: 'order_payment',
+    orderId: order.id,
+    utr,
+    proofUrl: order.proofUrl,
+    status: 'pending',
+    adminNote: `Direct QR payment for ${order.orderCode}`,
+    createdAt: order.updatedAt,
+    updatedAt: order.updatedAt
+  });
+  store.save();
+  engineEvents.emit('event', { type: 'payment_proof_submitted', orderId: order.id, userId: req.user.id });
+  res.json({ ok: true, order: store.sanitizeOrderForUser(order) });
+});
+
+app.get('/api/orders/my', requireAuth, (req, res) => {
+  res.json({ orders: store.state.orders.filter((o) => o.userId === req.user.id).map((o) => store.sanitizeOrderForUser(o)) });
+});
+
+// ---------- Support Chat ----------
+app.get('/api/support/threads', requireAuth, (req, res) => {
+  const threads = isUserAdmin(req.user)
+    ? store.state.supportThreads
+    : store.state.supportThreads.filter((t) => t.userId === req.user.id);
+  res.json({
+    threads: [...threads].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)),
+    limits: {
+      msgsPerMinute: store.state.settings.rateLimits.supportMsgsPerMinute,
+      imagesPerHour: store.state.settings.rateLimits.supportImagesPerHour
+    }
+  });
+});
+
+app.post('/api/support/messages', requireAuth, upload.single('image'), (req, res) => {
+  const admin = isUserAdmin(req.user);
+  if (!admin) {
+    const rl = checkSupportRateLimit(req.user.id, Boolean(req.file));
+    if (!rl.allowed) return res.status(429).json({ error: rl.reason, retryAfterSec: rl.retryAfterSec });
+  }
+  const text = String(req.body?.text || '').trim().slice(0, 1200);
+  if (!text && !req.file) return res.status(400).json({ error: 'Write a message or attach an image.' });
+
+  let thread = req.body?.threadId ? store.state.supportThreads.find((t) => t.id === req.body.threadId) : null;
+  if (thread && !admin && thread.userId !== req.user.id) return res.status(403).json({ error: 'Forbidden.' });
+
+  const now = new Date().toISOString();
+  if (!thread) {
+    thread = {
+      id: uid('thr'),
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userName: req.user.name,
+      subject: String(req.body?.subject || text.slice(0, 56) || 'Support Request').slice(0, 80),
+      status: 'open',
+      updatedAt: now,
+      messages: []
+    };
+    store.state.supportThreads.unshift(thread);
+  }
+  const msg = {
+    id: uid('msg'),
+    senderRole: admin && req.body?.asAdmin !== 'false' ? 'admin' : 'user',
+    senderName: admin && req.body?.asAdmin !== 'false' ? 'Order Desk' : req.user.name,
+    text,
+    imageUrl: req.file ? `/uploads/${req.file.filename}` : null,
+    createdAt: now
+  };
+  thread.messages.push(msg);
+  thread.updatedAt = now;
+  thread.status = msg.senderRole === 'admin' ? 'answered' : 'open';
+  store.save();
+  engineEvents.emit('event', { type: 'support_message', threadId: thread.id, userId: thread.userId });
+  res.json({ ok: true, thread, message: msg });
+});
+
+app.patch('/api/support/threads/:id', requireAdmin, (req, res) => {
+  const thread = store.state.supportThreads.find((t) => t.id === req.params.id);
+  if (!thread) return res.status(404).json({ error: 'Thread not found.' });
+  thread.status = req.body?.status === 'resolved' ? 'resolved' : 'open';
+  thread.updatedAt = new Date().toISOString();
+  store.save();
+  res.json({ ok: true, thread });
+});
+
+// =====================================================================
+//                       ADMIN COMMAND CENTER (REAL ONLY)
+// =====================================================================
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const orders = store.state.orders;
+  const activeAccounts = store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length;
+  const totalLegs = orders.reduce((acc, o) => acc + (o.legs?.length || 0), 0);
+  const placedLegs = orders.reduce((acc, o) => acc + (o.legs || []).filter((l) => ['ORDER_PLACED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(l.status)).length, 0);
+  const availableGiftBalance = store.state.giftCards
+    .filter((g) => g.status === 'available' || g.status === 'reserved')
+    .reduce((sum, g) => sum + Number(g.balance || 0), 0);
+
+  res.json({
+    metrics: {
+      totalOrders: orders.length,
+      pendingPayments: orders.filter((o) => o.paymentStatus === 'pending').length + store.state.walletRequests.filter((w) => w.status === 'pending' && w.purpose === 'wallet_deposit').length,
+      totalLegs,
+      placedLegs,
+      activeAccounts,
+      totalAccounts: store.state.accounts.length,
+      activePromos: store.state.promos.filter((p) => p.active).length,
+      availableGiftBalance: Math.round(availableGiftBalance * 100) / 100,
+      openSupportThreads: store.state.supportThreads.filter((t) => t.status === 'open').length
+    },
+    rateLimit: getRateLimitSnapshot(),
+    lastProbe: getLastProbeResult()
+  });
+});
+
+app.get('/api/admin/orders', requireAdmin, (_req, res) => {
+  res.json({ orders: store.state.orders.map((o) => ({ ...o, batchActive: isBatchActive(o.id) })) });
+});
+
+app.post('/api/admin/orders/:id/confirm-and-process', requireAdmin, async (req, res) => {
+  const order = store.state.orders.find((o) => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (['CANCELLED', 'DELIVERED'].includes(order.status) || order.paymentStatus === 'refunded') {
+    return res.status(400).json({ error: `Cannot dispatch an order that is ${order.status.toLowerCase()} / ${order.paymentStatus}.` });
+  }
+  order.paymentStatus = 'confirmed';
+  for (const leg of order.legs) {
+    if (leg.status === 'PENDING_PAYMENT') {
+      leg.status = 'PAYMENT_CONFIRMED';
+      leg.stepLabel = 'Payment verified by admin';
+    }
+  }
+  for (const wr of store.state.walletRequests) {
+    if (wr.orderId === order.id && wr.status === 'pending') {
+      wr.status = 'approved';
+      wr.adminNote = 'Confirmed and dispatched to live engine';
+      wr.updatedAt = new Date().toISOString();
+    }
+  }
+  store.save();
+  try {
+    const dispatch = await dispatchOrderBatch(order.id, { concurrency: req.body?.concurrency, delayMs: req.body?.delayMs });
+    res.json({ ok: true, dispatch, order });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/orders/:id/sync-tracking', requireAdmin, async (req, res) => {
+  try {
+    const results = await syncLiveOrderTracking(req.params.id);
+    res.json({ ok: true, results });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/orders/:id/pause', requireAdmin, (req, res) => res.json(pauseBatch(req.params.id)));
+
+app.post('/api/admin/orders/:id/legs/:legId/retry', requireAdmin, async (req, res) => {
+  try {
+    const leg = await retryLeg(req.params.id, req.params.legId, req.body?.accountId || null);
+    res.json({ ok: true, leg });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/orders/:id/tracking', requireAdmin, (req, res) => {
+  const order = store.state.orders.find((o) => o.id === req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const { legId, status, etaMinutes, riderName, riderPhone, mapUrl, cancellationReason, dominosOrderId, refundToWallet, adminNote } = req.body || {};
+  const now = new Date().toISOString();
+  const targets = legId ? order.legs.filter((l) => l.id === legId) : order.legs;
+  for (const leg of targets) {
+    if (status) leg.status = status;
+    if (etaMinutes !== undefined && etaMinutes !== '') leg.etaMinutes = Number(etaMinutes);
+    if (riderName !== undefined) leg.riderName = String(riderName).trim();
+    if (riderPhone !== undefined) leg.riderPhone = String(riderPhone).trim();
+    if (mapUrl !== undefined) leg.mapUrl = String(mapUrl).trim();
+    if (dominosOrderId !== undefined && dominosOrderId !== '') leg.dominosOrderId = String(dominosOrderId).trim();
+    if (cancellationReason !== undefined) leg.cancellationReason = String(cancellationReason).trim();
+    leg.updatedAt = now;
+    leg.stepLabel = adminNote || (status ? `Status updated to ${status}` : leg.stepLabel);
+    leg.timeline.push({ at: now, status: leg.status, note: adminNote || `Admin updated: ${leg.status}`, userNote: cancellationReason ? `Cancelled: ${cancellationReason}` : riderPhone ? `${leg.status} — Rider ${riderName || ''} ${riderPhone}` : adminNote || `Order status: ${leg.status}` });
+  }
+  if (!legId) {
+    if (status) order.status = status;
+    if (etaMinutes !== undefined && etaMinutes !== '') order.etaMinutes = Number(etaMinutes);
+    if (riderName !== undefined) order.riderName = String(riderName).trim();
+    if (riderPhone !== undefined) order.riderPhone = String(riderPhone).trim();
+    if (mapUrl !== undefined) order.mapUrl = String(mapUrl).trim();
+    if (cancellationReason !== undefined) order.cancellationReason = String(cancellationReason).trim();
+  }
+  let refunded = false;
+  if (status === 'CANCELLED' && refundToWallet && order.paymentStatus === 'confirmed') {
+    store.adjustWallet(order.userId, order.grandTotal, `Refund for cancelled order ${order.orderCode}`, order.id);
+    order.paymentStatus = 'refunded';
+    refunded = true;
+  }
+  order.updatedAt = now;
+  store.save();
+  engineEvents.emit('event', { type: 'tracking_update', orderId: order.id, userId: order.userId, status: order.status });
+  res.json({ ok: true, refunded, order });
+});
+
+// Admin Domino's Sessions (STRICTLY REAL OTP & MCP CALLS — ZERO FAKE TOKENS)
+app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
+  res.json({ accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)) });
+});
+
+app.post('/api/admin/accounts', requireAdmin, (req, res) => {
+  const { label, phone, category, sessionToken, dailyOrderCap } = req.body || {};
+  if (!phone) return res.status(400).json({ error: 'Phone number is required.' });
+  const acc = {
+    id: uid('acc'),
+    label: String(label || `Account ${phone.slice(-4)}`).slice(0, 60),
+    phone: String(phone).trim().slice(0, 20),
+    category: ['fresh', 'used', 'old'].includes(category) ? category : 'fresh',
+    sessionToken: String(sessionToken || '').trim(),
+    status: sessionToken ? 'active' : 'needs_otp',
+    dailyOrderCap: Math.max(1, Math.min(50, Number(dailyOrderCap || 5))),
+    ordersToday: 0,
+    lastUsedAt: null,
+    lastRefreshedAt: sessionToken ? new Date().toISOString() : null,
+    walletBalance: 0,
+    loyaltyPoints: 0,
+    lastError: '',
+    otpPending: false,
+    runtimeOpen: false,
+    createdAt: new Date().toISOString()
+  };
+  store.state.accounts.unshift(acc);
+  store.save();
+  res.json({ ok: true, account: store.sanitizeAccountForClient(acc) });
+});
+
+app.post('/api/admin/accounts/otp-onboard', requireAdmin, async (req, res) => {
+  const phone = normalizeIndianMobile(req.body?.phone);
+  if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' });
+  const category = ['fresh', 'used', 'old'].includes(req.body?.category) ? req.body.category : 'fresh';
+  const label = String(req.body?.label || `${category[0].toUpperCase() + category.slice(1)} ${phone.slice(-4)}`).slice(0, 60);
+  const dailyOrderCap = Math.max(1, Math.min(50, Number(req.body?.dailyOrderCap || 5)));
+
+  let acc = store.state.accounts.find((a) => normalizeIndianMobile(a.phone) === phone);
+  if (!acc) {
+    acc = {
+      id: uid('acc'), label, phone, category, sessionToken: '', status: 'needs_otp',
+      dailyOrderCap, ordersToday: 0, lastUsedAt: null, lastRefreshedAt: null,
+      walletBalance: 0, loyaltyPoints: 0, lastError: '', otpPending: false, runtimeOpen: false,
+      createdAt: new Date().toISOString()
+    };
+    store.state.accounts.unshift(acc);
+  } else {
+    acc.category = category;
+    acc.label = label || acc.label;
+    acc.dailyOrderCap = dailyOrderCap;
+  }
+  try {
+    const resp = await callDominosTool('manage-auth-otp', { action: 'SEND', mobileNumber: phone }, null, { userId: 'admin_bypass' });
+    acc.otpPending = true;
+    if (!acc.sessionToken) acc.status = 'needs_otp';
+    acc.lastError = '';
+    store.save();
+    res.json({ ok: true, live: true, message: `Live SMS OTP sent to ${phone}`, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+  } catch (err) {
+    acc.lastError = err.message;
+    store.save();
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', account: store.sanitizeAccountForClient(acc) });
+  }
+});
+
+app.post('/api/admin/accounts/:id/otp-send', requireAdmin, async (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Account not found.' });
+  const phone = normalizeIndianMobile(acc.phone);
+  if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Saved phone number must be a valid 10-digit Indian mobile (starts with 6–9).' });
+  try {
+    const resp = await callDominosTool('manage-auth-otp', { action: 'SEND', mobileNumber: phone }, null, { userId: 'admin_bypass' });
+    acc.otpPending = true;
+    if (!acc.sessionToken) acc.status = 'needs_otp';
+    acc.lastError = '';
+    store.save();
+    res.json({ ok: true, live: true, message: `Live SMS OTP sent to ${phone}`, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+  } catch (err) {
+    acc.lastError = err.message;
+    store.save();
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Account not found.' });
+  const otp = String(req.body?.otp || '').trim();
+  if (!/^\d{6}$/.test(otp)) return res.status(400).json({ error: 'Enter the exact 6-digit Domino\'s SMS OTP.' });
+  const phone = normalizeIndianMobile(acc.phone);
+  try {
+    const resp = await callDominosTool('manage-auth-otp', { action: 'VERIFY', mobileNumber: phone, otp }, null, { userId: 'admin_bypass' });
+    if (!resp.data?.sessionToken) {
+      return res.status(400).json({ error: 'Domino\'s did not return a sessionToken. Double-check the 6-digit SMS code and try again.', data: resp.data });
+    }
+    acc.sessionToken = resp.data.sessionToken;
+    acc.status = 'active';
+    acc.otpPending = false;
+    acc.lastRefreshedAt = new Date().toISOString();
+    acc.lastError = '';
+    store.save();
+    res.json({ ok: true, live: true, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+  } catch (err) {
+    acc.lastError = err.message;
+    store.save();
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_VERIFY_FAILED' });
+  }
+});
+
+app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc || !acc.sessionToken) return res.status(400).json({ error: 'Account has no session token to refresh.' });
+  try {
+    const resp = await callDominosTool('refresh-auth-token', { sessionToken: acc.sessionToken }, acc, { userId: 'admin_bypass' });
+    if (resp.data?.sessionToken) acc.sessionToken = resp.data.sessionToken;
+    acc.status = 'active';
+    acc.lastRefreshedAt = new Date().toISOString();
+    store.save();
+    res.json({ ok: true, live: true, account: store.sanitizeAccountForClient(acc) });
+  } catch (err) {
+    acc.lastError = err.message;
+    acc.status = 'expired';
+    store.save();
+    res.status(err.status || 502).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/accounts/health-check', requireAdmin, async (_req, res) => {
+  const report = [];
+  for (const acc of store.state.accounts) {
+    if (!acc.sessionToken) {
+      acc.status = 'needs_otp';
+      report.push({ id: acc.id, label: acc.label, status: 'needs_otp', note: 'No sessionToken' });
+      continue;
+    }
+    try {
+      const resp = await callDominosTool('get-wallet-and-loyalty-balance', {}, acc, { userId: 'admin_bypass' });
+      acc.status = 'active';
+      acc.lastRefreshedAt = new Date().toISOString();
+      acc.lastError = '';
+      if (resp.data?.walletBalance !== undefined) acc.walletBalance = Number(resp.data.walletBalance);
+      if (resp.data?.loyaltyPoints !== undefined) acc.loyaltyPoints = Number(resp.data.loyaltyPoints);
+      report.push({ id: acc.id, label: acc.label, status: 'active', note: 'Verified live via MCP' });
+    } catch (err) {
+      acc.status = err.code === 'SESSION_EXPIRED' ? 'expired' : 'cooldown';
+      acc.lastError = err.message;
+      report.push({ id: acc.id, label: acc.label, status: acc.status, note: err.message });
+    }
+  }
+  store.save();
+  res.json({ ok: true, live: true, report, accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)) });
+});
+
+app.post('/api/admin/accounts/close-idle', requireAdmin, (_req, res) => {
+  const poolResult = closeIdleAccountSessions(0);
+  const mcpResult = closeMcpTransportSession();
+  res.json({ ok: true, ...poolResult, mcpTransportClosed: mcpResult.closed });
+});
+
+app.post('/api/admin/accounts/:id/close', requireAdmin, (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Account not found.' });
+  acc.runtimeOpen = false;
+  acc.lastClosedAt = new Date().toISOString();
+  store.save();
+  res.json({ ok: true, closed: true, account: store.sanitizeAccountForClient(acc) });
+});
+
+app.post('/api/admin/accounts/:id/logout', requireAdmin, async (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Account not found.' });
+  const result = await runLogoutAdapter(acc);
+  res.json({ ...result, account: store.sanitizeAccountForClient(acc) });
+});
+
+app.delete('/api/admin/accounts/:id', requireAdmin, (req, res) => {
+  store.state.accounts = store.state.accounts.filter((a) => a.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+// Admin Promos, Gift Cards, Wallet Approvals
+app.get('/api/admin/promos', requireAdmin, (_req, res) => res.json({ promos: store.state.promos }));
+app.post('/api/admin/promos', requireAdmin, (req, res) => {
+  const { code, description, category, minCartValue, discountType, discountValue, maxDiscount, maxUses, expiresAt } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Promo code is required.' });
+  const promo = {
+    id: uid('prm'),
+    code: String(code).trim().toUpperCase().slice(0, 32),
+    description: String(description || '').slice(0, 200),
+    category: ['fresh', 'used', 'old', 'all'].includes(category) ? category : 'all',
+    minCartValue: Math.max(0, Number(minCartValue || 0)),
+    discountType: discountType === 'percent' ? 'percent' : 'flat',
+    discountValue: Math.max(0, Number(discountValue || 0)),
+    maxDiscount: Math.max(0, Number(maxDiscount || discountValue || 0)),
+    stackable: false,
+    maxUses: Math.max(1, Number(maxUses || 100)),
+    usesCount: 0,
+    active: true,
+    expiresAt: String(expiresAt || '2027-12-31'),
+    createdAt: new Date().toISOString()
+  };
+  store.state.promos.unshift(promo);
+  store.save();
+  res.json({ ok: true, promo });
+});
+app.patch('/api/admin/promos/:id', requireAdmin, (req, res) => {
+  const p = store.state.promos.find((x) => x.id === req.params.id);
+  if (!p) return res.status(404).json({ error: 'Promo not found.' });
+  if (req.body.active !== undefined) p.active = Boolean(req.body.active);
+  store.save();
+  res.json({ ok: true, promo: p });
+});
+app.delete('/api/admin/promos/:id', requireAdmin, (req, res) => {
+  store.state.promos = store.state.promos.filter((x) => x.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/gift-cards', requireAdmin, (_req, res) => res.json({ giftCards: store.state.giftCards.map((g) => store.sanitizeGiftCardForAdmin(g)) }));
+app.post('/api/admin/gift-cards', requireAdmin, (req, res) => {
+  const { code, pin, initialValue, expiresAt } = req.body || {};
+  if (!code || !initialValue) return res.status(400).json({ error: 'Card number and value are required.' });
+  const val = Math.max(1, Number(initialValue));
+  const gc = {
+    id: uid('gc'), code: String(code).replace(/\s+/g, '').slice(0, 32), pin: String(pin || '').trim().slice(0, 12),
+    initialValue: val, balance: val, status: 'available', expiresAt: String(expiresAt || '2027-12-31'),
+    assignedOrderId: null, assignedLegId: null, assignedAccountId: null, lastCheckedAt: null,
+    history: [{ at: new Date().toISOString(), event: 'ADDED', note: `Added Rs ${val} gift card` }]
+  };
+  store.state.giftCards.unshift(gc);
+  store.save();
+  res.json({ ok: true, giftCard: store.sanitizeGiftCardForAdmin(gc) });
+});
+app.post('/api/admin/gift-cards/:id/check-balance', requireAdmin, async (req, res) => {
+  const gc = store.state.giftCards.find((g) => g.id === req.params.id);
+  if (!gc) return res.status(404).json({ error: 'Gift card not found.' });
+  const resp = await runGiftCardAdapter({ action: 'balance', code: gc.code, pin: gc.pin });
+  gc.lastCheckedAt = new Date().toISOString();
+  gc.history.unshift({ at: gc.lastCheckedAt, event: resp.ok ? 'BALANCE_CHECK_OK' : 'BALANCE_CHECK_ERR', note: resp.message || `HTTP ${resp.status}` });
+  store.save();
+  res.json({ ...resp, giftCard: store.sanitizeGiftCardForAdmin(gc) });
+});
+app.delete('/api/admin/gift-cards/:id', requireAdmin, (req, res) => {
+  store.state.giftCards = store.state.giftCards.filter((g) => g.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/wallet-requests', requireAdmin, (_req, res) => {
+  res.json({
+    requests: [...store.state.walletRequests].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
+    users: store.state.users.map((u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, walletBalance: u.walletBalance })),
+    upiId: store.state.settings.upiId,
+    upiName: store.state.settings.upiName
+  });
+});
+app.post('/api/admin/wallet-requests/:id/decision', requireAdmin, async (req, res) => {
+  const wr = store.state.walletRequests.find((r) => r.id === req.params.id);
+  if (!wr || wr.status !== 'pending') return res.status(400).json({ error: 'Pending request not found.' });
+  const action = req.body?.action === 'approve' ? 'approved' : 'rejected';
+  if (action === 'approved' && wr.purpose === 'order_payment' && wr.orderId) {
+    const order = store.state.orders.find((o) => o.id === wr.orderId);
+    if (order && (order.status === 'CANCELLED' || order.paymentStatus === 'refunded')) {
+      return res.status(400).json({ error: `Order ${order.orderCode} is already cancelled/refunded.` });
+    }
+  }
+  wr.status = action;
+  wr.adminNote = String(req.body?.note || '').slice(0, 200);
+  wr.updatedAt = new Date().toISOString();
+  if (wr.status === 'approved') {
+    if (wr.purpose === 'wallet_deposit') {
+      store.adjustWallet(wr.userId, wr.amount, `Approved QR Deposit (UTR: ${wr.utr || 'verified'})`, wr.id);
+    } else if (wr.purpose === 'order_payment' && wr.orderId) {
+      const order = store.state.orders.find((o) => o.id === wr.orderId);
+      if (order) {
+        order.paymentStatus = 'confirmed';
+        for (const leg of order.legs) if (leg.status === 'PENDING_PAYMENT') leg.status = 'PAYMENT_CONFIRMED';
+        engineEvents.emit('event', { type: 'order_update', orderId: order.id, userId: order.userId, status: order.status });
+        if (req.body?.autoDispatch) {
+          try { await dispatchOrderBatch(order.id); } catch {}
+        }
+      }
+    }
+  }
+  store.save();
+  engineEvents.emit('event', { type: 'wallet_decision', userId: wr.userId, requestId: wr.id, status: wr.status });
+  res.json({ ok: true, request: wr });
+});
+app.post('/api/admin/users/:id/wallet-adjust', requireAdmin, (req, res) => {
+  const delta = Number(req.body?.amount || 0);
+  if (!Number.isFinite(delta) || delta === 0) return res.status(400).json({ error: 'Non-zero amount required.' });
+  try {
+    const out = store.adjustWallet(req.params.id, delta, String(req.body?.note || 'Admin adjustment').slice(0, 140), req.user.email);
+    res.json({ ok: true, user: out.user, entry: out.entry });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Admin Connections, Proxy, MCP Tool Runner, Menu Import & Health
+app.get('/api/admin/connections', requireAdmin, (_req, res) => {
+  const s = store.state.settings;
+  res.json({
+    settings: {
+      mcpEndpoint: s.mcpEndpoint,
+      proxyUrlPreview: maskProxyUrl(s.proxyUrl),
+      proxyConfigured: Boolean(s.proxyUrl),
+      proxyEnabled: s.proxyEnabled,
+      menuAutoSync: s.menuAutoSync !== false,
+      menuTtlSeconds: s.menuTtlSeconds,
+      upiId: s.upiId,
+      upiName: s.upiName,
+      rateLimits: s.rateLimits,
+      bulkDefaults: s.bulkDefaults,
+      webAdapters: s.webAdapters
+    },
+    mcpTools: MCP_TOOLS_SPEC,
+    lastProbe: getLastProbeResult(),
+    usage: store.ensureDailyUsage(),
+    rateLimit: getRateLimitSnapshot(),
+    logs: store.state.proxyLogs.slice(0, 60)
+  });
+});
+
+app.put('/api/admin/settings', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const s = store.state.settings;
+  if (b.proxyUrl !== undefined && b.proxyUrl !== '***KEEP***') {
+    const trimmed = String(b.proxyUrl).trim();
+    if (trimmed) {
+      try {
+        const u = new URL(trimmed);
+        if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Must start with http:// or https://');
+      } catch (err) {
+        return res.status(400).json({ error: `Invalid proxy URL: ${err.message}` });
+      }
+    }
+    s.proxyUrl = trimmed;
+  }
+  if (b.mcpEndpoint) {
+    try {
+      const u = new URL(String(b.mcpEndpoint).trim());
+      if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Must start with http:// or https://');
+      s.mcpEndpoint = u.toString();
+    } catch (err) {
+      return res.status(400).json({ error: `Invalid MCP endpoint URL: ${err.message}` });
+    }
+  }
+  if (b.proxyEnabled !== undefined) s.proxyEnabled = Boolean(b.proxyEnabled);
+  if (b.menuAutoSync !== undefined) s.menuAutoSync = Boolean(b.menuAutoSync);
+  if (b.menuTtlSeconds !== undefined) s.menuTtlSeconds = Math.max(60, Math.min(3600, Number(b.menuTtlSeconds)));
+  if (b.upiId !== undefined) s.upiId = String(b.upiId).trim();
+  if (b.upiName !== undefined) s.upiName = String(b.upiName).trim();
+  if (b.rateLimits) {
+    s.rateLimits = {
+      ...s.rateLimits,
+      userPerMinute: Math.max(5, Number(b.rateLimits.userPerMinute || s.rateLimits.userPerMinute)),
+      globalPerMinute: Math.max(10, Number(b.rateLimits.globalPerMinute || s.rateLimits.globalPerMinute)),
+      dailyProxyRequests: Math.max(50, Number(b.rateLimits.dailyProxyRequests || s.rateLimits.dailyProxyRequests)),
+      dailyProxyMB: Math.max(10, Number(b.rateLimits.dailyProxyMB || s.rateLimits.dailyProxyMB)),
+      supportMsgsPerMinute: Math.max(1, Number(b.rateLimits.supportMsgsPerMinute || s.rateLimits.supportMsgsPerMinute)),
+      supportImagesPerHour: Math.max(1, Number(b.rateLimits.supportImagesPerHour || s.rateLimits.supportImagesPerHour))
+    };
+  }
+  if (b.bulkDefaults) {
+    s.bulkDefaults = {
+      ...s.bulkDefaults,
+      concurrency: Math.max(1, Math.min(10, Number(b.bulkDefaults.concurrency || 3))),
+      delayMs: Math.max(0, Math.min(5000, Number(b.bulkDefaults.delayMs ?? 450))),
+      autoAssignSession: Boolean(b.bulkDefaults.autoAssignSession ?? true),
+      autoApplyPromo: Boolean(b.bulkDefaults.autoApplyPromo ?? true),
+      autoApplyGiftCard: Boolean(b.bulkDefaults.autoApplyGiftCard ?? true),
+      splitPerItemOrCombo: Boolean(b.bulkDefaults.splitPerItemOrCombo ?? true),
+      sessionStrategy: ['least_used', 'round_robin', 'category_priority'].includes(b.bulkDefaults.sessionStrategy) ? b.bulkDefaults.sessionStrategy : 'least_used'
+    };
+  }
+  if (b.webAdapters) s.webAdapters = { ...s.webAdapters, ...b.webAdapters };
+  resetProxyAgent();
+  closeMcpTransportSession();
+  store.save();
+  res.json({ ok: true, settings: { ...s, proxyUrl: undefined, proxyUrlPreview: maskProxyUrl(s.proxyUrl) } });
+});
+
+app.post('/api/admin/connections/probe', requireAdmin, async (_req, res) => res.json(await probeConnection('admin_bypass')));
+
+app.post('/api/admin/connections/run-tool', requireAdmin, async (req, res) => {
+  const { toolName, args, accountId } = req.body || {};
+  if (!toolName) return res.status(400).json({ error: 'toolName required.' });
+  const account = accountId ? store.state.accounts.find((a) => a.id === accountId) : null;
+  try {
+    res.json(await callDominosTool(toolName, args || {}, account, { userId: 'admin_bypass' }));
+  } catch (err) {
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'TOOL_ERROR' });
+  }
+});
+
+app.get('/api/admin/menu/status', requireAdmin, (_req, res) => {
+  const cachedFiles = fs.existsSync(CATALOG_IMG_DIR) ? fs.readdirSync(CATALOG_IMG_DIR) : [];
+  const stores = Object.values(store.state.menuCache || {}).map((m) => ({
+    storeId: m.store?.storeId, storeName: m.store?.name, source: m.source,
+    availableCount: m.items?.length || 0, removedUnavailable: m.removedUnavailable || [], syncedAt: m.syncedAt
+  }));
+  res.json({ stores, capturedImages: cachedFiles.map((f) => `/catalog-images/${f}`), overrides: store.state.settings.imageOverrides || {} });
+});
+
+app.post('/api/admin/menu/upload-image', requireAdmin, upload.single('image'), (req, res) => {
+  const skuId = String(req.body?.skuId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!skuId || !req.file) return res.status(400).json({ error: 'SKU ID and image file are required.' });
+  const ext = path.extname(req.file.filename).toLowerCase() || '.jpg';
+  const targetName = `${skuId}${ext}`;
+  fs.renameSync(req.file.path, path.join(CATALOG_IMG_DIR, targetName));
+  if (!store.state.settings.imageOverrides) store.state.settings.imageOverrides = {};
+  const publicUrl = `/catalog-images/${targetName}`;
+  store.state.settings.imageOverrides[skuId] = publicUrl;
+  for (const menu of Object.values(store.state.menuCache || {})) {
+    for (const it of menu.items || []) if (it.skuId === skuId) it.image = publicUrl;
+  }
+  store.save();
+  res.json({ ok: true, skuId, imageUrl: publicUrl });
+});
+
+app.post('/api/admin/menu/import-json', requireAdmin, async (req, res) => {
+  try {
+    const { storeInfo, rawProducts, rawCombos, rawBestsellers } = req.body || {};
+    if (!storeInfo?.storeId) return res.status(400).json({ error: 'storeInfo.storeId is required for a live menu snapshot.' });
+    const normalized = normalizeLiveMcpMenu({ store: { deliverable: true, isOpen: true, ...storeInfo }, rawProducts, rawCombos, rawBestsellers });
+    await captureAndCacheMenuImages(normalized, 'admin_bypass');
+    store.state.menuCache[storeInfo.storeId] = normalized;
+    store.save();
+    res.json({ ok: true, menu: normalized });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/admin/health-check', requireAdmin, (_req, res) => {
+  const mem = process.memoryUsage();
+  const rl = getRateLimitSnapshot();
+  const engine = getEngineTelemetry();
+  const autoSync = getAutoSyncStatus();
+  const lastProbe = getLastProbeResult();
+  const accs = store.state.accounts;
+  const activeCount = accs.filter((a) => a.status === 'active' && a.sessionToken).length;
+  const sp = rl.speed || {};
+  const checkDir = (dir) => { try { fs.accessSync(dir, fs.constants.W_OK); return true; } catch { return false; } };
+  const checks = [
+    { name: 'Server & Memory', status: mem.heapUsed / 1024 / 1024 < 380 ? 'healthy' : 'warn', detail: `Heap ${(mem.heapUsed / 1024 / 1024).toFixed(1)} MB · RSS ${(mem.rss / 1024 / 1024).toFixed(1)} MB · Uptime ${Math.floor(process.uptime())}s · ${sseClients.size} live SSE` },
+    { name: 'Speed & Pooling (Direct vs Proxy)', status: 'healthy', detail: `Keep-alive 32 sockets · Direct avg: ${sp.directAvgMs ?? '—'}ms (${sp.directCount || 0} calls) · Proxy avg: ${sp.proxyAvgMs ?? '—'}ms (${sp.proxyCount || 0} calls)` },
+    { name: 'Live Geocoder & Pincode API', status: 'healthy', detail: 'India Post 6-digit pincode API + OpenStreetMap + Open-Meteo active (real coordinates).' },
+    { name: 'Real Session Pool', status: activeCount > 0 ? 'healthy' : 'warn', detail: `${activeCount} active OTP-verified / ${accs.length} total · ${engine.busySessionsCount} locked · ${engine.closedSessionsCount} auto-closed` },
+    { name: 'Live Order Queue', status: engine.queuedLegsCount < 25 ? 'healthy' : 'warn', detail: `${engine.activeBatches} active batch(es) · ${engine.queuedLegsCount} queued leg(s) · Adaptive burst scaling enabled` },
+    {
+      name: 'Proxy & Quotas',
+      status: rl.proxyEnabled
+        ? 'healthy'
+        : lastProbe?.ok
+        ? 'healthy'
+        : lastProbe?.mode === 'cloudfront_blocked'
+        ? 'error'
+        : 'warn',
+      detail: rl.proxyEnabled
+        ? `Proxy active (${rl.proxyPreview}) · ${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit} reqs · ${rl.dailyMBUsed}/${rl.dailyMBLimit} MB`
+        : lastProbe?.ok
+        ? `Direct Indian IP verified (no proxy needed) · ${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit} reqs · ${rl.dailyMBUsed}/${rl.dailyMBLimit} MB`
+        : lastProbe?.mode === 'cloudfront_blocked'
+        ? 'Direct IP blocked by Domino\'s CloudFront (HTTP 403). Run on an Indian IP or enable an Indian HTTP/HTTPS proxy.'
+        : 'Direct mode (no proxy). Click Test Live MCP to check whether this IP reaches Domino\'s directly.'
+    },
+    { name: "Domino's MCP Connector", status: lastProbe?.ok ? 'healthy' : lastProbe?.mode === 'cloudfront_blocked' ? 'error' : 'warn', detail: lastProbe ? `[${lastProbe.mode}] ${lastProbe.message} (${lastProbe.latencyMs}ms)` : 'Not probed yet — click Test Live MCP Connection.' },
+    { name: 'Menu & Price Auto-Sync', status: autoSync.enabled ? 'healthy' : 'warn', detail: `${autoSync.enabled ? 'Active' : 'Paused'} · Every ${autoSync.intervalSeconds}s · ${Object.keys(store.state.menuCache || {}).length} live store(s) cached` },
+    { name: 'Storage & Image Cache', status: checkDir(UPLOAD_DIR) && checkDir(CATALOG_IMG_DIR) ? 'healthy' : 'error', detail: `uploads/ & catalog/ writable · UPI configured: ${store.state.settings.upiId ? 'yes' : 'no'}` }
+  ];
+  res.json({ ok: true, checkedAt: new Date().toISOString(), overall: checks.some((c) => c.status === 'error') ? 'degraded' : checks.some((c) => c.status === 'warn') ? 'attention' : 'healthy', checks, engine, autoSync, rateLimit: rl });
+});
+
+let egressCache = { at: 0, proxyKey: '', data: null };
+
+async function fetchCurrentEgress(force = false) {
+  const proxyKey = store.state.settings.proxyEnabled ? store.state.settings.proxyUrl : 'direct';
+  if (!force && egressCache.data && egressCache.proxyKey === proxyKey && Date.now() - egressCache.at < 60_000) {
+    return egressCache.data;
+  }
+  const res = await proxiedFetch('https://ipinfo.io/json', { method: 'GET', headers: { Accept: 'application/json' } }, {
+    userId: 'admin_bypass',
+    endpoint: 'egress-check',
+    timeoutMs: 8000
+  });
+  let parsed = {};
+  try { parsed = JSON.parse(res.text()); } catch {}
+  const data = {
+    ip: parsed.ip || null,
+    country: parsed.country || null,
+    region: parsed.region || null,
+    city: parsed.city || null,
+    org: parsed.org || null,
+    viaProxy: res.viaProxy,
+    proxyPreview: maskProxyUrl(store.state.settings.proxyUrl),
+    checkedAt: new Date().toISOString()
+  };
+  egressCache = { at: Date.now(), proxyKey, data };
+  return data;
+}
+
+app.get('/api/admin/egress-info', requireAdmin, async (req, res) => {
+  try {
+    res.json({ ok: true, egress: await fetchCurrentEgress(req.query.refresh === '1') });
+  } catch (err) {
+    res.status(err.status || 502).json({ ok: false, error: err.message, code: err.code || 'EGRESS_CHECK_FAILED' });
+  }
+});
+
+app.post('/api/admin/proxy/quick-opt-in', requireAdmin, async (req, res) => {
+  const mode = req.body?.mode === 'direct' ? 'direct' : 'proxy';
+  const s = store.state.settings;
+  if (mode === 'direct') {
+    s.proxyEnabled = false;
+  } else {
+    const raw = String(req.body?.proxyUrl || '').trim();
+    if (!raw) return res.status(400).json({ error: 'Enter your authorized Indian HTTP/HTTPS proxy URL (e.g. http://user:pass@host:port).' });
+    try {
+      const u = new URL(raw);
+      if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Must start with http:// or https://');
+    } catch (err) {
+      return res.status(400).json({ error: `Invalid proxy URL: ${err.message}` });
+    }
+    s.proxyUrl = raw;
+    s.proxyEnabled = true;
+  }
+  resetProxyAgent();
+  closeMcpTransportSession();
+  egressCache = { at: 0, proxyKey: '', data: null };
+  store.save();
+
+  let egress = null;
+  let egressError = null;
+  try { egress = await fetchCurrentEgress(true); } catch (err) { egressError = err.message; }
+  const probe = await probeConnection('admin_bypass');
+  res.json({
+    ok: true,
+    proxyEnabled: s.proxyEnabled,
+    proxyPreview: maskProxyUrl(s.proxyUrl),
+    egress,
+    egressError,
+    probe
+  });
+});
+
+// Express 5 JSON Error Handler (multer size/type errors, malformed JSON, unexpected errors)
+app.use((err, _req, res, _next) => {
+  if (err?.code === 'LIMIT_FILE_SIZE') {
+    return res.status(400).json({ error: 'Uploaded image exceeds the 4 MB limit.', code: 'FILE_TOO_LARGE' });
+  }
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_JSON' });
+  }
+  const status = Number(err?.status) || 400;
+  console.error('Unhandled request error:', err?.message || err);
+  res.status(status).json({ error: err?.message || 'Unexpected server error.', code: err?.code || 'SERVER_ERROR' });
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason?.message || reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err?.message || err);
+});
+
+app.listen(PORT, HOST, () => {
+  startMenuAutoSyncScheduler();
+  console.log(`S Domino's Ordering (REAL-DATA ONLY) running at http://localhost:${PORT}`);
+  const nets = os.networkInterfaces();
+  for (const list of Object.values(nets)) {
+    for (const ni of list || []) {
+      if (ni.family === 'IPv4' && !ni.internal) {
+        console.log(`  LAN / IP access: http://${ni.address}:${PORT}`);
+      }
+    }
+  }
+});

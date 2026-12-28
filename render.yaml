@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: s-dominos-ordering
+    runtime: node
+    region: singapore # Closest Render region to India (Render has no India region)
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: HOST
+        value: 0.0.0.0
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_EMAILS
+        value: parthgulyani7960@gmail.com
+      - key: DOMINOS_MCP_URL
+        value: https://genai-prod-ext.dominos.co.in/order-mcp/mcp
+      - key: DOMINOS_PROXY_URL
+        sync: false # Optional: paste an authorized Indian HTTP/HTTPS proxy URL in Render dashboard
+      - key: MERCHANT_UPI_ID
+        sync: false
+      - key: MERCHANT_UPI_NAME
+        value: S Domino's Ordering

@@ -1,0 +1,261 @@
+// Official Domino's India MCP 16-tool specification and real-time menu normalizer.
+// ZERO mock stores, ZERO mock products, ZERO fake prices.
+
+export const MCP_TOOLS_SPEC = [
+  {
+    name: 'manage-auth-otp',
+    category: 'Auth',
+    safety: 'mutating',
+    requiresSession: false,
+    description: 'Send or verify mobile OTP for Domino\'s India login. action=SEND or action=VERIFY returns sessionToken, saved addresses, and recent orders.',
+    sampleArgs: { action: 'SEND', mobileNumber: '98XXXXXXXX' }
+  },
+  {
+    name: 'refresh-auth-token',
+    category: 'Auth',
+    safety: 'mutating',
+    requiresSession: true,
+    description: 'Refreshes an expired OTP sessionToken after a 401 response.',
+    sampleArgs: { sessionToken: '<sessionToken>' }
+  },
+  {
+    name: 'resolve-delivery-store',
+    category: 'Location',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Resolves the nearest Domino\'s store using latitude/longitude, searchQuery landmark, or placeId.',
+    sampleArgs: { latitude: 28.6317695, longitude: 77.2193804 }
+  },
+  {
+    name: 'browse-menu',
+    category: 'Menu',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Fetches CURATED_CATEGORIES, CURATED_PRODUCTS, SUB_CATEGORIES, or full paginated catalog (showAll=true, page=1) with live prices, images, and availability.',
+    sampleArgs: { showAll: true, page: 1 }
+  },
+  {
+    name: 'get-combos',
+    category: 'Menu',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns dynamic value combo offers grouped by selectable product groups for the active store.',
+    sampleArgs: {}
+  },
+  {
+    name: 'get-bestsellers',
+    category: 'Menu',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns BESTSELLER or NUTRITION product recommendations for the active store.',
+    sampleArgs: { type: 'BESTSELLER' }
+  },
+  {
+    name: 'get-loyalty-menu',
+    category: 'Loyalty',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns paginated Cheesy Rewards (POTP) free-item menu for enrolled accounts.',
+    sampleArgs: { page: 1 }
+  },
+  {
+    name: 'manage-loyalty-enrollment',
+    category: 'Loyalty',
+    safety: 'mutating',
+    requiresSession: true,
+    description: 'CHECK or ENROLL the active account in Cheesy Rewards.',
+    sampleArgs: { action: 'CHECK' }
+  },
+  {
+    name: 'get-saved-addresses',
+    category: 'Account',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns saved delivery addresses on the active Domino\'s account.',
+    sampleArgs: {}
+  },
+  {
+    name: 'get-recent-orders-for-reorder',
+    category: 'Account',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns the account\'s last 3 orders for quick reordering.',
+    sampleArgs: {}
+  },
+  {
+    name: 'get-wallet-and-loyalty-balance',
+    category: 'Wallet',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns Domino\'s Piggybank wallet balance and loyalty points.',
+    sampleArgs: {}
+  },
+  {
+    name: 'get-applicable-promos',
+    category: 'Cart',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Returns eligible promo codes and coupons for the active cart (Admin/Engine internal use only).',
+    sampleArgs: {}
+  },
+  {
+    name: 'initialize-shopping-cart',
+    category: 'Cart',
+    safety: 'mutating',
+    requiresSession: true,
+    description: 'Creates cart with skuId, quantity, sizeId, menuType (MAIN/LOYALTY/DYNAMIC_COMBO), optional promoCode, applyDefaultPromo, and useWallet.',
+    sampleArgs: { items: [{ skuId: '<skuId>', quantity: 1, sizeId: 2, menuType: 'MAIN' }], applyDefaultPromo: false, useWallet: false }
+  },
+  {
+    name: 'place-order',
+    category: 'Order',
+    safety: 'destructive',
+    requiresSession: true,
+    description: 'Places the real Domino\'s delivery order with paymentMode CASH, UPI (UPI_WALLET), or WALLET_ONLY and grandTotal.',
+    sampleArgs: { paymentMode: 'UPI', price: 0 }
+  },
+  {
+    name: 'order-status',
+    category: 'Tracking',
+    safety: 'read-only',
+    requiresSession: true,
+    description: 'Fetches current delivery status for a numeric Domino\'s order ID.',
+    sampleArgs: { orderId: '<numericOrderId>' }
+  },
+  {
+    name: 'track-live-order',
+    category: 'Tracking',
+    safety: 'mutating',
+    requiresSession: true,
+    description: 'Returns live tracking status, ETA, rider details, and live map URL for the most recent order.',
+    sampleArgs: {}
+  }
+];
+
+export function extractList(payload) {
+  if (!payload) return [];
+  if (Array.isArray(payload)) return payload;
+  if (typeof payload === 'object') {
+    for (const key of ['products', 'items', 'combos', 'bestsellers', 'menu', 'data', 'results', 'list', 'content']) {
+      if (Array.isArray(payload[key])) return payload[key];
+    }
+    if (payload.data && typeof payload.data === 'object') {
+      return extractList(payload.data);
+    }
+  }
+  return [];
+}
+
+/**
+ * Normalizes raw JSON returned by live Domino's India MCP tools (browse-menu, get-combos, get-bestsellers)
+ * into our unified real-time menu schema. Drops unavailable/unpriced items automatically and keeps
+ * live image URLs routed through our SSRF-safe /api/image-proxy until captured locally.
+ */
+export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], rawBestsellers = [] }) {
+  const bestsellerIds = new Set();
+  for (const b of extractList(rawBestsellers)) {
+    const id = b?.skuId || b?.id || b?.productCode || b?.code;
+    if (id) bestsellerIds.add(String(id));
+  }
+
+  const items = [];
+  const removedUnavailable = [];
+  const seen = new Set();
+
+  const proxyImage = (url) => {
+    if (!url || typeof url !== 'string') return null;
+    if (url.startsWith('/catalog-images/')) return url;
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      return `/api/image-proxy?url=${encodeURIComponent(url)}`;
+    }
+    return null;
+  };
+
+  const pushEntry = (raw, menuTypeDefault = 'MAIN', categoryDefault = 'Menu') => {
+    if (!raw || typeof raw !== 'object') return;
+    const skuId = String(raw.skuId || raw.id || raw.productCode || raw.code || raw.name || '').trim();
+    if (!skuId || seen.has(skuId)) return;
+    seen.add(skuId);
+
+    const name = String(raw.name || raw.title || raw.displayName || skuId).trim();
+    const unavailableFlag =
+      raw.available === false ||
+      raw.isAvailable === false ||
+      raw.inStock === false ||
+      raw.outOfStock === true ||
+      String(raw.status || '').toUpperCase() === 'UNAVAILABLE' ||
+      String(raw.status || '').toUpperCase() === 'OUT_OF_STOCK';
+
+    if (unavailableFlag) {
+      removedUnavailable.push({ skuId, name, reason: `Unavailable at store ${store?.storeId || ''}` });
+      return;
+    }
+
+    const rawSizes = Array.isArray(raw.sizes) ? raw.sizes : Array.isArray(raw.variants) ? raw.variants : [];
+    const sizes = rawSizes
+      .map((s, idx) => ({
+        sizeId: s.sizeId ?? s.id ?? idx + 1,
+        name: String(s.name || s.sizeName || s.label || `Option ${idx + 1}`),
+        price: Number(s.price ?? s.sellingPrice ?? s.mrp ?? s.amount ?? raw.price ?? 0),
+        crusts: Array.isArray(s.crusts) ? s.crusts : null
+      }))
+      .filter((s) => Number.isFinite(s.price) && s.price > 0);
+
+    const fallbackPrice = Number(raw.price ?? raw.sellingPrice ?? raw.basePrice ?? raw.mrp ?? raw.startingPrice ?? 0);
+    const finalSizes = sizes.length
+      ? sizes
+      : Number.isFinite(fallbackPrice) && fallbackPrice > 0
+      ? [{ sizeId: Number(raw.sizeId || 2), name: raw.sizeName || 'Standard', price: fallbackPrice, crusts: null }]
+      : [];
+
+    if (!finalSizes.length) {
+      removedUnavailable.push({ skuId, name, reason: 'No active price returned by store' });
+      return;
+    }
+
+    const rawImg = raw.image || raw.imageUrl || raw.thumbnail || raw.mediaUrl || raw.img || raw.productImage || '';
+    const isVeg =
+      typeof raw.isVeg === 'boolean'
+        ? raw.isVeg
+        : String(raw.type || raw.foodType || raw.category || '').toUpperCase().includes('NON')
+        ? false
+        : true;
+
+    const crusts = Array.isArray(raw.crusts) && raw.crusts.length
+      ? raw.crusts.map((c) => (typeof c === 'string' ? { name: c, price: 0 } : { name: String(c.name || c.label), price: Number(c.price || c.surcharge || 0) }))
+      : [];
+
+    items.push({
+      skuId,
+      name,
+      category: String(raw.categoryName || raw.category || categoryDefault),
+      menuType: String(raw.menuType || menuTypeDefault),
+      isVeg,
+      isBestseller: Boolean(raw.isBestseller || bestsellerIds.has(skuId)),
+      description: String(raw.description || raw.shortDescription || '').slice(0, 260),
+      image: proxyImage(rawImg),
+      rawImageUrl: rawImg || null,
+      basePrice: Math.min(...finalSizes.map((s) => s.price)),
+      sizes: finalSizes,
+      crusts,
+      available: true,
+      storeId: store?.storeId || '',
+      source: 'live_mcp'
+    });
+  };
+
+  for (const c of extractList(rawCombos)) pushEntry(c, 'DYNAMIC_COMBO', 'Combos');
+  for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', p.categoryName || p.category || 'Pizzas');
+
+  const categories = [...new Set(items.map((i) => i.category))];
+  return {
+    source: 'live_mcp',
+    store,
+    syncedAt: new Date().toISOString(),
+    ttlSeconds: 180,
+    items,
+    removedUnavailable,
+    categories,
+    notice: `Synced ${items.length} live available items (${removedUnavailable.length} unavailable removed) from Domino's India MCP.`
+  };
+}

@@ -1,0 +1,19 @@
+{
+  "name": "s-dominos-ordering",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "S Domino's Ordering — location-aware ordering, automatic menu/price/image syncing, profile bulk orders, wallet QR payments, support chat, rate-limited proxy, and admin fulfillment panel.",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test:live": "node scripts/self-test.mjs",
+    "check": "node --check server.js && node --check server/store.js && node --check server/proxy.js && node --check server/dominosClient.js && node --check server/bulkEngine.js && node --check server/catalog.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "multer": "^2.0.1",
+    "qrcode": "^1.5.4",
+    "undici": "^7.10.0"
+  }
+}
