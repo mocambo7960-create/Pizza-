@@ -857,6 +857,22 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       responsePreview: JSON.stringify(maskSensitive(unwrapped)).slice(0, 600)
     });
     assertToolNotError(result, toolName);
+    const inlineExp =
+      toolName !== 'manage-auth-otp' &&
+      toolName !== 'refresh-auth-token' &&
+      unwrapped &&
+      typeof unwrapped === 'object' &&
+      (/session\s*(expired|invalid|not\s*found)|token\s*(expired|invalid)|re-?login|unauthoriz|please\s*login/i.test(
+        String(unwrapped.error || unwrapped.message || '')
+      ) ||
+        /^(SESSION_EXPIRED|TOKEN_EXPIRED|AUTH_EXPIRED|UNAUTHORIZED|401)$/i.test(String(unwrapped.code || '')));
+    if (inlineExp) {
+      const expErr = new Error(String(unwrapped.error || unwrapped.message || 'Domino\'s session expired.'));
+      expErr.code = 'SESSION_EXPIRED';
+      expErr.status = 401;
+      expErr.data = unwrapped;
+      throw expErr;
+    }
     return { ok: true, data: unwrapped, argsSent: maskSensitive(finalArgs), latencyMs, viaProxy, source: 'live_mcp' };
   } catch (err) {
     err.argsSent = err.argsSent || maskSensitive(finalArgs);
@@ -873,7 +889,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       closeMcpTransportSession();
       return await callDominosTool(toolName, args, account, { ...meta, _retriedStaleSession: true });
     }
-    if (err.code === 'SESSION_EXPIRED' && account?.sessionToken && toolName !== 'refresh-auth-token') {
+    if (err.code === 'SESSION_EXPIRED' && account?.sessionToken && toolName !== 'refresh-auth-token' && !meta._retriedRefresh) {
       try {
         const refreshArgs = adaptArgsToSchema('refresh-auth-token', { sessionToken: account.sessionToken });
         const refreshed = await mcpJsonRpc(
@@ -883,22 +899,42 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
         );
         assertToolNotError(refreshed.result, 'refresh-auth-token');
         const rData = unwrapToolPayload(refreshed.result);
-        const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'authToken', 'accessToken']);
-        if (newTok) {
-          account.sessionToken = String(newTok);
+        const rInlineErr = rData && typeof rData === 'object' ? String(rData.error || '') : '';
+        if (rInlineErr && /session|token|expir|invalid|login|unauthoriz/i.test(rInlineErr)) {
+          throw new Error(rInlineErr);
+        }
+        const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'newSessionToken', 'authToken', 'accessToken', 'token']);
+        if (newTok && typeof newTok === 'string' && newTok.length >= 12) {
+          account.sessionToken = newTok.trim();
           account.lastRefreshedAt = new Date().toISOString();
           account.status = 'active';
           account.lastError = '';
           store.saveSoon();
-          const retryArgs = adaptArgsToSchema(toolName, { ...args, sessionToken: account.sessionToken });
+          const retrySource = { ...args, sessionToken: account.sessionToken };
+          if (account.cartId && retrySource.cartId === undefined && (schemaAcceptsCartId(toolName) || meta._forceCartId)) {
+            retrySource.cartId = account.cartId;
+          }
+          const retryArgs = adaptArgsToSchema(toolName, retrySource);
           const retry = await mcpJsonRpc('tools/call', { name: toolName, arguments: retryArgs }, meta);
+          const retryData = unwrapToolPayload(retry.result);
+          captureSessionContext(account, retryData);
           assertToolNotError(retry.result, toolName);
-          return { ok: true, data: unwrapToolPayload(retry.result), latencyMs: retry.latencyMs, viaProxy: retry.viaProxy, source: 'live_mcp', refreshed: true };
+          const retryInlineExp =
+            retryData &&
+            typeof retryData === 'object' &&
+            /session\s*(expired|invalid|not\s*found)|token\s*(expired|invalid)|re-?login|unauthoriz/i.test(
+              String(retryData.error || retryData.message || '')
+            );
+          if (retryInlineExp) {
+            throw new Error(String(retryData.error || retryData.message || 'Session still expired after refresh.'));
+          }
+          return { ok: true, data: retryData, argsSent: maskSensitive(retryArgs), latencyMs: retry.latencyMs, viaProxy: retry.viaProxy, source: 'live_mcp', refreshed: true };
         }
       } catch (refreshErr) {
         account.status = 'expired';
         account.lastError = `Token refresh failed: ${refreshErr.message}`;
         store.saveSoon();
+        err.message = `Domino's session expired and could not be refreshed automatically (${refreshErr.message}). Re-verify OTP in Admin → Sessions & Live OTP.`;
       }
       account.status = 'expired';
       account.lastError = err.message;
@@ -1161,52 +1197,47 @@ export function getSessionRouterStats() {
 async function obtainCartIdForSession(session, meta = {}) {
   const probeLog = [];
   if (!session || !session.sessionToken) {
-    return { cartId: '', probeLog: [{ tool: '(none)', ok: false, error: 'No active OTP-verified session' }] };
+    return { cartId: '', sessionExpired: true, sessionExpiredMessage: 'No active OTP-verified session.', probeLog: [{ tool: '(none)', ok: false, error: 'No active OTP-verified session' }] };
   }
   if (session.cartId) {
-    return { cartId: String(session.cartId), probeLog: [{ tool: 'cached', ok: true, cartIdFound: true }] };
+    return { cartId: String(session.cartId), sessionExpired: false, probeLog: [{ tool: 'cached', ok: true, cartIdFound: true }] };
   }
 
   const probeMeta = { ...meta, _skipSchemaRefresh: true, skipUserLimit: true };
-  const buildInitArgs = (toolName) => {
-    const schema = liveToolsMap.get(toolName)?.inputSchema;
+  let discoveredStoreId = String(meta.storeId || deepFindValue(session.selectedStore, ['storeId', 'storeCode', 'store_id'], 4) || '').trim();
+  let sessionExpired = false;
+  let sessionExpiredMessage = '';
+
+  const buildInitArgs = () => {
+    const schema = liveToolsMap.get('initialize-shopping-cart')?.inputSchema;
     const rawProps = schema?.properties || {};
     const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
     const targetProps = wrapperKey ? rawProps[wrapperKey].properties : rawProps;
     const args = {};
     const lat = meta.geo?.lat ?? deepFindValue(session.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session.selectedAddress, ['latitude', 'lat'], 4);
     const lng = meta.geo?.lng ?? deepFindValue(session.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session.selectedAddress, ['longitude', 'lng', 'lon'], 4);
-    const sid = meta.storeId || deepFindValue(session.selectedStore, ['storeId', 'storeCode', 'store_id'], 4);
     if (lat !== undefined && lat !== null && String(lat).trim() !== '' && targetProps.latitude) args.latitude = String(lat);
     if (lng !== undefined && lng !== null && String(lng).trim() !== '' && targetProps.longitude) args.longitude = String(lng);
-    if (sid && targetProps.storeId) args.storeId = String(sid);
+    if (discoveredStoreId && targetProps.storeId) args.storeId = String(discoveredStoreId);
+    if (targetProps.cartItems) {
+      args.cartItems = targetProps.cartItems?.properties?.cartItems ? { cartItems: [] } : [];
+    }
     return args;
   };
 
-  // Order matters: check existing cart first, then initialize a brand-new real cart, then read-only fallbacks
-  const dynamicOtherCartTools = liveToolsList
-    .map((t) => t.name)
-    .filter((name) => /cart/i.test(name) && name !== 'place-order' && name !== 'get-existing-cart' && name !== 'initialize-shopping-cart' && name !== 'get-applicable-promos');
-
-  const candidates = [
-    ...new Set([
-      'get-existing-cart',
-      'initialize-shopping-cart',
-      ...dynamicOtherCartTools,
-      'get-saved-addresses',
-      'get-recent-orders-for-reorder',
-      'get-wallet-and-loyalty-balance',
-      'get-bestsellers',
-      'get-combos'
-    ])
-  ];
-
-  for (const helperTool of candidates) {
-    if (liveToolsList.length && !liveToolsMap.has(helperTool)) continue;
-    const helperArgs = helperTool === 'initialize-shopping-cart' ? buildInitArgs(helperTool) : {};
+  const runProbe = async (helperTool, helperArgs = {}) => {
+    if (liveToolsList.length && !liveToolsMap.has(helperTool)) return { stopped: false };
     try {
       const resp = await callDominosTool(helperTool, helperArgs, session, probeMeta);
       const cid = extractCartIdFromPayload(resp.data);
+      const foundSid = deepFindValue(resp.data, ['storeId', 'storeCode', 'store_id'], 3);
+      if (foundSid && !discoveredStoreId) {
+        discoveredStoreId = String(foundSid).trim();
+        if (!session.selectedStore) {
+          session.selectedStore = { storeId: discoveredStoreId };
+          store.saveSoon();
+        }
+      }
       const keys = resp.data && typeof resp.data === 'object' ? Object.keys(resp.data).slice(0, 12) : [];
       const inlineMsg =
         resp.data && typeof resp.data === 'object'
@@ -1216,27 +1247,67 @@ async function obtainCartIdForSession(session, meta = {}) {
         session.cartId = cid;
         store.saveSoon();
       }
-      const entry = {
+      probeLog.push({
         tool: helperTool,
         ok: true,
         keys,
         cartIdFound: Boolean(session.cartId),
+        ...(resp.refreshed ? { tokenRefreshed: true } : {}),
+        ...(foundSid ? { storeIdFound: String(foundSid) } : {}),
         ...(inlineMsg && !cid ? { message: inlineMsg } : {})
-      };
-      if (helperTool === 'initialize-shopping-cart' && !cid) {
-        entry.initSchema = liveToolsMap.get('initialize-shopping-cart')?.inputSchema || null;
-      }
-      probeLog.push(entry);
-      if (session.cartId) return { cartId: String(session.cartId), probeLog };
+      });
+      return { stopped: Boolean(session.cartId) };
     } catch (err) {
-      const entry = { tool: helperTool, ok: false, error: String(err.message || '').slice(0, 160) };
-      if (helperTool === 'initialize-shopping-cart') {
-        entry.initSchema = liveToolsMap.get('initialize-shopping-cart')?.inputSchema || null;
+      probeLog.push({
+        tool: helperTool,
+        ok: false,
+        code: err.code || 'ERR',
+        error: String(err.message || '').slice(0, 200)
+      });
+      if (err.code === 'SESSION_EXPIRED') {
+        sessionExpired = true;
+        sessionExpiredMessage = String(err.message || 'Domino\'s session expired.');
+        return { stopped: true };
       }
-      probeLog.push(entry);
+      return { stopped: false };
     }
+  };
+
+  // 1) Check existing cart first (triggers automatic refresh-auth-token if Domino's says Session expired!)
+  if ((await runProbe('get-existing-cart', {})).stopped) {
+    return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
   }
-  return { cartId: String(session.cartId || ''), probeLog };
+  // 2) Check saved addresses (also catches session expiry immediately & revives token via refresh-auth-token)
+  if ((await runProbe('get-saved-addresses', {})).stopped) {
+    return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
+  }
+  // 3) Call get-combos to discover the real storeId if unknown
+  if ((await runProbe('get-combos', {})).stopped) {
+    return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
+  }
+  // 4) Initialize a brand-new real cart using exact Domino's nested schema: { storeId, latitude, longitude, cartItems: { cartItems: [] } }
+  const initArgs = buildInitArgs();
+  if (initArgs.storeId && initArgs.latitude && initArgs.longitude) {
+    if ((await runProbe('initialize-shopping-cart', initArgs)).stopped) {
+      return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
+    }
+  } else {
+    probeLog.push({
+      tool: 'initialize-shopping-cart',
+      ok: false,
+      skipped: true,
+      error: `Missing required init fields (storeId=${Boolean(initArgs.storeId)}, lat=${Boolean(initArgs.latitude)}, lng=${Boolean(initArgs.longitude)})`
+    });
+  }
+  // 5) Read-only fallbacks with required params
+  for (const [tName, tArgs] of [
+    ['get-bestsellers', { type: 'BESTSELLER' }],
+    ['get-recent-orders-for-reorder', {}],
+    ['get-wallet-and-loyalty-balance', {}]
+  ]) {
+    if ((await runProbe(tName, tArgs)).stopped) break;
+  }
+  return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
 }
 
 /**
@@ -1331,6 +1402,12 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
         if (/cartid.*required/i.test(inlineErr) && session) {
           const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo });
           cartProbeLog = discovered.probeLog;
+          if (discovered.sessionExpired) {
+            const expErr = new Error(discovered.sessionExpiredMessage || 'Domino\'s session expired. Re-verify OTP in Admin → Sessions & Live OTP.');
+            expErr.code = 'SESSION_EXPIRED';
+            expErr.status = 401;
+            throw decorateError(expErr, resp.data, resp.argsSent);
+          }
           if (discovered.cartId) {
             resp = await callDominosTool(
               'resolve-delivery-store',
@@ -1377,7 +1454,12 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
         if (/cartid.*required/i.test(err.message || '') && session && !err._retriedCartId && err.code !== 'CART_ID_REQUIRED') {
           const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo });
           cartProbeLog = discovered.probeLog;
-          if (discovered.cartId) {
+          if (discovered.sessionExpired) {
+            const expErr = new Error(discovered.sessionExpiredMessage || 'Domino\'s session expired. Re-verify OTP in Admin → Sessions & Live OTP.');
+            expErr.code = 'SESSION_EXPIRED';
+            expErr.status = 401;
+            err = decorateError(expErr, err.data || null, err.argsSent || null);
+          } else if (discovered.cartId) {
             try {
               const retry = await callDominosTool(
                 'resolve-delivery-store',

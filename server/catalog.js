@@ -279,6 +279,7 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     const sizes = rawSizes
       .map((s, idx) => ({
         sizeId: s.sizeId ?? s.size_id ?? s.id ?? idx + 1,
+        ...(s.skuId || s.sku_id ? { skuId: String(s.skuId || s.sku_id) } : {}),
         name: String(s.name || s.sizeName || s.label || `Option ${idx + 1}`),
         price: toNum(s.price ?? s.sellingPrice ?? s.finalPrice ?? s.offerPrice ?? s.discountedPrice ?? s.mrp ?? s.amount ?? raw.price ?? 0),
         crusts: Array.isArray(s.crusts) ? s.crusts : null
