@@ -756,6 +756,18 @@ function unwrapToolPayload(result) {
   return result;
 }
 
+const SESSION_AUTH_ERR_MSG_RE = /otp\s*session\s*required|session\s*(expired|invalid|not\s*found|required|missing)|token\s*(expired|invalid|required)|re-?login|unauthoriz|please\s*login|auth(?:entication)?\s*required|login\s*required/i;
+const SESSION_AUTH_ERR_CODE_RE = /^(SESSION_EXPIRED|SESSION_REQUIRED|OTP_REQUIRED|OTP_SESSION_REQUIRED|TOKEN_EXPIRED|AUTH_EXPIRED|AUTH_REQUIRED|UNAUTHORIZED|401)$/i;
+
+function isSessionAuthError(payload) {
+  if (!payload) return false;
+  if (typeof payload === 'string') return SESSION_AUTH_ERR_MSG_RE.test(payload);
+  if (typeof payload !== 'object') return false;
+  const msg = String(payload.error || payload.message || payload.text || '');
+  const code = String(payload.code || '');
+  return SESSION_AUTH_ERR_MSG_RE.test(msg) || SESSION_AUTH_ERR_CODE_RE.test(code);
+}
+
 function assertToolNotError(result, toolName) {
   if (!result || result.isError !== true) return;
   const payload = unwrapToolPayload(result);
@@ -764,7 +776,7 @@ function assertToolNotError(result, toolName) {
     (typeof payload === 'string' ? payload : `Domino's tool "${toolName}" returned an error.`);
   const msg = String(rawMsg).slice(0, 500);
   const err = new Error(msg);
-  err.code = /sessionToken|unauthoriz|expired|login required|401/i.test(msg)
+  err.code = isSessionAuthError(payload) || SESSION_AUTH_ERR_MSG_RE.test(msg)
     ? 'SESSION_EXPIRED'
     : /invalid otp|wrong otp|otp/i.test(msg)
     ? 'OTP_ERROR'
@@ -861,14 +873,9 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
     const inlineExp =
       toolName !== 'manage-auth-otp' &&
       toolName !== 'refresh-auth-token' &&
-      unwrapped &&
-      typeof unwrapped === 'object' &&
-      (/session\s*(expired|invalid|not\s*found)|token\s*(expired|invalid)|re-?login|unauthoriz|please\s*login/i.test(
-        String(unwrapped.error || unwrapped.message || '')
-      ) ||
-        /^(SESSION_EXPIRED|TOKEN_EXPIRED|AUTH_EXPIRED|UNAUTHORIZED|401)$/i.test(String(unwrapped.code || '')));
+      isSessionAuthError(unwrapped);
     if (inlineExp) {
-      const expErr = new Error(String(unwrapped.error || unwrapped.message || 'Domino\'s session expired.'));
+      const expErr = new Error(String(unwrapped.error || unwrapped.message || 'Domino\'s OTP session required or expired.'));
       expErr.code = 'SESSION_EXPIRED';
       expErr.status = 401;
       expErr.data = unwrapped;
@@ -900,9 +907,8 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
         );
         assertToolNotError(refreshed.result, 'refresh-auth-token');
         const rData = unwrapToolPayload(refreshed.result);
-        const rInlineErr = rData && typeof rData === 'object' ? String(rData.error || '') : '';
-        if (rInlineErr && /session|token|expir|invalid|login|unauthoriz/i.test(rInlineErr)) {
-          throw new Error(rInlineErr);
+        if (isSessionAuthError(rData)) {
+          throw new Error(String(rData?.error || rData?.message || 'Refresh rejected: OTP session required.'));
         }
         const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'newSessionToken', 'authToken', 'accessToken', 'token']);
         if (newTok && typeof newTok === 'string' && newTok.length >= 12) {
@@ -918,28 +924,25 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
           const retryArgs = adaptArgsToSchema(toolName, retrySource);
           const retry = await mcpJsonRpc('tools/call', { name: toolName, arguments: retryArgs }, meta);
           const retryData = unwrapToolPayload(retry.result);
-          captureSessionContext(account, retryData);
+          captureSessionContext(account, retryData, meta);
           assertToolNotError(retry.result, toolName);
-          const retryInlineExp =
-            retryData &&
-            typeof retryData === 'object' &&
-            /session\s*(expired|invalid|not\s*found)|token\s*(expired|invalid)|re-?login|unauthoriz/i.test(
-              String(retryData.error || retryData.message || '')
-            );
-          if (retryInlineExp) {
-            throw new Error(String(retryData.error || retryData.message || 'Session still expired after refresh.'));
+          if (isSessionAuthError(retryData)) {
+            throw new Error(String(retryData?.error || retryData?.message || 'Session still expired after refresh.'));
           }
           return { ok: true, data: retryData, argsSent: maskSensitive(retryArgs), latencyMs: retry.latencyMs, viaProxy: retry.viaProxy, source: 'live_mcp', refreshed: true };
         }
+        throw new Error(String(rData?.error || rData?.message || 'No renewed sessionToken returned.'));
       } catch (refreshErr) {
         account.status = 'expired';
         account.lastError = `Token refresh failed: ${refreshErr.message}`;
-        store.saveSoon();
-        err.message = `Domino's session expired and could not be refreshed automatically (${refreshErr.message}). Re-verify OTP in Admin → Sessions & Live OTP.`;
+        store.save();
+        purgeSessionRuntimeCaches(account.id, account.label);
+        err.message = `Domino's OTP session expired and could not be refreshed (${refreshErr.message}). Verify a fresh OTP in Admin → Sessions & Live OTP.`;
       }
       account.status = 'expired';
       account.lastError = err.message;
-      store.saveSoon();
+      store.save();
+      purgeSessionRuntimeCaches(account.id, account.label);
     }
     throw err;
   }
