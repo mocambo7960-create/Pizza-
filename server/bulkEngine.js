@@ -471,6 +471,7 @@ async function buildLiveCartOnAccount(
   if (summary.cartId) {
     leg.dominosCartId = summary.cartId;
     account.cartId = summary.cartId;
+    account.cartHasBootstrapItem = false;
   }
   leg.cartSummary = {
     ...summary,

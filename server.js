@@ -621,6 +621,8 @@ app.post('/api/location/resolve', async (req, res) => {
               assignedSessionId: err.assignedSessionId || null,
               toolNames: err.toolNames || [],
               cartProbeLog: err.cartProbeLog || [],
+              resolveAttempts: err.resolveAttempts || [],
+              discoveredStoreId: err.discoveredStoreId || null,
               toolSchemaInfo: err.toolSchemaInfo || null,
               rawData: err.rawData || null
             }
