@@ -8,7 +8,7 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "test:live": "node scripts/self-test.mjs",
-    "check": "node --check server.js && node --check server/store.js && node --check server/proxy.js && node --check server/dominosClient.js && node --check server/bulkEngine.js && node --check server/catalog.js"
+    "check": "node --check server.js && node --check server/store.js && node --check server/proxy.js && node --check server/geocoder.js && node --check server/dominosClient.js && node --check server/bulkEngine.js && node --check server/catalog.js"
   },
   "dependencies": {
     "express": "^5.1.0",

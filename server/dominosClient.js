@@ -1,41 +1,118 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { store, UPLOAD_DIR } from './store.js';
 import { proxiedFetch, maskProxyUrl, isAllowedImageUrl } from './proxy.js';
-import { searchIndiaPlaces, reverseGeocodeIndia } from './geocoder.js';
-import { MCP_TOOLS_SPEC, normalizeLiveMcpMenu, extractList } from './catalog.js';
+import { searchIndiaPlaces, reverseGeocodeIndia, toValidCoord, hasValidCoords } from './geocoder.js';
+import {
+  MCP_TOOLS_SPEC,
+  normalizeLiveMcpMenu,
+  extractList,
+  extractCategoryList,
+  parseMoneyNum,
+  extractDisplayText,
+  normalizeDominosImageUrl
+} from './catalog.js';
 
 export const CATALOG_IMG_DIR = path.join(UPLOAD_DIR, 'catalog');
 fs.mkdirSync(CATALOG_IMG_DIR, { recursive: true });
 
-let mcpSessionHeader = null;
-let mcpInitialized = false;
+// Per-account MCP transport sessions (prevents cross-user/cross-account Mcp-Session-Id clobbering!)
+const mcpTransports = new Map();
 let lastProbeResult = null;
 let autoSyncTimer = null;
 let lastAutoSyncAt = null;
 let lastAutoSyncSummary = null;
 
+function getTransportState(key = 'shared') {
+  const k = String(key || 'shared');
+  if (!mcpTransports.has(k)) {
+    mcpTransports.set(k, { sessionHeader: null, initialized: false, inFlightInit: null, lastUsedAt: 0 });
+  }
+  return mcpTransports.get(k);
+}
+
 function mimeToExt(ct = '') {
-  if (ct.includes('png')) return 'png';
-  if (ct.includes('webp')) return 'webp';
-  if (ct.includes('gif')) return 'gif';
+  const low = String(ct || '').toLowerCase();
+  if (low.includes('png')) return 'png';
+  if (low.includes('webp')) return 'webp';
+  if (low.includes('gif')) return 'gif';
   return 'jpg';
 }
 
-export function closeMcpTransportSession() {
-  const hadSession = Boolean(mcpSessionHeader || mcpInitialized);
-  mcpSessionHeader = null;
-  mcpInitialized = false;
+export function detectImageExt(buf, contentType = '') {
+  if (!Buffer.isBuffer(buf) || buf.byteLength < 100 || buf.byteLength > 5 * 1024 * 1024) return null;
+  // Magic byte verification (works even if CDN sends application/octet-stream)
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'gif';
+  if (
+    buf.byteLength >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.startsWith('image/')) return mimeToExt(ct);
+  return null;
+}
+
+function writeFileAtomicSync(targetPath, buffer) {
+  const tmp = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, buffer);
+  fs.renameSync(tmp, targetPath);
+}
+
+export function makeSafeSkuFileBase(skuId) {
+  const raw = String(skuId || '').trim();
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (clean.length <= 56 && clean === raw) return clean;
+  const hash = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 8);
+  return `${clean.slice(0, 47)}_${hash}`;
+}
+
+export function findCachedImageFile(fileBase) {
+  for (const ext of ['jpg', 'png', 'webp', 'gif']) {
+    const fp = path.join(CATALOG_IMG_DIR, `${fileBase}.${ext}`);
+    try {
+      const st = fs.statSync(fp);
+      if (st.isFile() && st.size >= 100) return path.basename(fp);
+    } catch {
+      // missing
+    }
+  }
+  return null;
+}
+
+export function closeMcpTransportSession(transportKey = null) {
+  if (transportKey === null || transportKey === undefined) {
+    let closed = false;
+    for (const st of mcpTransports.values()) {
+      if (st.sessionHeader || st.initialized) closed = true;
+    }
+    mcpTransports.clear();
+    return { closed, at: new Date().toISOString() };
+  }
+  const k = String(transportKey || 'shared');
+  const st = mcpTransports.get(k);
+  const hadSession = Boolean(st?.sessionHeader || st?.initialized);
+  mcpTransports.delete(k);
   return { closed: hadSession, at: new Date().toISOString() };
 }
 
 export function getAutoSyncStatus() {
+  let hasActiveMcpSession = false;
+  for (const st of mcpTransports.values()) {
+    if (st.sessionHeader) { hasActiveMcpSession = true; break; }
+  }
   return {
     enabled: Boolean(store.state.settings.menuAutoSync !== false),
     intervalSeconds: Number(store.state.settings.menuTtlSeconds || 180),
     lastAutoSyncAt,
     lastAutoSyncSummary,
-    hasActiveMcpSession: Boolean(mcpSessionHeader)
+    hasActiveMcpSession,
+    activeTransports: mcpTransports.size
   };
 }
 
@@ -44,17 +121,25 @@ export function startMenuAutoSyncScheduler() {
   const intervalMs = Math.max(60_000, Number(store.state.settings.menuTtlSeconds || 180) * 1000);
   autoSyncTimer = setInterval(async () => {
     if (store.state.settings.menuAutoSync === false) return;
-    const storeIds = Object.keys(store.state.menuCache || {}).filter((k) => k && k !== 'NONE');
-    if (!storeIds.length) return;
+    // Deduplicate menuCache entries (aliases like storeId + geoKey point to the same store)
+    const uniqueEntries = new Map();
+    for (const [k, menu] of Object.entries(store.state.menuCache || {})) {
+      if (!k || k === 'NONE' || !menu?.store) continue;
+      const realId = String(menu.store.storeId || menu.store.cacheKey || k).trim();
+      if (!realId || uniqueEntries.has(realId)) continue;
+      if (menu.store.storeId || hasValidCoords(menu.store.lat, menu.store.lng)) {
+        uniqueEntries.set(realId, menu);
+      }
+    }
+    const targets = [...uniqueEntries.values()].slice(0, 5);
+    if (!targets.length) return;
     let refreshed = 0;
     let priceChanges = 0;
-    for (const sid of storeIds.slice(0, 5)) {
+    for (const prev of targets) {
       try {
-        const prev = store.state.menuCache[sid];
-        if (!prev?.store?.storeId) continue;
         const prevPrices = new Map((prev?.items || []).map((i) => [i.skuId, i.basePrice]));
-        const next = await syncLiveMenuForStore(prev.store, { forceRefresh: true, userId: 'system_autosync' });
-        refreshed += 1;
+        const next = await syncLiveMenuForStore({ ...prev.store }, { forceRefresh: true, userId: 'system_autosync' });
+        if (!next.staleFallback) refreshed += 1;
         for (const it of next.items || []) {
           if (prevPrices.has(it.skuId) && prevPrices.get(it.skuId) !== it.basePrice) priceChanges += 1;
         }
@@ -63,78 +148,134 @@ export function startMenuAutoSyncScheduler() {
       }
     }
     lastAutoSyncAt = new Date().toISOString();
-    lastAutoSyncSummary = `Attempted refresh for ${refreshed}/${Math.min(5, storeIds.length)} live store(s); ${priceChanges} price delta(s) detected.`;
+    lastAutoSyncSummary = `Attempted refresh for ${refreshed}/${targets.length} live store(s); ${priceChanges} price delta(s) detected.`;
   }, intervalMs);
   autoSyncTimer.unref?.();
 }
 
-export async function captureAndCacheMenuImages(menu, userId = 'system') {
-  if (!menu?.items?.length) return menu;
-  const overrides = store.state.settings.imageOverrides || {};
-  let capturedCount = 0;
+const inFlightImageDownloads = new Map();
 
-  const normalizeImg = (raw) => {
-    const s = String(raw || '').trim();
-    if (!s) return '';
-    if (s.startsWith('//')) return `https:${s}`;
-    if (s.startsWith('/')) return `https://cdn.jflimages.co.in${s}`;
-    return s;
-  };
+export async function cacheImageFromUrl(rawUrl, fileBase, userId = 'system') {
+  const normalized = normalizeDominosImageUrl(rawUrl);
+  if (!normalized || normalized.startsWith('/catalog-images/') || normalized.startsWith('/images/')) return normalized || null;
+  if (!isAllowedImageUrl(normalized)) return null;
 
-  const queue = [];
-  for (const item of menu.items) {
-    if (overrides[item.skuId]) {
-      item.image = overrides[item.skuId];
-      continue;
-    }
-    const rawUrl = normalizeImg(item.rawImageUrl);
-    if (!rawUrl || !isAllowedImageUrl(rawUrl)) continue;
-    const safeSku = String(item.skuId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
-    const existing = ['jpg', 'png', 'webp', 'gif']
-      .map((ext) => path.join(CATALOG_IMG_DIR, `${safeSku}.${ext}`))
-      .find((fp) => fs.existsSync(fp));
-    if (existing) {
-      item.image = `/catalog-images/${path.basename(existing)}`;
-      continue;
-    }
-    if (queue.length < 120) queue.push({ item, rawUrl, safeSku });
+  const existing = findCachedImageFile(fileBase);
+  if (existing) return `/catalog-images/${existing}`;
+
+  if (inFlightImageDownloads.has(fileBase)) {
+    return await inFlightImageDownloads.get(fileBase);
   }
 
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
-    while (cursor < queue.length) {
-      const task = queue[cursor++];
-      if (!task) break;
-      try {
-        const resp = await proxiedFetch(
-          task.rawUrl,
-          {
-            method: 'GET',
-            headers: {
-              Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-              Referer: 'https://pizzaonline.dominos.co.in/',
-              'User-Agent': 's-dominos-ordering/1.2'
-            }
-          },
-          { userId, endpoint: `image-capture:${task.safeSku}`, timeoutMs: 10_000, skipUserLimit: true }
-        );
-        const ct = resp.headers.get('content-type') || '';
-        if (resp.ok && ct.startsWith('image/') && resp.buffer.byteLength <= 5 * 1024 * 1024) {
-          const ext = mimeToExt(ct);
-          const filename = `${task.safeSku}.${ext}`;
-          fs.writeFileSync(path.join(CATALOG_IMG_DIR, filename), resp.buffer);
-          task.item.image = `/catalog-images/${filename}`;
-          task.item.imageCaptured = true;
-          capturedCount += 1;
+  const job = (async () => {
+    try {
+      const resp = await proxiedFetch(
+        normalized,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            Referer: 'https://pizzaonline.dominos.co.in/',
+            'User-Agent': 's-dominos-ordering/1.3'
+          }
+        },
+        {
+          userId,
+          endpoint: `image-cache:${fileBase.slice(0, 32)}`,
+          timeoutMs: 10_000,
+          skipUserLimit: true,
+          skipQuota: true,
+          directFirst: true
         }
-      } catch {
-        // Keep proxied image URL if local capture fails
+      );
+      if (!resp.ok) return null;
+      const ext = detectImageExt(resp.buffer, resp.headers.get('content-type') || '');
+      if (!ext) return null;
+      const filename = `${fileBase}.${ext}`;
+      writeFileAtomicSync(path.join(CATALOG_IMG_DIR, filename), resp.buffer);
+      return `/catalog-images/${filename}`;
+    } catch {
+      return null;
+    } finally {
+      inFlightImageDownloads.delete(fileBase);
+    }
+  })();
+
+  inFlightImageDownloads.set(fileBase, job);
+  return await job;
+}
+
+export async function captureAndCacheMenuImages(menu, userId = 'system', { background = false } = {}) {
+  if (!menu?.items?.length) return menu;
+  const overrides = store.state.settings.imageOverrides || {};
+  let existingCount = 0;
+  let capturedCount = 0;
+  const queue = [];
+
+  for (const item of menu.items) {
+    const safeSku = makeSafeSkuFileBase(item.skuId);
+    const legacySku = String(item.skuId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+    if (overrides[item.skuId] || overrides[legacySku]) {
+      item.image = overrides[item.skuId] || overrides[legacySku];
+      item.imageCaptured = true;
+      existingCount += 1;
+      continue;
+    }
+    const existing = findCachedImageFile(safeSku) || (legacySku !== safeSku ? findCachedImageFile(legacySku) : null);
+    if (existing) {
+      item.image = `/catalog-images/${existing}`;
+      item.imageCaptured = true;
+      existingCount += 1;
+    } else {
+      const rawUrl = normalizeDominosImageUrl(item.rawImageUrl || item.image);
+      if (rawUrl && !rawUrl.startsWith('/catalog-images/') && !rawUrl.startsWith('/images/') && !rawUrl.startsWith('/api/') && isAllowedImageUrl(rawUrl) && queue.length < 350) {
+        queue.push({ target: item, rawUrl, fileBase: safeSku });
       }
     }
-  });
-  await Promise.all(workers);
+    // Also queue combo option images
+    for (const grp of item.comboGroups || []) {
+      for (const opt of grp.options || []) {
+        const optBase = makeSafeSkuFileBase(`opt_${opt.skuId}`);
+        const optExisting = findCachedImageFile(optBase);
+        if (optExisting) {
+          opt.image = `/catalog-images/${optExisting}`;
+        } else {
+          const optUrl = normalizeDominosImageUrl(opt.rawImageUrl || opt.image);
+          if (optUrl && !optUrl.startsWith('/catalog-images/') && !optUrl.startsWith('/images/') && !optUrl.startsWith('/api/') && isAllowedImageUrl(optUrl) && queue.length < 350) {
+            queue.push({ target: opt, rawUrl: optUrl, fileBase: optBase });
+          }
+        }
+      }
+    }
+  }
 
-  menu.capturedImagesCount = capturedCount;
+  const runDownloads = async () => {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+      while (cursor < queue.length) {
+        const task = queue[cursor++];
+        if (!task) break;
+        const localUrl = await cacheImageFromUrl(task.rawUrl, task.fileBase, userId);
+        if (localUrl) {
+          task.target.image = localUrl;
+          task.target.imageCaptured = true;
+          capturedCount += 1;
+        }
+      }
+    });
+    await Promise.all(workers);
+    menu.capturedImagesCount = existingCount + capturedCount;
+    if (capturedCount > 0) store.saveSoon();
+  };
+
+  menu.capturedImagesCount = existingCount;
+  if (queue.length) {
+    if (background) {
+      runDownloads().catch(() => {});
+    } else {
+      await runDownloads();
+    }
+  }
   return menu;
 }
 
@@ -165,28 +306,35 @@ function parseMcpResponseBody(rawText, contentType = '') {
 
 export async function mcpJsonRpc(method, params = {}, meta = {}, isNotification = false) {
   const endpoint = store.state.settings.mcpEndpoint || 'https://genai-prod-ext.dominos.co.in/order-mcp/mcp';
+  const transportKey = meta.transportKey || 'shared';
+  const tState = getTransportState(transportKey);
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
-    'User-Agent': 's-dominos-ordering/1.2'
+    'User-Agent': 's-dominos-ordering/1.3'
   };
-  if (mcpInitialized && method !== 'initialize') {
+  if (tState.initialized && method !== 'initialize') {
     headers['MCP-Protocol-Version'] = '2025-03-26';
   }
-  if (mcpSessionHeader) headers['Mcp-Session-Id'] = mcpSessionHeader;
+  if (tState.sessionHeader) headers['Mcp-Session-Id'] = tState.sessionHeader;
 
   const payload = isNotification
     ? { jsonrpc: '2.0', method, params }
-    : { jsonrpc: '2.0', id: Date.now(), method, params };
+    : { jsonrpc: '2.0', id: `${Date.now()}-${Math.floor(Math.random() * 10000)}`, method, params };
 
   const res = await proxiedFetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) }, {
     userId: meta.userId || 'system',
     endpoint: `mcp:${method}${params?.name ? '/' + params.name : ''}`,
-    timeoutMs: meta.timeoutMs || 18_000
+    timeoutMs: meta.timeoutMs || 18_000,
+    skipUserLimit: Boolean(meta.skipUserLimit),
+    highLoadBoost: Boolean(meta.highLoadBoost)
   });
 
   const newSession = res.headers.get('mcp-session-id');
-  if (newSession) mcpSessionHeader = newSession;
+  if (newSession) {
+    tState.sessionHeader = newSession;
+    tState.lastUsedAt = Date.now();
+  }
 
   if (res.status === 403) {
     const cfPop = res.headers.get('x-amz-cf-pop') || '';
@@ -209,7 +357,7 @@ export async function mcpJsonRpc(method, params = {}, meta = {}, isNotification 
     err.latencyMs = res.latencyMs;
     throw err;
   }
-  if (res.status === 404 && mcpSessionHeader && method !== 'initialize') {
+  if (res.status === 404 && tState.sessionHeader && method !== 'initialize') {
     const err = new Error('MCP session expired on Domino\'s server (HTTP 404).');
     err.code = 'MCP_SESSION_STALE';
     err.status = 404;
@@ -232,7 +380,7 @@ export async function mcpJsonRpc(method, params = {}, meta = {}, isNotification 
     const err = new Error(msg);
     err.code = isMcpTransportSessionError(msg)
       ? 'MCP_SESSION_STALE'
-      : /sessiontoken|otp\s*session\s*required|unauthoriz|token\s*expired|401/i.test(msg)
+      : isSessionAuthError(msg)
       ? 'SESSION_EXPIRED'
       : 'MCP_RPC_ERROR';
     err.rpcError = parsed.error;
@@ -241,34 +389,38 @@ export async function mcpJsonRpc(method, params = {}, meta = {}, isNotification 
   return { result: parsed?.result ?? parsed, latencyMs: res.latencyMs, viaProxy: res.viaProxy };
 }
 
-let inFlightInit = null;
-
 export async function ensureMcpInitialized(meta = {}) {
-  if (mcpInitialized && mcpSessionHeader) return;
-  if (inFlightInit) return await inFlightInit;
-  inFlightInit = (async () => {
+  const transportKey = meta.transportKey || 'shared';
+  const tState = getTransportState(transportKey);
+  if (tState.initialized && tState.sessionHeader) {
+    tState.lastUsedAt = Date.now();
+    return;
+  }
+  if (tState.inFlightInit) return await tState.inFlightInit;
+  tState.inFlightInit = (async () => {
     const initRes = await mcpJsonRpc(
       'initialize',
       {
         protocolVersion: '2025-03-26',
         capabilities: {},
-        clientInfo: { name: 's-dominos-ordering', version: '1.2.0' }
+        clientInfo: { name: 's-dominos-ordering', version: '1.3.0' }
       },
-      meta
+      { ...meta, transportKey }
     );
     // Complete Streamable HTTP MCP handshake notification (best-effort)
     try {
-      await mcpJsonRpc('notifications/initialized', {}, meta, true);
+      await mcpJsonRpc('notifications/initialized', {}, { ...meta, transportKey }, true);
     } catch {
       // Some servers accept calls immediately after initialize
     }
-    mcpInitialized = true;
+    tState.initialized = true;
+    tState.lastUsedAt = Date.now();
     return initRes;
   })();
   try {
-    return await inFlightInit;
+    return await tState.inFlightInit;
   } finally {
-    inFlightInit = null;
+    tState.inFlightInit = null;
   }
 }
 
@@ -394,6 +546,10 @@ const ALIAS_GROUPS = [
   ['placeId', 'place_id'],
   ['address_id', 'addressId'],
   ['cartId', 'cart_id', 'cartID', 'activeCartId', 'shoppingCartId'],
+  ['orderId', 'order_id', 'orderNumber', 'order_number', 'orderNo'],
+  ['pincode', 'pinCode', 'postalCode', 'zipCode'],
+  ['customerMobile', 'receiverMobile', 'customerPhone', 'contactMobile'],
+  ['customerName', 'receiverName'],
   ['curatedCategoryId', 'categoryId', 'category_id', 'categoryCode', 'category']
 ];
 
@@ -503,17 +659,55 @@ export function adaptArgsToSchema(toolName, rawArgs = {}, explicitSchema = null)
 }
 
 export function deepFindValue(obj, candidateKeys = [], maxDepth = 5) {
-  if (!obj || typeof obj !== 'object' || maxDepth < 0) return undefined;
+  if (!obj || maxDepth < 0) return undefined;
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && trimmed.length <= 500_000) {
+      try {
+        return deepFindValue(JSON.parse(trimmed), candidateKeys, maxDepth - 1);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+  if (typeof obj !== 'object') return undefined;
+  if (Array.isArray(obj)) {
+    for (const entry of obj.slice(0, 4)) {
+      if (entry && (typeof entry === 'object' || typeof entry === 'string')) {
+        const found = deepFindValue(entry, candidateKeys, maxDepth - 1);
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  }
   for (const k of candidateKeys) {
     if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
   }
   for (const val of Object.values(obj)) {
-    if (val && typeof val === 'object' && !Array.isArray(val)) {
+    if (val && (typeof val === 'object' || (typeof val === 'string' && (val.trim().startsWith('{') || val.trim().startsWith('['))))) {
       const found = deepFindValue(val, candidateKeys, maxDepth - 1);
       if (found !== undefined) return found;
     }
   }
   return undefined;
+}
+
+const STORE_ID_KEYS = [
+  'storeId', 'storeID', 'StoreId', 'storeCode', 'StoreCode', 'store_id', 'store_code',
+  'dpiStoreId', 'dpi_store_id', 'dpiCode',
+  'servicingStoreId', 'servicingStoreCode', 'servingStoreId', 'servingStoreCode',
+  'deliveryStoreId', 'deliveryStoreCode', 'selectedStoreId', 'nearestStoreId',
+  'fulfillmentStoreId', 'fulfilmentStoreId', 'posStoreId', 'shopId',
+  'outletId', 'outletCode', 'branchId', 'branchCode', 'storeNo', 'storeNumber',
+  'store_no', 'store_number', 'restaurantId', 'locationId'
+];
+
+function cleanStoreIdValue(val) {
+  if (val === null || val === undefined || typeof val === 'object') return '';
+  const s = String(val).trim();
+  if (!s || /^(null|undefined|none|0|-1|n\/a|na|unknown)$/i.test(s)) return '';
+  return s;
 }
 
 function extractReadableText(payload) {
@@ -582,55 +776,61 @@ export function extractStoreFromPayload(payload, geo = null, session = null) {
   const raw = payload || {};
   const text = extractReadableText(raw);
 
-  // First check if Domino's returned an auth/error/parameter message instead of a store lookup result
+  // First check if Domino's returned an auth/error/parameter message (never confuse cart/coupon expiry with OTP session expiry!)
   const explicitErr =
     raw?.ok === false ||
     raw?.success === false ||
     Boolean(raw?.error) ||
     ['error', 'fail', 'failed', 'unauthorized'].includes(String(raw?.status || '').toLowerCase());
-  const authText = /\b(session\s*token|login\s*required|unauthoriz|not\s*logged\s*in|authenticate|expired|invalid\s*session|missing\s*token)\b/i.test(text);
 
-  if (authText) {
+  if (isSessionAuthError(raw)) {
     return { kind: 'session_required', message: text || "Domino's MCP requires an OTP-verified session token to look up stores." };
   }
-  if (explicitErr && !deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code'], 7)) {
+  const foundRawStoreId = cleanStoreIdValue(deepFindValue(raw, STORE_ID_KEYS, 7));
+  if (explicitErr && !foundRawStoreId) {
     return { kind: 'error', message: text || 'Domino\'s store lookup returned an error.' };
   }
 
-  // Extract store object strictly from THIS location's live response (never stale session.selectedStore!)
+  // Extract store object strictly from THIS location's live response (handles object OR array responses!)
   const storeObj =
     raw.store ||
     raw.selectedStore ||
     raw.storeDetails ||
     raw.nearestStore ||
     raw.deliveryStore ||
+    raw.servicingStore ||
+    (Array.isArray(raw.stores) && raw.stores[0]) ||
+    (Array.isArray(raw.storeList) && raw.storeList[0]) ||
+    (Array.isArray(raw.outlets) && raw.outlets[0]) ||
     raw.response?.store ||
     raw.response?.selectedStore ||
+    (Array.isArray(raw.response?.stores) && raw.response.stores[0]) ||
     raw.data?.store ||
     raw.data?.selectedStore ||
+    (Array.isArray(raw.data?.stores) && raw.data.stores[0]) ||
     raw.response ||
     raw.data ||
     raw;
 
-  let storeId = deepFindValue(storeObj, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
-  if (!storeId && storeObj !== raw) {
-    storeId = deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
-  }
+  let storeId = cleanStoreIdValue(deepFindValue(storeObj, STORE_ID_KEYS, 7)) || foundRawStoreId;
   if (!storeId && storeObj?.id && (storeObj?.storeName || storeObj?.address || storeObj?.city || storeObj?.etaMinutes || storeObj?.isOpen !== undefined)) {
-    storeId = storeObj.id;
+    storeId = cleanStoreIdValue(storeObj.id);
   }
   if (!storeId && typeof text === 'string' && text) {
-    const m = text.match(/\bstore(?:\s*(?:id|code|no|number))?\s*[:#-]?\s*([A-Z0-9]{4,8})\b/i);
-    if (m && !/^(is|at|for|not|the|with|from|none)$/i.test(m[1])) storeId = m[1];
+    // Handles "store code is 65123", "Store #DPI65123", "outlet id: 65123"
+    const m = text.match(/\b(?:store|outlet|branch)(?:\s*(?:id|code|no\.?|number))?\s*(?:is|=|:|#|-)?\s*([A-Z]{0,4}\d{4,7}|[A-Z0-9]{5,10})\b/i);
+    if (m && !/^(is|at|for|not|the|with|from|none|found|open|closed|ready|here|near)$/i.test(m[1])) {
+      storeId = cleanStoreIdValue(m[1]);
+    }
   }
 
-  const predictions = Array.isArray(raw.predictions)
-    ? raw.predictions
-    : Array.isArray(raw.data?.predictions)
-    ? raw.data.predictions
-    : Array.isArray(raw.response?.predictions)
-    ? raw.response.predictions
-    : [];
+  const predCandidate = deepFindValue(raw, ['predictions', 'suggestions', 'places', 'candidates'], 4);
+  const predictions = Array.isArray(predCandidate) ? predCandidate : [];
+  const firstPlaceId = String(
+    predictions.find((p) => p && (p.placeId || p.place_id))?.placeId ||
+      predictions.find((p) => p && (p.placeId || p.place_id))?.place_id ||
+      ''
+  ).trim();
 
   const deliverableFlag = deepFindValue(storeObj, [
     'deliverable',
@@ -652,36 +852,41 @@ export function extractStoreFromPayload(payload, geo = null, session = null) {
     : Boolean(storeId) || deliverableFlag === true || actionsReady;
 
   const cleanStoreId = storeId ? String(storeId) : '';
-  const hasGeoCoords = geo?.lat !== null && geo?.lat !== undefined && geo?.lng !== null && geo?.lng !== undefined && Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng));
-  const geoKey = hasGeoCoords ? `geo_${Number(geo.lat).toFixed(3)}_${Number(geo.lng).toFixed(3)}` : '';
+  const geoLat = toValidCoord(geo?.lat, -90, 90);
+  const geoLng = toValidCoord(geo?.lng, -180, 180);
+  const storeLat = toValidCoord(deepFindValue(storeObj, ['latitude', 'lat']), -90, 90);
+  const storeLng = toValidCoord(deepFindValue(storeObj, ['longitude', 'lng', 'lon']), -180, 180);
+  const finalLat = hasValidCoords(geoLat, geoLng) ? geoLat : hasValidCoords(storeLat, storeLng) ? storeLat : null;
+  const finalLng = hasValidCoords(geoLat, geoLng) ? geoLng : hasValidCoords(storeLat, storeLng) ? storeLng : null;
+  const geoKey = hasValidCoords(finalLat, finalLng) ? `geo_${finalLat.toFixed(3)}_${finalLng.toFixed(3)}` : '';
   const cacheKey =
     cleanStoreId ||
     geoKey ||
     (geo?.pincode ? `pin_${String(geo.pincode).replace(/\D/g, '').slice(0, 6)}` : 'live_store');
-  const resolvedName = String(
-    deepFindValue(storeObj, ['storeName', 'outletName', 'branchName', 'name']) ||
+  const rawNameVal = deepFindValue(storeObj, ['storeName', 'storeDisplayName', 'outletName', 'outletDisplayName', 'branchName', 'shortName', 'name']);
+  const resolvedName = extractDisplayText(rawNameVal) ||
       (deliverable
         ? cleanStoreId
           ? `Domino's Store ${cleanStoreId}`
           : `Domino's Delivery${geo?.city || geo?.name ? ` (${geo.city || geo.name})` : ''}`
-        : 'No nearby store')
-  );
+        : 'No nearby store');
 
   return {
     kind: 'store',
+    firstPlaceId: firstPlaceId || null,
     store: {
       storeId: cleanStoreId,
       cacheKey,
       name: resolvedName,
-      city: String(deepFindValue(storeObj, ['city', 'storeCity']) || geo?.city || ''),
-      pincode: String(deepFindValue(storeObj, ['pincode', 'postalCode', 'zip']) || geo?.pincode || ''),
-      address: String(deepFindValue(storeObj, ['address', 'storeAddress', 'formattedAddress']) || geo?.displayName || ''),
-      lat: geo?.lat !== null && geo?.lat !== undefined ? Number(geo.lat) : (Number(deepFindValue(storeObj, ['latitude', 'lat'])) || null),
-      lng: geo?.lng !== null && geo?.lng !== undefined ? Number(geo.lng) : (Number(deepFindValue(storeObj, ['longitude', 'lng', 'lon'])) || null),
+      city: extractDisplayText(deepFindValue(storeObj, ['city', 'storeCity'])) || geo?.city || '',
+      pincode: String(deepFindValue(storeObj, ['pincode', 'postalCode', 'zip']) || geo?.pincode || '').replace(/\D/g, '').slice(0, 6),
+      address: extractDisplayText(deepFindValue(storeObj, ['address', 'storeAddress', 'formattedAddress', 'addressLine1', 'locality'])) || geo?.displayName || '',
+      lat: finalLat,
+      lng: finalLng,
       isOpen: deepFindValue(storeObj, ['isOpen', 'open']) !== false,
       deliverable,
       actionsReady,
-      etaMinutes: Number(deepFindValue(storeObj, ['etaMinutes', 'deliveryEta', 'eta'])) || null,
+      etaMinutes: parseMoneyNum(deepFindValue(storeObj, ['etaMinutes', 'deliveryEta', 'eta'])) || null,
       predictions,
       source: 'live_mcp',
       rawMessage: text || '',
@@ -693,9 +898,9 @@ export function extractStoreFromPayload(payload, geo = null, session = null) {
 export async function probeConnection(userId = 'admin_bypass') {
   const started = Date.now();
   try {
-    closeMcpTransportSession();
-    await ensureMcpInitialized({ userId });
-    const toolsResp = await mcpJsonRpc('tools/list', {}, { userId });
+    closeMcpTransportSession('probe');
+    await ensureMcpInitialized({ userId, transportKey: 'probe' });
+    const toolsResp = await mcpJsonRpc('tools/list', {}, { userId, transportKey: 'probe' });
     const liveTools = Array.isArray(toolsResp.result?.tools) ? toolsResp.result.tools : [];
     if (liveTools.length) {
       liveToolsList = liveTools;
@@ -739,25 +944,53 @@ export function getLastProbeResult() {
   return lastProbeResult;
 }
 
+function maybeParseJsonString(val) {
+  if (typeof val !== 'string') return val;
+  const t = val.trim();
+  if ((t.startsWith('{') || t.startsWith('[')) && t.length <= 2_000_000) {
+    try { return JSON.parse(t); } catch { return val; }
+  }
+  return val;
+}
+
 function unwrapToolPayload(result) {
   if (!result) return null;
-  if (result.structuredContent) return result.structuredContent;
-  if (Array.isArray(result.content)) {
+  let base = null;
+  if (result.structuredContent) {
+    base = result.structuredContent;
+  } else if (Array.isArray(result.content)) {
     const textParts = result.content.filter((c) => c.type === 'text' && c.text).map((c) => c.text);
     for (const part of textParts) {
-      try {
-        return JSON.parse(part);
-      } catch {
-        // continue checking other blocks
+      const parsed = maybeParseJsonString(part);
+      if (parsed !== part) {
+        base = parsed;
+        break;
       }
     }
-    if (textParts.length) return { text: textParts.join('\n') };
+    if (base === null && textParts.length) return { text: textParts.join('\n') };
   }
-  return result;
+  if (base === null) base = result;
+  if (base && typeof base === 'object' && !Array.isArray(base)) {
+    let cloned = null;
+    for (const k of ['data', 'result', 'response', 'body', 'payload']) {
+      if (typeof base[k] === 'string') {
+        const parsed = maybeParseJsonString(base[k]);
+        if (parsed !== base[k]) {
+          if (!cloned) cloned = { ...base };
+          cloned[k] = parsed;
+        }
+      }
+    }
+    if (cloned) return cloned;
+  }
+  return base;
 }
 
 const MCP_TRANSPORT_ERR_RE = /mcp-session-id|unknown\s*session|session\s*not\s*found|no\s*session\s*found|invalid\s*session\s*id|transport\s*session|session\s*does\s*not\s*exist/i;
-const SESSION_AUTH_ERR_MSG_RE = /otp\s*session\s*required|session\s*(expired|required|missing)|token\s*(expired|invalid|required)|invalid\s*session\s*token|re-?login|unauthoriz|please\s*login|auth(?:entication)?\s*required|login\s*required/i;
+const CART_NOT_FOUND_ERR_RE = /cart(?:\s*id)?\s*(?:is\s*|has\s*)?(?:not\s*found|does\s*not\s*exist|doesn'?t\s*exist|invalid|expired|inactive|no\s*longer\s*exists|missing\s*in|deleted|cleared)|(?:invalid|unknown|missing|expired|inactive|deleted|cleared)\s*cart(?:\s*id)?|no\s*(?:active\s*)?cart\s*(?:found|exists?)|cart\s*session\s*(?:has\s*)?expired/i;
+const CART_ANY_ERR_RE = /cart(?:\s*id)?\s*(?:is\s*|has\s*)?(?:required|missing|not\s*found|does\s*not\s*exist|doesn'?t\s*exist|invalid|expired|inactive|no\s*longer\s*exists|deleted|cleared)|(?:invalid|unknown|missing|expired|inactive|deleted|cleared|required)\s*cart(?:\s*id)?|no\s*(?:active\s*)?cart\s*(?:found|exists?)|cart\s*session\s*(?:has\s*)?expired/i;
+const NON_AUTH_EXPIRY_ERR_RE = /cart\s*(?:id|session)?\s*(?:is\s*|has\s*)?(?:expired|invalid|not\s*found|does\s*not\s*exist)|(?:invalid|expired)\s*cart(?:\s*id|\s*session)?|(?:checkout|payment)\s*session\s*(?:has\s*)?expired|(?:coupon|offer|promo|deal|voucher)\s*(?:code\s*)?(?:is\s*|has\s*)?(?:expired|invalid)/i;
+const SESSION_AUTH_ERR_MSG_RE = /otp\s*session\s*required|session\s*(?:expired|required|missing)|token\s*(?:expired|invalid|required)|invalid\s*session\s*token|re-?login|unauthoriz|please\s*login|auth(?:entication)?\s*required|login\s*required/i;
 const SESSION_AUTH_ERR_CODE_RE = /^(SESSION_EXPIRED|SESSION_REQUIRED|OTP_REQUIRED|OTP_SESSION_REQUIRED|TOKEN_EXPIRED|AUTH_EXPIRED|AUTH_REQUIRED|UNAUTHORIZED|401)$/i;
 
 export function isMcpTransportSessionError(payload) {
@@ -766,16 +999,38 @@ export function isMcpTransportSessionError(payload) {
   return MCP_TRANSPORT_ERR_RE.test(msg);
 }
 
+export function isCartNotFoundError(payload) {
+  if (!payload) return false;
+  const msg = typeof payload === 'string' ? payload : String(payload.error || payload.message || payload.text || '');
+  return CART_NOT_FOUND_ERR_RE.test(msg);
+}
+
+export function isCartInvalidOrMissingError(payload) {
+  if (!payload) return false;
+  const msg = typeof payload === 'string' ? payload : String(payload.error || payload.message || payload.text || '');
+  return CART_ANY_ERR_RE.test(msg);
+}
+
 export function isSessionAuthError(payload) {
   if (!payload) return false;
   if (typeof payload === 'string') {
-    if (MCP_TRANSPORT_ERR_RE.test(payload)) return false;
+    if (MCP_TRANSPORT_ERR_RE.test(payload) || NON_AUTH_EXPIRY_ERR_RE.test(payload)) return false;
     return SESSION_AUTH_ERR_MSG_RE.test(payload);
   }
   if (typeof payload !== 'object') return false;
+  if (payload.ok === true || payload.success === true) return false;
+  // Never treat a valid populated menu/cart response as an auth error
+  if (
+    (Array.isArray(payload.products) && payload.products.length > 0) ||
+    (Array.isArray(payload.items) && payload.items.length > 0) ||
+    (Array.isArray(payload.categories) && payload.categories.length > 0) ||
+    (Array.isArray(payload.curatedCategories) && payload.curatedCategories.length > 0)
+  ) {
+    return false;
+  }
   const msg = String(payload.error || payload.message || payload.text || '');
   const code = String(payload.code || '');
-  if (MCP_TRANSPORT_ERR_RE.test(msg)) return false;
+  if (MCP_TRANSPORT_ERR_RE.test(msg) || NON_AUTH_EXPIRY_ERR_RE.test(msg)) return false;
   return SESSION_AUTH_ERR_MSG_RE.test(msg) || SESSION_AUTH_ERR_CODE_RE.test(code);
 }
 
@@ -789,8 +1044,10 @@ function assertToolNotError(result, toolName) {
   const err = new Error(msg);
   err.code = isMcpTransportSessionError(msg)
     ? 'MCP_SESSION_STALE'
-    : isSessionAuthError(payload) || SESSION_AUTH_ERR_MSG_RE.test(msg)
+    : isSessionAuthError(payload) || isSessionAuthError(msg)
     ? 'SESSION_EXPIRED'
+    : isCartNotFoundError(msg)
+    ? 'CART_NOT_FOUND'
     : /invalid otp|wrong otp|otp/i.test(msg)
     ? 'OTP_ERROR'
     : 'TOOL_ERROR';
@@ -802,12 +1059,18 @@ function assertToolNotError(result, toolName) {
 export function extractCartIdFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return '';
   const direct = deepFindValue(payload, ['cartId', 'cart_id', 'cartID', 'activeCartId', 'shoppingCartId']);
-  if (direct && (typeof direct === 'string' || typeof direct === 'number')) return String(direct).trim();
+  if (direct && (typeof direct === 'string' || typeof direct === 'number')) {
+    const clean = String(direct).trim();
+    if (clean && !/^(null|undefined|none|0)$/i.test(clean)) return clean;
+  }
   for (const containerKey of ['cart', 'activeCart', 'shoppingCart', 'currentCart']) {
     const c = deepFindValue(payload, [containerKey]);
     if (c && typeof c === 'object' && !Array.isArray(c)) {
       const nestedId = c.cartId || c.cart_id || c.cartID || c.id;
-      if (nestedId && (typeof nestedId === 'string' || typeof nestedId === 'number')) return String(nestedId).trim();
+      if (nestedId && (typeof nestedId === 'string' || typeof nestedId === 'number')) {
+        const clean = String(nestedId).trim();
+        if (clean && !/^(null|undefined|none|0)$/i.test(clean)) return clean;
+      }
     }
   }
   return '';
@@ -816,6 +1079,11 @@ export function extractCartIdFromPayload(payload) {
 function captureSessionContext(account, payload, meta = {}) {
   if (!account || !payload || typeof payload !== 'object') return;
   if (account.id && !store.state.accounts.some((a) => a.id === account.id)) return;
+  if (isCartNotFoundError(payload) && !meta._skipCartClear && account.cartId) {
+    account.cartId = '';
+    store.saveSoon();
+    return;
+  }
   const cid = extractCartIdFromPayload(payload);
   if (cid && cid !== String(account.cartId || '')) {
     account.cartId = cid;
@@ -848,9 +1116,11 @@ function schemaAcceptsCartId(toolName) {
 }
 
 export async function callDominosTool(toolName, args = {}, account = null, meta = {}) {
-  await ensureMcpInitialized(meta);
+  const transportKey = meta.transportKey || account?.id || 'shared';
+  const callMeta = { ...meta, transportKey };
+  await ensureMcpInitialized(callMeta);
   if (!liveToolsList.length && !meta._skipSchemaRefresh) {
-    await fetchAndCacheLiveTools(meta);
+    await fetchAndCacheLiveTools(callMeta);
   }
   const rawWithSession = { ...args };
   if (account?.sessionToken && toolName !== 'manage-auth-otp') {
@@ -859,6 +1129,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
   if (
     account?.cartId &&
     toolName !== 'manage-auth-otp' &&
+    toolName !== 'initialize-shopping-cart' &&
     rawWithSession.cartId === undefined &&
     (schemaAcceptsCartId(toolName) || meta._forceCartId)
   ) {
@@ -870,10 +1141,10 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
     const { result, latencyMs, viaProxy } = await mcpJsonRpc(
       'tools/call',
       { name: toolName, arguments: finalArgs },
-      meta
+      callMeta
     );
     const unwrapped = unwrapToolPayload(result);
-    captureSessionContext(account, unwrapped, meta);
+    captureSessionContext(account, unwrapped, callMeta);
     recordMcpDebug({
       tool: toolName,
       ok: result?.isError !== true,
@@ -901,6 +1172,11 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       expErr.data = unwrapped;
       throw expErr;
     }
+    // If Domino's returned an inline "Cart ID does not exist" error, clear the dead cartId right away
+    if (account && isCartNotFoundError(unwrapped) && !meta._skipCartClear) {
+      account.cartId = '';
+      store.saveSoon();
+    }
     return { ok: true, data: unwrapped, argsSent: maskSensitive(finalArgs), latencyMs, viaProxy, source: 'live_mcp' };
   } catch (err) {
     err.argsSent = err.argsSent || maskSensitive(finalArgs);
@@ -912,10 +1188,15 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       args: maskSensitive(finalArgs),
       responsePreview: `${err.code || 'ERR'}: ${err.message}`
     });
-    // Auto-recover ONCE if Domino's invalidated the transport Mcp-Session-Id (never kills user's OTP sessionToken!)
+    // Immediately purge stale cartId if Domino's reports cart does not exist
+    if (account && account.cartId && isCartNotFoundError(err.message) && !meta._skipCartClear) {
+      account.cartId = '';
+      store.saveSoon();
+    }
+    // Auto-recover ONCE if Domino's invalidated THIS account's transport Mcp-Session-Id (never kills OTP sessionToken or other accounts!)
     if ((err.code === 'MCP_SESSION_STALE' || isMcpTransportSessionError(err.message)) && !meta._retriedStaleSession) {
-      closeMcpTransportSession();
-      return await callDominosTool(toolName, args, account, { ...meta, _retriedStaleSession: true });
+      closeMcpTransportSession(transportKey);
+      return await callDominosTool(toolName, args, account, { ...meta, transportKey, _retriedStaleSession: true });
     }
     if (
       err.code === 'SESSION_EXPIRED' &&
@@ -925,23 +1206,29 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       !meta.skipAutoExpire
     ) {
       let explicitAuthRejected = false;
-      try {
+      const runRefreshRpc = async () => {
         const refreshArgs = adaptArgsToSchema('refresh-auth-token', { sessionToken: account.sessionToken });
-        const refreshed = await mcpJsonRpc(
+        return await mcpJsonRpc(
           'tools/call',
           { name: 'refresh-auth-token', arguments: refreshArgs },
-          meta
+          callMeta
         );
-        assertToolNotError(refreshed.result, 'refresh-auth-token');
-        const rData = unwrapToolPayload(refreshed.result);
+      };
+      try {
+        let refreshed = await runRefreshRpc();
+        let rData = unwrapToolPayload(refreshed.result);
         if (isMcpTransportSessionError(rData)) {
-          closeMcpTransportSession();
-          throw Object.assign(new Error('MCP transport reset during refresh.'), { code: 'MCP_SESSION_STALE' });
+          closeMcpTransportSession(transportKey);
+          await ensureMcpInitialized(callMeta);
+          refreshed = await runRefreshRpc();
+          rData = unwrapToolPayload(refreshed.result);
         }
+        assertToolNotError(refreshed.result, 'refresh-auth-token');
         if (isSessionAuthError(rData)) {
           explicitAuthRejected = true;
           throw new Error(String(rData?.error || rData?.message || 'Refresh rejected: OTP session expired.'));
         }
+        captureSessionContext(account, rData, { skipStoreCapture: true });
         const newTok = deepFindValue(rData, [
           'sessionToken',
           'session_token',
@@ -961,13 +1248,13 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
           account.lastError = '';
           store.saveSoon();
           const retrySource = { ...args, sessionToken: account.sessionToken };
-          if (account.cartId && retrySource.cartId === undefined && (schemaAcceptsCartId(toolName) || meta._forceCartId)) {
+          if (account.cartId && retrySource.cartId === undefined && toolName !== 'initialize-shopping-cart' && (schemaAcceptsCartId(toolName) || meta._forceCartId)) {
             retrySource.cartId = account.cartId;
           }
           const retryArgs = adaptArgsToSchema(toolName, retrySource);
-          const retry = await mcpJsonRpc('tools/call', { name: toolName, arguments: retryArgs }, meta);
+          const retry = await mcpJsonRpc('tools/call', { name: toolName, arguments: retryArgs }, callMeta);
           const retryData = unwrapToolPayload(retry.result);
-          captureSessionContext(account, retryData, meta);
+          captureSessionContext(account, retryData, callMeta);
           assertToolNotError(retry.result, toolName);
           if (isSessionAuthError(retryData)) {
             explicitAuthRejected = true;
@@ -983,6 +1270,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
           account.status = 'expired';
           account.lastError = `Token refresh rejected: ${refreshErr.message}`;
           menuLeaseCounts.delete(account.id);
+          unpinAccountFromUsers(account.id);
           store.save();
           err.message = `Domino's OTP session expired and could not be refreshed (${refreshErr.message}). Verify a fresh OTP in Admin → Sessions & Live OTP.`;
         } else {
@@ -1178,9 +1466,31 @@ export async function classifyAccountLive(account, { verifyData = null, userId =
   return { ok: true, category: account.category, categorySource: account.categorySource, classification: account.classification };
 }
 
-// ---------- Multi-User Round-Robin Session Router & Location Coalescing ----------
+// ---------- Multi-User Session Router (Sticky User Affinity + Round-Robin + Location Coalescing) ----------
 const menuLeaseCounts = new Map();
+const accountMenuQueues = new Map();
+
+/**
+ * Exclusive per-account mutex for store-binding + cart coordinate push + menu sync.
+ * Ensures two different coordinates never overwrite the same Domino's session's cartId mid-flight.
+ */
+async function withAccountMenuLock(accountId, fn) {
+  if (!accountId) return await fn();
+  const prev = accountMenuQueues.get(accountId) || Promise.resolve();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const tail = prev.then(() => gate, () => gate);
+  accountMenuQueues.set(accountId, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (accountMenuQueues.get(accountId) === tail) accountMenuQueues.delete(accountId);
+  }
+}
 const menuLastUsedAt = new Map();
+const userSessionMap = new Map(); // userId -> { accountId, assignedAt, lastUsedAt }
 const inFlightLocationResolves = new Map();
 const locationStoreCache = new Map();
 const routerMetrics = {
@@ -1191,6 +1501,45 @@ const routerMetrics = {
   lastAssignedLabel: '',
   lastAssignedAt: null
 };
+
+const ANON_USER_IDS = new Set(['', 'guest', 'system', 'system_autosync', 'anon', 'admin_bypass']);
+
+function isTrackableUserId(userId) {
+  return Boolean(userId && !ANON_USER_IDS.has(String(userId)));
+}
+
+export function unpinAccountFromUsers(accountId) {
+  if (!accountId) return;
+  for (const [uid, entry] of userSessionMap.entries()) {
+    if (entry?.accountId === accountId) userSessionMap.delete(uid);
+  }
+}
+
+export function getUserAssignedSession(userId) {
+  if (!isTrackableUserId(userId)) return null;
+  const entry = userSessionMap.get(String(userId));
+  if (!entry?.accountId) return null;
+  const acc = store.state.accounts.find((a) => a.id === entry.accountId && a.status === 'active' && a.sessionToken);
+  if (!acc) {
+    userSessionMap.delete(String(userId));
+    return null;
+  }
+  return acc;
+}
+
+function getAssignedUserCounts() {
+  const counts = new Map();
+  for (const [uid, entry] of userSessionMap.entries()) {
+    if (!entry?.accountId) continue;
+    const accExists = store.state.accounts.some((a) => a.id === entry.accountId && a.status === 'active' && a.sessionToken);
+    if (!accExists) {
+      userSessionMap.delete(uid);
+      continue;
+    }
+    counts.set(entry.accountId, (counts.get(entry.accountId) || 0) + 1);
+  }
+  return counts;
+}
 
 function getActiveSessionsOrdered(excludeIds = new Set()) {
   const now = Date.now();
@@ -1206,9 +1555,14 @@ function getActiveSessionsOrdered(excludeIds = new Set()) {
   const active = store.state.accounts.filter(
     (a) => a.status === 'active' && a.sessionToken && !excludeIds.has(a.id)
   );
+  const pinnedCounts = getAssignedUserCounts();
   return active.sort((a, b) => {
+    const menuOnlyDiff = Number(Boolean(b.menuOnly)) - Number(Boolean(a.menuOnly));
+    if (menuOnlyDiff !== 0) return menuOnlyDiff;
     const busyDiff = (menuLeaseCounts.get(a.id) || 0) - (menuLeaseCounts.get(b.id) || 0);
     if (busyDiff !== 0) return busyDiff;
+    const pinDiff = (pinnedCounts.get(a.id) || 0) - (pinnedCounts.get(b.id) || 0);
+    if (pinDiff !== 0) return pinDiff;
     const cartDiff = Number(Boolean(b.cartId)) - Number(Boolean(a.cartId));
     if (cartDiff !== 0) return cartDiff;
     return (menuLastUsedAt.get(a.id) || 0) - (menuLastUsedAt.get(b.id) || 0);
@@ -1219,13 +1573,41 @@ function getAnyActiveSession(excludeIds = new Set()) {
   return getActiveSessionsOrdered(excludeIds)[0] || null;
 }
 
-function acquireMenuSession(excludeIds = new Set()) {
-  const acc = getAnyActiveSession(excludeIds);
+function acquireMenuSession(excludeIds = new Set(), { userId = '', preferredAccountId = '' } = {}) {
+  let acc = null;
+  // 1) Explicit preferred session (e.g. keep resolveStoreLive -> syncLiveMenuForStore on the exact same session!)
+  if (preferredAccountId && !excludeIds.has(preferredAccountId)) {
+    acc = store.state.accounts.find(
+      (a) => a.id === preferredAccountId && a.status === 'active' && a.sessionToken
+    ) || null;
+  }
+  // 2) Dedicated menuOnly session (if admin assigned one for searching/refining menus only!)
+  if (!acc) {
+    acc = getActiveSessionsOrdered(excludeIds).find((a) => Boolean(a.menuOnly)) || null;
+  }
+  // 3) Sticky user-to-session affinity (same user keeps the same Domino's session until it expires/fails over)
+  if (!acc && isTrackableUserId(userId)) {
+    const pinned = getUserAssignedSession(userId);
+    if (pinned && !excludeIds.has(pinned.id)) acc = pinned;
+  }
+  // 4) Least-busy / least-assigned round-robin fallback
+  if (!acc) acc = getAnyActiveSession(excludeIds);
   if (!acc) return null;
+
+  const now = Date.now();
   menuLeaseCounts.set(acc.id, (menuLeaseCounts.get(acc.id) || 0) + 1);
-  menuLastUsedAt.set(acc.id, Date.now());
+  menuLastUsedAt.set(acc.id, now);
+  if (isTrackableUserId(userId)) {
+    const uidKey = String(userId);
+    const prev = userSessionMap.get(uidKey);
+    userSessionMap.set(uidKey, {
+      accountId: acc.id,
+      assignedAt: prev?.accountId === acc.id ? prev.assignedAt : new Date(now).toISOString(),
+      lastUsedAt: new Date(now).toISOString()
+    });
+  }
   routerMetrics.lastAssignedLabel = acc.label || `Account ${String(acc.phone || '').slice(-4)}`;
-  routerMetrics.lastAssignedAt = new Date().toISOString();
+  routerMetrics.lastAssignedAt = new Date(now).toISOString();
   return acc;
 }
 
@@ -1239,11 +1621,39 @@ function releaseMenuSession(acc) {
 export function getSessionRouterStats() {
   let busyLeases = 0;
   for (const count of menuLeaseCounts.values()) busyLeases += count;
+  const userAssignments = [];
+  const assignedUsersByAccount = {};
+  for (const [uid, entry] of userSessionMap.entries()) {
+    const acc = store.state.accounts.find((a) => a.id === entry.accountId && a.status === 'active' && a.sessionToken);
+    if (!acc) {
+      userSessionMap.delete(uid);
+      continue;
+    }
+    const usr = store.state.users.find((u) => u.id === uid);
+    userAssignments.push({
+      userId: uid,
+      userName: usr?.name || uid,
+      userEmail: usr?.email || '',
+      accountId: acc.id,
+      accountLabel: acc.label || acc.phone,
+      menuOnly: Boolean(acc.menuOnly),
+      assignedAt: entry.assignedAt,
+      lastUsedAt: entry.lastUsedAt
+    });
+    if (!assignedUsersByAccount[acc.id]) assignedUsersByAccount[acc.id] = [];
+    assignedUsersByAccount[acc.id].push(usr?.name || usr?.email || uid);
+  }
+  const activeAccs = store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken);
+  const dedicatedMenuSessions = activeAccs.filter((a) => Boolean(a.menuOnly)).length;
   return {
-    strategy: 'least_busy_round_robin',
-    activePoolSize: store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length,
+    strategy: dedicatedMenuSessions > 0 ? 'dedicated_menu_session' : 'sticky_user_round_robin',
+    activePoolSize: activeAccs.length,
+    dedicatedMenuSessions,
     busyLeases,
     cachedAreas: locationStoreCache.size,
+    pinnedUsersCount: userAssignments.length,
+    userAssignments,
+    assignedUsersByAccount,
     liveFetches: routerMetrics.liveFetches,
     cacheHits: routerMetrics.cacheHits,
     coalescedHits: routerMetrics.coalescedHits,
@@ -1253,10 +1663,25 @@ export function getSessionRouterStats() {
   };
 }
 
+export function getCachedMenuForKey(keyOrStoreId) {
+  const k = String(keyOrStoreId || '').trim();
+  if (!k) return null;
+  if (store.state.menuCache?.[k]) return store.state.menuCache[k];
+  // Fallback scan matching real store.storeId or store.cacheKey
+  for (const entry of Object.values(store.state.menuCache || {})) {
+    if (!entry?.store) continue;
+    if (String(entry.store.storeId || '') === k || String(entry.store.cacheKey || '') === k) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 export function purgeSessionRuntimeCaches(accountId = null, accountLabel = '') {
   if (accountId === null) {
     menuLeaseCounts.clear();
     menuLastUsedAt.clear();
+    userSessionMap.clear();
     locationStoreCache.clear();
     inFlightLocationResolves.clear();
     inFlightMenuSync.clear();
@@ -1268,14 +1693,18 @@ export function purgeSessionRuntimeCaches(accountId = null, accountLabel = '') {
   }
   menuLeaseCounts.delete(accountId);
   menuLastUsedAt.delete(accountId);
+  unpinAccountFromUsers(accountId);
+  closeMcpTransportSession(accountId);
   if (accountLabel && routerMetrics.lastAssignedLabel === accountLabel) {
     routerMetrics.lastAssignedLabel = '';
     routerMetrics.lastAssignedAt = null;
   }
   for (const [locKey, entry] of locationStoreCache.entries()) {
+    const entryAccId = entry?.result?.assignedSessionId || '';
     const entryLabel = entry?.result?.assignedSessionLabel || '';
     const entryCacheKey = entry?.result?.store?.cacheKey || '';
     if (
+      entryAccId === accountId ||
       (accountLabel && entryLabel === accountLabel) ||
       entryCacheKey === `sess_${accountId}` ||
       !store.state.accounts.some((a) => a.status === 'active' && a.sessionToken)
@@ -1299,6 +1728,7 @@ export function purgeSessionRuntimeCaches(accountId = null, accountLabel = '') {
 
 /**
  * Safely attempts to obtain a REAL cartId from Domino's MCP tools for an authenticated session.
+ * When forceNew=true, clears any stale/non-existent cached cartId first.
  * Zero fake/mock cart IDs are ever invented.
  */
 async function obtainCartIdForSession(session, meta = {}) {
@@ -1306,27 +1736,35 @@ async function obtainCartIdForSession(session, meta = {}) {
   if (!session || !session.sessionToken) {
     return { cartId: '', sessionExpired: true, sessionExpiredMessage: 'No active OTP-verified session.', probeLog: [{ tool: '(none)', ok: false, error: 'No active OTP-verified session' }] };
   }
-  if (session.cartId) {
+  if (meta.forceNew && session.cartId) {
+    session.cartId = '';
+    store.saveSoon();
+  } else if (session.cartId) {
     return { cartId: String(session.cartId), sessionExpired: false, probeLog: [{ tool: 'cached', ok: true, cartIdFound: true }] };
   }
 
   const probeMeta = { ...meta, _skipSchemaRefresh: true, skipUserLimit: true };
-  let discoveredStoreId = String(meta.storeId || deepFindValue(session.selectedStore, ['storeId', 'storeCode', 'store_id'], 4) || '').trim();
+  let discoveredStoreId = cleanStoreIdValue(meta.storeId || deepFindValue(session.selectedStore, STORE_ID_KEYS, 4));
   let sessionExpired = false;
   let sessionExpiredMessage = '';
 
   const buildInitArgs = () => {
     const schema = liveToolsMap.get('initialize-shopping-cart')?.inputSchema;
+    const schemaHasProps = Boolean(schema?.properties);
     const rawProps = schema?.properties || {};
     const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
     const targetProps = wrapperKey ? rawProps[wrapperKey].properties : rawProps;
     const args = {};
-    const lat = meta.geo?.lat ?? deepFindValue(session.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session.selectedAddress, ['latitude', 'lat'], 4);
-    const lng = meta.geo?.lng ?? deepFindValue(session.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session.selectedAddress, ['longitude', 'lng', 'lon'], 4);
-    if (lat !== undefined && lat !== null && String(lat).trim() !== '' && targetProps.latitude) args.latitude = String(lat);
-    if (lng !== undefined && lng !== null && String(lng).trim() !== '' && targetProps.longitude) args.longitude = String(lng);
-    if (discoveredStoreId && targetProps.storeId) args.storeId = String(discoveredStoreId);
-    if (targetProps.cartItems) {
+    const geoLat = toValidCoord(meta.geo?.lat, -90, 90);
+    const geoLng = toValidCoord(meta.geo?.lng, -180, 180);
+    const fallbackLat = toValidCoord(deepFindValue(session.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session.selectedAddress, ['latitude', 'lat'], 4), -90, 90);
+    const fallbackLng = toValidCoord(deepFindValue(session.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session.selectedAddress, ['longitude', 'lng', 'lon'], 4), -180, 180);
+    const lat = hasValidCoords(geoLat, geoLng) ? geoLat : hasValidCoords(fallbackLat, fallbackLng) ? fallbackLat : null;
+    const lng = hasValidCoords(geoLat, geoLng) ? geoLng : hasValidCoords(fallbackLat, fallbackLng) ? fallbackLng : null;
+    if (lat !== null && (!schemaHasProps || targetProps.latitude)) args.latitude = String(lat);
+    if (lng !== null && (!schemaHasProps || targetProps.longitude)) args.longitude = String(lng);
+    if (discoveredStoreId && (!schemaHasProps || targetProps.storeId)) args.storeId = String(discoveredStoreId);
+    if (!schemaHasProps || targetProps.cartItems) {
       args.cartItems = targetProps.cartItems?.properties?.cartItems ? { cartItems: [] } : [];
     }
     return args;
@@ -1337,9 +1775,9 @@ async function obtainCartIdForSession(session, meta = {}) {
     try {
       const resp = await callDominosTool(helperTool, helperArgs, session, probeMeta);
       const cid = extractCartIdFromPayload(resp.data);
-      const foundSid = deepFindValue(resp.data, ['storeId', 'storeCode', 'store_id'], 3);
+      const foundSid = cleanStoreIdValue(deepFindValue(resp.data, STORE_ID_KEYS, 4));
       if (foundSid && !discoveredStoreId) {
-        discoveredStoreId = String(foundSid).trim();
+        discoveredStoreId = foundSid;
         if (!session.selectedStore) {
           session.selectedStore = { storeId: discoveredStoreId };
           store.saveSoon();
@@ -1360,7 +1798,7 @@ async function obtainCartIdForSession(session, meta = {}) {
         keys,
         cartIdFound: Boolean(session.cartId),
         ...(resp.refreshed ? { tokenRefreshed: true } : {}),
-        ...(foundSid ? { storeIdFound: String(foundSid) } : {}),
+        ...(foundSid ? { storeIdFound: foundSid } : {}),
         ...(inlineMsg && !cid ? { message: inlineMsg } : {})
       });
       return { stopped: Boolean(session.cartId) };
@@ -1380,19 +1818,25 @@ async function obtainCartIdForSession(session, meta = {}) {
     }
   };
 
-  // 1) Check existing cart first (triggers automatic refresh-auth-token if Domino's says Session expired!)
-  if ((await runProbe('get-existing-cart', {})).stopped) {
+  const pGeoLat = toValidCoord(meta.geo?.lat, -90, 90);
+  const pGeoLng = toValidCoord(meta.geo?.lng, -180, 180);
+  const probeGeoArgs = hasValidCoords(pGeoLat, pGeoLng)
+    ? { latitude: String(pGeoLat), longitude: String(pGeoLng) }
+    : {};
+
+  // 1) Check existing cart first (skip when forceNew since Domino's just told us existing cart is gone)
+  if (!meta.forceNew && (await runProbe('get-existing-cart', probeGeoArgs)).stopped) {
     return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
   }
   // 2) Check saved addresses (also catches session expiry immediately & revives token via refresh-auth-token)
   if ((await runProbe('get-saved-addresses', {})).stopped) {
     return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
   }
-  // 3) Call get-combos to discover the real storeId if unknown
-  if ((await runProbe('get-combos', {})).stopped) {
+  // 3) Call get-combos with coords to discover the real storeId if unknown
+  if ((await runProbe('get-combos', probeGeoArgs)).stopped) {
     return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
   }
-  // 4) Initialize a brand-new real cart using exact Domino's nested schema: { storeId, latitude, longitude, cartItems: { cartItems: [] } }
+  // 4) Initialize a brand-new real cart using exact Domino's nested schema
   const initArgs = buildInitArgs();
   if (initArgs.storeId && initArgs.latitude && initArgs.longitude) {
     const preLen = probeLog.length;
@@ -1428,19 +1872,21 @@ async function obtainCartIdForSession(session, meta = {}) {
  * ~110m GPS-grid request coalescing, TTL caching, and automatic session failover.
  * Zero mock stores or mock coordinates anywhere.
  */
-export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRefresh = false }, userId = 'guest') {
+export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRefresh = false, preferredAccountId = '' }, userId = 'guest') {
   let geo = null;
 
-  if (lat !== undefined && lng !== undefined && Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))) {
+  const inLat = toValidCoord(lat, -90, 90);
+  const inLng = toValidCoord(lng, -180, 180);
+  if (hasValidCoords(inLat, inLng)) {
     try {
-      geo = await reverseGeocodeIndia(Number(lat), Number(lng));
+      geo = await reverseGeocodeIndia(inLat, inLng);
     } catch {
       geo = {
         placeId: null,
-        name: `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`,
-        displayName: `Coordinates ${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`,
-        lat: Number(lat),
-        lng: Number(lng),
+        name: `${inLat.toFixed(5)}, ${inLng.toFixed(5)}`,
+        displayName: `Coordinates ${inLat.toFixed(5)}, ${inLng.toFixed(5)}`,
+        lat: inLat,
+        lng: inLng,
         city: '',
         pincode: '',
         source: 'browser_gps'
@@ -1456,15 +1902,17 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
     }
     geo = matches[0];
   } else if (!placeId) {
-    const err = new Error('Please share your GPS coordinates to detect your nearest Domino\'s store.');
+    const err = new Error('Please share your GPS coordinates or enter a valid 6-digit pincode / area.');
     err.code = 'LOCATION_REQUIRED';
     err.status = 400;
     throw err;
   }
 
-  const hasRealCoords = geo && geo.lat !== null && geo.lng !== null && Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng));
+  const geoLat = toValidCoord(geo?.lat, -90, 90);
+  const geoLng = toValidCoord(geo?.lng, -180, 180);
+  const hasRealCoords = hasValidCoords(geoLat, geoLng);
   const locKey = hasRealCoords
-    ? `${Number(geo.lat).toFixed(3)}:${Number(geo.lng).toFixed(3)}`
+    ? `${geoLat.toFixed(3)}:${geoLng.toFixed(3)}`
     : placeId
     ? `p:${placeId}`
     : `q:${String(searchQuery || '').trim().toLowerCase()}`;
@@ -1473,6 +1921,17 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
   const cachedLoc = locationStoreCache.get(locKey);
   if (!forceRefresh && cachedLoc && Date.now() - cachedLoc.at < ttlMs) {
     routerMetrics.cacheHits += 1;
+    // Also ensure the current user gets pinned to an active session if they aren't yet
+    if (isTrackableUserId(userId) && !getUserAssignedSession(userId) && cachedLoc.result?.assignedSessionId) {
+      const cachedAcc = store.state.accounts.find((a) => a.id === cachedLoc.result.assignedSessionId && a.status === 'active' && a.sessionToken);
+      if (cachedAcc) {
+        userSessionMap.set(String(userId), {
+          accountId: cachedAcc.id,
+          assignedAt: new Date().toISOString(),
+          lastUsedAt: new Date().toISOString()
+        });
+      }
+    }
     return { ...cachedLoc.result, fromCache: true };
   }
 
@@ -1481,10 +1940,10 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
     return await inFlightLocationResolves.get(locKey);
   }
 
-  const mcpArgs = placeId && !String(placeId).startsWith('osm:') && !String(placeId).startsWith('om:') && !String(placeId).startsWith('pin:')
+  const mcpArgs = placeId && !String(placeId).startsWith('osm:') && !String(placeId).startsWith('om:') && !String(placeId).startsWith('pin:') && !String(placeId).startsWith('ph:')
     ? { placeId }
     : hasRealCoords
-    ? { latitude: Number(geo.lat), longitude: Number(geo.lng) }
+    ? { latitude: geoLat, longitude: geoLng }
     : { searchQuery: geo?.pincode || geo?.name || searchQuery };
 
   const resolveJob = (async () => {
@@ -1493,7 +1952,10 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
     let lastErr = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const session = acquireMenuSession(excludeIds);
+      const session = acquireMenuSession(excludeIds, {
+        userId,
+        preferredAccountId: attempt === 0 ? preferredAccountId : ''
+      });
       if (session) excludeIds.add(session.id);
       let cartProbeLog = [];
       const decorateError = (err, respData = null, argsSent = null) => {
@@ -1503,77 +1965,129 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
         err.toolSchemaInfo = err.toolSchemaInfo || getToolDebugInfo('resolve-delivery-store');
         err.hasActiveSession = Boolean(session);
         err.assignedAccount = session ? session.label : null;
+        err.assignedSessionId = session ? session.id : null;
         err.cartProbeLog = cartProbeLog;
         err.toolNames = liveToolsList.map((t) => t.name);
         return err;
       };
 
+      const retryWithFreshCart = async (triggerMsg) => {
+        const forceNew = isCartNotFoundError(triggerMsg);
+        const discovered = await obtainCartIdForSession(session, {
+          userId,
+          highLoadBoost: true,
+          geo,
+          skipStoreCapture: true,
+          forceNew
+        });
+        cartProbeLog = discovered.probeLog;
+        if (discovered.sessionExpired) {
+          const expErr = new Error(discovered.sessionExpiredMessage || "Domino's session expired. Re-verify OTP in Admin → Sessions & Live OTP.");
+          expErr.code = 'SESSION_EXPIRED';
+          expErr.status = 401;
+          throw decorateError(expErr);
+        }
+        if (!discovered.cartId) return null;
+        return await callDominosTool(
+          'resolve-delivery-store',
+          { ...mcpArgs, cartId: discovered.cartId },
+          session,
+          { userId, highLoadBoost: true, _forceCartId: true, skipStoreCapture: true }
+        );
+      };
+
       try {
         routerMetrics.liveFetches += 1;
-        let resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true, skipStoreCapture: true });
-        let inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || resp.data.message || '') : '';
-        if (/cartid.*required/i.test(inlineErr) && session) {
-          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo, skipStoreCapture: true });
-          cartProbeLog = discovered.probeLog;
-          if (discovered.sessionExpired) {
-            const expErr = new Error(discovered.sessionExpiredMessage || 'Domino\'s session expired. Re-verify OTP in Admin → Sessions & Live OTP.');
-            expErr.code = 'SESSION_EXPIRED';
-            expErr.status = 401;
-            throw decorateError(expErr, resp.data, resp.argsSent);
+        const stepResult = await withAccountMenuLock(session?.id, async () => {
+          let resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true, skipStoreCapture: true });
+          let inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || resp.data.message || '') : '';
+          if (isCartInvalidOrMissingError(inlineErr) && session) {
+            const retried = await retryWithFreshCart(inlineErr);
+            if (retried) {
+              resp = retried;
+              inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || resp.data.message || '') : '';
+            }
           }
-          if (discovered.cartId) {
-            resp = await callDominosTool(
-              'resolve-delivery-store',
-              { ...mcpArgs, cartId: discovered.cartId },
-              session,
-              { userId, highLoadBoost: true, _forceCartId: true }
-            );
-            inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || resp.data.message || '') : '';
-          }
-        }
 
-        const parsed = extractStoreFromPayload(resp.data, geo, session);
-        if (parsed.kind === 'session_required') {
-          const err = new Error(parsed.message);
-          err.code = 'SESSION_REQUIRED';
-          err.status = 401;
-          throw decorateError(err, resp.data, resp.argsSent);
-        }
-        if (parsed.kind === 'error') {
-          if (/cartid.*required/i.test(parsed.message || inlineErr)) {
-            const err = new Error(
-              !session
-                ? 'Live store check needs an active Domino\'s session first. Please check back shortly or sign in as Admin to verify a mobile OTP.'
-                : 'Domino\'s required a cartId for store lookup, and none of the session tools returned one yet. Open Admin → Proxy & MCP Lab (or Copy JSON) to inspect the live schema.'
-            );
-            err.code = !session ? 'SESSION_REQUIRED' : 'CART_ID_REQUIRED';
-            err.status = !session ? 401 : 400;
+          let parsed = extractStoreFromPayload(resp.data, geo, session);
+          // If Domino's returned address autocomplete predictions instead of a storeId, follow up once with predictions[0].placeId!
+          if (parsed.kind === 'store' && !parsed.store?.storeId && parsed.firstPlaceId && session) {
+            try {
+              const pArgs = {
+                placeId: parsed.firstPlaceId,
+                ...(session.cartId ? { cartId: String(session.cartId) } : {})
+              };
+              const pResp = await callDominosTool('resolve-delivery-store', pArgs, session, { userId, highLoadBoost: true, skipStoreCapture: true });
+              const pParsed = extractStoreFromPayload(pResp.data, geo, session);
+              if (pParsed.kind === 'store' && (pParsed.store?.storeId || pParsed.store?.deliverable === false)) {
+                resp = pResp;
+                parsed = pParsed;
+              }
+            } catch {
+              // keep original parsed response
+            }
+          }
+          if (parsed.kind === 'session_required') {
+            const err = new Error(parsed.message);
+            err.code = 'SESSION_REQUIRED';
+            err.status = 401;
             throw decorateError(err, resp.data, resp.argsSent);
           }
-          const err = new Error(parsed.message);
-          err.code = 'TOOL_ERROR';
-          err.status = 400;
-          throw decorateError(err, resp.data, resp.argsSent);
-        }
+          if (parsed.kind === 'error') {
+            if (isCartInvalidOrMissingError(parsed.message || inlineErr)) {
+              const err = new Error(
+                !session
+                  ? "Live store check needs an active Domino's session first. Please check back shortly or sign in as Admin to verify a mobile OTP."
+                  : "Domino's required a valid cartId for store lookup, and none of the session tools returned one yet. Open Admin → Proxy & MCP Lab (or Copy JSON) to inspect the live schema."
+              );
+              err.code = !session ? 'SESSION_REQUIRED' : 'CART_ID_REQUIRED';
+              err.status = !session ? 401 : 400;
+              throw decorateError(err, resp.data, resp.argsSent);
+            }
+            const err = new Error(parsed.message);
+            err.code = 'TOOL_ERROR';
+            err.status = 400;
+            throw decorateError(err, resp.data, resp.argsSent);
+          }
 
-        if (parsed.store?.deliverable && !parsed.store.storeId && session) {
-          try {
-            const cResp = await callDominosTool('get-combos', {}, session, { userId, skipUserLimit: true, skipStoreCapture: true });
-            const sid = deepFindValue(cResp.data, ['storeId', 'storeCode', 'store_id', 'store_code'], 4);
-            if (sid && (typeof sid === 'string' || typeof sid === 'number')) {
-              parsed.store.storeId = String(sid).trim();
-              parsed.store.cacheKey = parsed.store.storeId;
-              if (!parsed.store.name || parsed.store.name.startsWith("Domino's Delivery")) {
-                parsed.store.name = `Domino's Store ${parsed.store.storeId}`;
+          if (parsed.store?.deliverable && !parsed.store.storeId && session) {
+            const extraCoords = hasRealCoords ? { latitude: String(geoLat), longitude: String(geoLng) } : {};
+            const extraCart = session.cartId ? { cartId: String(session.cartId) } : {};
+            for (const [probeTool, probeArgs] of [
+              ['get-existing-cart', { ...extraCart, ...extraCoords }],
+              ['get-combos', { ...extraCart, ...extraCoords }]
+            ]) {
+              if (parsed.store.storeId) break;
+              try {
+                const pResp = await callDominosTool(probeTool, probeArgs, session, { userId, skipUserLimit: true, skipStoreCapture: true });
+                const sid = cleanStoreIdValue(deepFindValue(pResp.data, STORE_ID_KEYS, 6));
+                if (sid) {
+                  parsed.store.storeId = sid;
+                  parsed.store.cacheKey = sid;
+                  if (!parsed.store.name || parsed.store.name.startsWith("Domino's Delivery")) {
+                    parsed.store.name = `Domino's Store ${sid}`;
+                  }
+                }
+              } catch {
+                // syncLiveMenuForStore runs full Step 0 recovery pipeline
               }
             }
-          } catch {
-            // syncLiveMenuForStore also runs Step 0 recovery if needed
           }
-        }
+          if (parsed.store?.storeId && session?.cartId && hasRealCoords) {
+            session.cartCoordsKey = `${geoLat.toFixed(3)}:${geoLng.toFixed(3)}`;
+            store.saveSoon();
+          }
+          return parsed;
+        });
 
-        const out = { source: 'live_mcp', geo, store: parsed.store, assignedSessionLabel: session?.label || null };
-        if (parsed.store?.storeId || !parsed.store?.deliverable) {
+        const out = {
+          source: 'live_mcp',
+          geo,
+          store: stepResult.store,
+          assignedSessionId: session?.id || null,
+          assignedSessionLabel: session?.label || null
+        };
+        if (stepResult.store?.storeId || !stepResult.store?.deliverable) {
           locationStoreCache.set(locKey, { at: Date.now(), result: out });
         }
         if (locationStoreCache.size > 200) {
@@ -1582,57 +2096,53 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
         }
         return out;
       } catch (err) {
-        if (/cartid.*required/i.test(err.message || '') && session && !err._retriedCartId && err.code !== 'CART_ID_REQUIRED') {
-          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo });
-          cartProbeLog = discovered.probeLog;
-          if (discovered.sessionExpired) {
-            const expErr = new Error(discovered.sessionExpiredMessage || 'Domino\'s session expired. Re-verify OTP in Admin → Sessions & Live OTP.');
-            expErr.code = 'SESSION_EXPIRED';
-            expErr.status = 401;
-            err = decorateError(expErr, err.data || null, err.argsSent || null);
-          } else if (discovered.cartId) {
-            try {
-              const retry = await callDominosTool(
-                'resolve-delivery-store',
-                { ...mcpArgs, cartId: discovered.cartId },
-                session,
-                { userId, highLoadBoost: true, _forceCartId: true }
-              );
+        if (isCartInvalidOrMissingError(err.message || '') && session && !err._retriedCartId && err.code !== 'CART_ID_REQUIRED') {
+          try {
+            const retry = await retryWithFreshCart(err.message || '');
+            if (retry) {
               const parsedRetry = extractStoreFromPayload(retry.data, geo, session);
               if (parsedRetry.kind === 'store') {
-                const out = { source: 'live_mcp', geo, store: parsedRetry.store, assignedSessionLabel: session?.label || null };
-                locationStoreCache.set(locKey, { at: Date.now(), result: out });
+                const out = {
+                  source: 'live_mcp',
+                  geo,
+                  store: parsedRetry.store,
+                  assignedSessionId: session?.id || null,
+                  assignedSessionLabel: session?.label || null
+                };
+                if (parsedRetry.store?.storeId || !parsedRetry.store?.deliverable) {
+                  locationStoreCache.set(locKey, { at: Date.now(), result: out });
+                }
                 return out;
               }
               if (parsedRetry.kind === 'error') {
                 const e2 = new Error(parsedRetry.message);
-                e2.code = /cartid.*required/i.test(parsedRetry.message) ? 'CART_ID_REQUIRED' : 'TOOL_ERROR';
+                e2.code = isCartInvalidOrMissingError(parsedRetry.message) ? 'CART_ID_REQUIRED' : 'TOOL_ERROR';
                 e2.status = 400;
                 throw decorateError(e2, retry.data, retry.argsSent);
               }
-            } catch (retryErr) {
-              retryErr._retriedCartId = true;
-              err = retryErr;
+            } else {
+              const eMissing = new Error(
+                "Domino's required a valid cartId for store lookup, and none of the session tools returned one yet. Open Admin → Proxy & MCP Lab (or Copy JSON) to inspect the live schema."
+              );
+              eMissing.code = 'CART_ID_REQUIRED';
+              eMissing.status = 400;
+              err = decorateError(eMissing, err.data || null, err.argsSent || null);
             }
-          } else {
-            const eMissing = new Error(
-              'Domino\'s required a cartId for store lookup, and none of the session tools returned one yet. Open Admin → Proxy & MCP Lab (or Copy JSON) to inspect the live schema.'
-            );
-            eMissing.code = 'CART_ID_REQUIRED';
-            eMissing.status = 400;
-            err = decorateError(eMissing, err.data || null, err.argsSent || null);
+          } catch (retryErr) {
+            retryErr._retriedCartId = true;
+            err = retryErr;
           }
         }
         decorateError(err);
-        if (!session && (err.code === 'MCP_RPC_ERROR' || /sessionToken|unauthoriz|login|cartid.*required/i.test(err.message || ''))) {
+        if (!session && (err.code === 'MCP_RPC_ERROR' || /sessionToken|unauthoriz|login/i.test(err.message || '') || isCartInvalidOrMissingError(err.message || ''))) {
           err.code = 'SESSION_REQUIRED';
           err.status = 401;
-          err.message = 'Live store check needs an active Domino\'s session first. Add one in Admin Panel → Sessions & Live OTP.';
+          err.message = "Live store check needs an active Domino's session first. Add one in Admin Panel → Sessions & Live OTP.";
         }
         lastErr = err;
         const canFailover =
           attempt + 1 < maxAttempts &&
-          ['SESSION_EXPIRED', 'SESSION_REQUIRED', 'CART_ID_REQUIRED'].includes(err.code) &&
+          ['SESSION_EXPIRED', 'SESSION_REQUIRED', 'CART_ID_REQUIRED', 'CART_NOT_FOUND'].includes(err.code) &&
           getAnyActiveSession(excludeIds);
         if (canFailover) {
           routerMetrics.failovers += 1;
@@ -1663,19 +2173,21 @@ export function normalizeIndianMobile(raw) {
   return digits;
 }
 
-export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, userId = 'guest' } = {}) {
-  if (!storeInfo) throw new Error('Valid live Domino\'s store info is required to sync menu.');
-  const reqSid = String(storeInfo?.storeId || '').trim();
-  const hasCoords = storeInfo?.lat !== null && storeInfo?.lat !== undefined && storeInfo?.lng !== null && storeInfo?.lng !== undefined && Number.isFinite(Number(storeInfo.lat)) && Number.isFinite(Number(storeInfo.lng));
-  const geoKey = hasCoords ? `geo_${Number(storeInfo.lat).toFixed(3)}_${Number(storeInfo.lng).toFixed(3)}` : '';
+export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, userId = 'guest', preferredAccountId = '' } = {}) {
+  if (!storeInfo) throw new Error("Valid live Domino's store info is required to sync menu.");
+  const reqSid = cleanStoreIdValue(storeInfo?.storeId);
+  const inLat = toValidCoord(storeInfo?.lat, -90, 90);
+  const inLng = toValidCoord(storeInfo?.lng, -180, 180);
+  const hasCoords = hasValidCoords(inLat, inLng);
+  const geoKey = hasCoords ? `geo_${inLat.toFixed(3)}_${inLng.toFixed(3)}` : '';
   const key = reqSid || storeInfo?.cacheKey || geoKey || (storeInfo?.pincode ? `pin_${String(storeInfo.pincode).replace(/\D/g, '').slice(0, 6)}` : 'live_store');
 
-  const cached = store.state.menuCache[key];
+  const cached = store.state.menuCache[key] || (geoKey ? store.state.menuCache[geoKey] : null) || (reqSid ? store.state.menuCache[reqSid] : null);
   const ttlMs = (store.state.settings.menuTtlSeconds || 180) * 1000;
   const cachedStoreMatches =
     cached &&
     (!reqSid || String(cached.store?.storeId || '') === reqSid) &&
-    (reqSid || !hasCoords || !cached.store?.lat || (Math.abs(Number(cached.store.lat) - Number(storeInfo.lat)) < 0.015 && Math.abs(Number(cached.store.lng) - Number(storeInfo.lng)) < 0.015));
+    (reqSid || !hasCoords || !hasValidCoords(cached.store?.lat, cached.store?.lng) || (Math.abs(Number(cached.store.lat) - inLat) < 0.015 && Math.abs(Number(cached.store.lng) - inLng) < 0.015));
 
   if (!forceRefresh && cachedStoreMatches && cached.items?.length && Date.now() - Date.parse(cached.syncedAt) < ttlMs) {
     return { ...cached, fromCache: true };
@@ -1687,170 +2199,199 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
   }
 
   const job = (async () => {
-    const session = acquireMenuSession();
-    try {
-      const prevPrices = new Map((cachedStoreMatches ? cached?.items || [] : []).map((i) => [i.skuId, i.basePrice]));
-    const allProducts = [];
-    const attempts = [];
-    const sampleKeys = {};
-    let menuError = null;
-    let page = 1;
-    const maxPages = 8;
+    const excludeIds = new Set();
+    const maxSessionAttempts = Math.max(1, Math.min(3, getActiveSessionsOrdered().length || 1));
+    let lastAttemptResult = null;
 
-    const enrichStoreFromPayload = (data) => {
-      if (!data || typeof data !== 'object') return;
-      if (!storeInfo.storeId) {
-        const sid = deepFindValue(data, ['storeId', 'storeCode', 'store_id', 'store_code'], 4);
-        if (sid && (typeof sid === 'string' || typeof sid === 'number')) {
-          storeInfo.storeId = String(sid);
-        }
-      }
-      if (!storeInfo.name || storeInfo.name.startsWith("Domino's Delivery") || storeInfo.name.startsWith("Domino's Store")) {
-        const sName = deepFindValue(data, ['storeName', 'outletName', 'branchName'], 4);
-        if (sName && typeof sName === 'string') storeInfo.name = sName;
-      }
-    };
+    for (let sessionAttempt = 0; sessionAttempt < maxSessionAttempts; sessionAttempt += 1) {
+      const session = acquireMenuSession(excludeIds, {
+        userId,
+        preferredAccountId: sessionAttempt === 0 ? preferredAccountId : ''
+      });
+      if (session) excludeIds.add(session.id);
+      let sawSessionFailoverErr = false;
 
-    const isRateLimitErr = (err) =>
-      Boolean(err && (err.code === 'RATE_LIMITED' || err.status === 429 || /rate limit|429/i.test(String(err.message || ''))));
-
-    let hitRateLimit = false;
-
-    const buildBaseStoreArgs = () => {
-      const base = {};
-      const hasOwnCoords = storeInfo?.lat !== null && storeInfo?.lat !== undefined && storeInfo?.lng !== null && storeInfo?.lng !== undefined;
-      const sid = storeInfo?.storeId || (!hasOwnCoords ? deepFindValue(session?.selectedStore, ['storeId', 'storeCode', 'store_id', 'store_code'], 4) : '') || '';
-      const lat = storeInfo?.lat ?? deepFindValue(session?.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session?.selectedAddress, ['latitude', 'lat'], 4) ?? null;
-      const lng = storeInfo?.lng ?? deepFindValue(session?.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session?.selectedAddress, ['longitude', 'lng', 'lon'], 4) ?? null;
-      if (sid) base.storeId = String(sid);
-      if (lat !== null && lat !== undefined && String(lat).trim() !== '') base.latitude = String(lat);
-      if (lng !== null && lng !== undefined && String(lng).trim() !== '') base.longitude = String(lng);
-      return base;
-    };
-
-    const callMenuToolSafe = async (toolName, toolArgs = {}) => {
-      const schema = liveToolsMap.get(toolName)?.inputSchema;
-      const schemaHasProps = Boolean(schema?.properties);
-      const rawProps = schema?.properties || {};
-      const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
-      const targetProps = wrapperKey ? rawProps[wrapperKey].properties : rawProps;
-      const baseArgs = buildBaseStoreArgs();
-      const mergedArgs = { ...toolArgs };
-      // Always inject required storeId/latitude/longitude when schema defines them (or before schema loads)
-      for (const [k, v] of Object.entries(baseArgs)) {
-        if (mergedArgs[k] === undefined && (!schemaHasProps || targetProps[k])) {
-          mergedArgs[k] = v;
-        }
-      }
-      const metaOpts = { userId, skipUserLimit: true, skipStoreCapture: true };
-      const extractInlineErr = (data) => {
-        if (!data || typeof data !== 'object') return '';
-        if (typeof data.error === 'string' && data.error.trim()) return data.error.trim();
-        if (typeof data.error === 'object' && data.error?.message) return String(data.error.message).trim();
-        if (data.success === false && typeof data.message === 'string' && data.message.trim()) return data.message.trim();
-        return '';
-      };
-
+      const attemptOutcome = await withAccountMenuLock(session?.id, async () => {
       try {
-        const res = await callDominosTool(toolName, mergedArgs, session, metaOpts);
-        const inlineErr = extractInlineErr(res.data);
-        if (/cartid.*required/i.test(inlineErr) && session) {
-          const discovered = await obtainCartIdForSession(session, metaOpts);
-          if (discovered.cartId) {
+        const previewPayload = (val, maxLen = 220) => {
+          try {
+            return JSON.stringify(maskSensitive(val)).slice(0, maxLen);
+          } catch {
+            return String(val ?? '').slice(0, maxLen);
+          }
+        };
+        const prevPrices = new Map((cachedStoreMatches ? cached?.items || [] : []).map((i) => [i.skuId, i.basePrice]));
+        const allProducts = [];
+        const attempts = [];
+        const sampleKeys = {};
+        let menuError = null;
+        let page = 1;
+        const maxPages = 8;
+
+        const enrichStoreFromPayload = (data) => {
+          if (!data || typeof data !== 'object') return;
+          if (!cleanStoreIdValue(storeInfo.storeId)) {
+            const sid = cleanStoreIdValue(deepFindValue(data, STORE_ID_KEYS, 5));
+            if (sid) storeInfo.storeId = sid;
+          }
+          if (!storeInfo.name || storeInfo.name.startsWith("Domino's Delivery") || storeInfo.name.startsWith("Domino's Store")) {
+            const sName = extractDisplayText(deepFindValue(data, ['storeName', 'storeDisplayName', 'outletName', 'branchName'], 4));
+            if (sName) storeInfo.name = sName;
+          }
+        };
+
+        const isRateLimitErr = (err) =>
+          Boolean(err && (err.code === 'RATE_LIMITED' || err.status === 429 || /rate limit|429/i.test(String(err.message || ''))));
+
+        let hitRateLimit = false;
+
+        const buildBaseStoreArgs = () => {
+          const base = {};
+          const ownLat = toValidCoord(storeInfo?.lat, -90, 90);
+          const ownLng = toValidCoord(storeInfo?.lng, -180, 180);
+          const hasOwnCoords = hasValidCoords(ownLat, ownLng);
+          const sid = cleanStoreIdValue(storeInfo?.storeId) || (!hasOwnCoords ? cleanStoreIdValue(deepFindValue(session?.selectedStore, STORE_ID_KEYS, 4)) : '') || '';
+          const fbLat = toValidCoord(deepFindValue(session?.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session?.selectedAddress, ['latitude', 'lat'], 4), -90, 90);
+          const fbLng = toValidCoord(deepFindValue(session?.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session?.selectedAddress, ['longitude', 'lng', 'lon'], 4), -180, 180);
+          const lat = hasOwnCoords ? ownLat : hasValidCoords(fbLat, fbLng) ? fbLat : null;
+          const lng = hasOwnCoords ? ownLng : hasValidCoords(fbLat, fbLng) ? fbLng : null;
+          if (sid) base.storeId = String(sid);
+          if (lat !== null) base.latitude = String(lat);
+          if (lng !== null) base.longitude = String(lng);
+          return base;
+        };
+
+        const callMenuToolSafe = async (toolName, toolArgs = {}) => {
+          const schema = liveToolsMap.get(toolName)?.inputSchema;
+          const schemaHasProps = Boolean(schema?.properties);
+          const rawProps = schema?.properties || {};
+          const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
+          const targetProps = wrapperKey ? rawProps[wrapperKey].properties : rawProps;
+          const baseArgs = buildBaseStoreArgs();
+          const mergedArgs = { ...toolArgs };
+          for (const [k, v] of Object.entries(baseArgs)) {
+            if (mergedArgs[k] === undefined && (!schemaHasProps || targetProps[k])) {
+              mergedArgs[k] = v;
+            }
+          }
+          const metaOpts = { userId, skipUserLimit: true, skipStoreCapture: true };
+          const extractInlineErr = (data) => {
+            if (!data || typeof data !== 'object') return '';
+            if (typeof data.error === 'string' && data.error.trim()) return data.error.trim();
+            if (typeof data.error === 'object' && data.error?.message) return String(data.error.message).trim();
+            if (data.success === false && typeof data.message === 'string' && data.message.trim()) return data.message.trim();
+            return '';
+          };
+
+          const retryFreshCart = async (triggerMsg) => {
+            if (!session) return null;
+            const discovered = await obtainCartIdForSession(session, {
+              ...metaOpts,
+              storeId: cleanStoreIdValue(storeInfo?.storeId),
+              geo: storeInfo,
+              forceNew: isCartNotFoundError(triggerMsg)
+            });
+            if (discovered.sessionExpired) {
+              sawSessionFailoverErr = true;
+              throw Object.assign(new Error(discovered.sessionExpiredMessage || "Domino's session expired."), { code: 'SESSION_EXPIRED', status: 401 });
+            }
+            if (!discovered.cartId) return null;
             const retry = await callDominosTool(toolName, { ...mergedArgs, cartId: discovered.cartId }, session, { ...metaOpts, _forceCartId: true });
             const retryErr = extractInlineErr(retry.data);
             if (retryErr) retry.inlineError = retryErr;
             enrichStoreFromPayload(retry.data);
             return retry;
+          };
+
+          try {
+            const res = await callDominosTool(toolName, mergedArgs, session, metaOpts);
+            const inlineErr = extractInlineErr(res.data);
+            if (isCartInvalidOrMissingError(inlineErr) && session) {
+              const retried = await retryFreshCart(inlineErr);
+              if (retried) return retried;
+            }
+            if (inlineErr) res.inlineError = inlineErr;
+            enrichStoreFromPayload(res.data);
+            return res;
+          } catch (err) {
+            if (err.code === 'SESSION_EXPIRED') sawSessionFailoverErr = true;
+            if (isRateLimitErr(err)) hitRateLimit = true;
+            if (isCartInvalidOrMissingError(err.message || '') && session && !isRateLimitErr(err)) {
+              const retried = await retryFreshCart(err.message || '');
+              if (retried) return retried;
+            }
+            throw err;
           }
-        }
-        if (inlineErr) res.inlineError = inlineErr;
-        enrichStoreFromPayload(res.data);
-        return res;
-      } catch (err) {
-        if (isRateLimitErr(err)) hitRateLimit = true;
-        if (/cartid.*required/i.test(err.message || '') && session && !isRateLimitErr(err)) {
-          const discovered = await obtainCartIdForSession(session, metaOpts);
-          if (discovered.cartId) {
-            const retry = await callDominosTool(toolName, { ...mergedArgs, cartId: discovered.cartId }, session, { ...metaOpts, _forceCartId: true });
-            const retryErr = extractInlineErr(retry.data);
-            if (retryErr) retry.inlineError = retryErr;
-            enrichStoreFromPayload(retry.data);
-            return retry;
+        };
+        const callBrowseSafe = (browseArgs) => callMenuToolSafe('browse-menu', browseArgs);
+
+        const KNOWN_CAT_NAV_ID_RE = /^(BESTSELLERS?|VEG_PIZZAS?|NON_VEG_PIZZAS?|GARLIC_BREADS?_SIDES|GARLIC_BREADS?_DIPS|GARLIC_BREADS?|TACOS?_PARCELS?|BEVERAGES?_DESSERTS|BEVERAGES?|DESSERTS?|SIDES|SEE_MORE|SHOW_ALL|MORE|VIEW_ALL|COMBOS?|PIZZA_MANIA|MEALS|PASTA|BURGERS|CHICKEN|WINGS|DIPS|CRUSTS|OFFERS|DEALS|VALUE_MEALS|FEASTS|LUNCH|NEW_LAUNCHES?)$/i;
+        const SEE_MORE_CAT_RE = /^(SEE_MORE|SHOW_ALL|MORE|VIEW_ALL)$/i;
+        const CAT_CARD_KEYS = new Set([
+          'id', 'name', 'title', 'displayName', 'label', 'image', 'imageUrl', 'image_url', 'icon', 'thumbnail',
+          'count', 'productsCount', 'itemCount', 'slug', 'param', 'parentId', 'hasSubCategories', 'subCategories',
+          'categoryId', 'curatedCategoryId', 'category_id', 'categoryCode', 'type', 'nodeType', 'isCategory',
+          'isActive', 'available', '_catLabel', '_paramHint', 'sequence', 'sortOrder', 'order', 'description', 'subtitle'
+        ]);
+
+        const extractCategoryNavId = (x) => {
+          if (!x || typeof x !== 'object') return '';
+          return extractDisplayText(x.curatedCategoryId || x.categoryId || x.category_id || x.categoryCode || x.code || x.skuId || x.id);
+        };
+
+        const hasDirectPrice = (x) => {
+          if (!x || typeof x !== 'object') return false;
+          for (const k of ['price', 'sellingPrice', 'selling_price', 'finalPrice', 'final_price', 'offerPrice', 'offer_price', 'basePrice', 'mrp', 'minPrice', 'startingPrice', 'comboPrice', 'discountedPrice', 'amount']) {
+            if (parseMoneyNum(x[k]) > 0) return true;
           }
-        }
-        throw err;
-      }
-    };
-    const callBrowseSafe = (browseArgs) => callMenuToolSafe('browse-menu', browseArgs);
+          if (parseMoneyNum(x.pricing?.price ?? x.pricing?.finalPrice ?? x.priceDetails?.price ?? 0) > 0) return true;
+          for (const k of ['sizes', 'skuSizes', 'variants', 'options']) {
+            if (Array.isArray(x[k]) && x[k].some((s) => parseMoneyNum(s?.price ?? s?.sellingPrice ?? s?.finalPrice ?? s?.offerPrice ?? s?.mrp ?? s?.amount ?? 0) > 0)) {
+              return true;
+            }
+          }
+          return false;
+        };
 
-    const KNOWN_CAT_NAV_ID_RE = /^(BESTSELLERS?|VEG_PIZZAS?|NON_VEG_PIZZAS?|GARLIC_BREADS?_SIDES|GARLIC_BREADS?_DIPS|GARLIC_BREADS?|TACOS?_PARCELS?|BEVERAGES?_DESSERTS|BEVERAGES?|DESSERTS?|SIDES|SEE_MORE|SHOW_ALL|MORE|VIEW_ALL|COMBOS?|PIZZA_MANIA|MEALS|PASTA|BURGERS|CHICKEN|WINGS|DIPS|CRUSTS|OFFERS|DEALS|VALUE_MEALS|FEASTS|LUNCH|NEW_LAUNCHES?)$/i;
-    const SEE_MORE_CAT_RE = /^(SEE_MORE|SHOW_ALL|MORE|VIEW_ALL)$/i;
-    const CAT_CARD_KEYS = new Set([
-      'id', 'name', 'title', 'displayName', 'image', 'imageUrl', 'image_url', 'count', 'slug', 'param',
-      'categoryId', 'curatedCategoryId', 'category_id', 'categoryCode', 'type', 'nodeType', 'isCategory',
-      '_catLabel', '_paramHint', 'sequence', 'sortOrder', 'order', 'description', 'subtitle'
-    ]);
+        const hasNestedProducts = (x) => {
+          if (!x || typeof x !== 'object') return false;
+          for (const k of ['products', 'curatedProducts', 'productsList', 'productList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
+            if (Array.isArray(x[k]) && x[k].length > 0) return true;
+          }
+          return false;
+        };
 
-    const extractCategoryNavId = (x) => {
-      if (!x || typeof x !== 'object') return '';
-      return String(x.curatedCategoryId || x.categoryId || x.category_id || x.categoryCode || x.code || x.skuId || x.id || '').trim();
-    };
+        const isCategoryNavObject = (x, responseMeta = null) => {
+          if (!x || typeof x !== 'object') return false;
+          if (hasDirectPrice(x)) return false;
+          if (hasNestedProducts(x)) return true;
+          if (x.curatedCategoryId || x.categoryId || x.category_id || x.categoryCode || x.isCategory) return true;
+          if (String(x.type || x.nodeType || '').toUpperCase() === 'CATEGORY') return true;
+          const cid = extractCategoryNavId(x);
+          const name = extractDisplayText(x.name || x.title || x.displayName || x.label);
+          if (cid && KNOWN_CAT_NAV_ID_RE.test(cid)) return true;
+          if (name && /^(show\s*all\s*categories|see\s*more|view\s*all|all\s*categories)$/i.test(name)) return true;
+          const kindMeta = String(responseMeta?.kind || '').toUpperCase();
+          if (cid && name && /CATEGOR/.test(kindMeta)) return true;
+          const keys = Object.keys(x);
+          if (
+            cid && name &&
+            !x.skuId && !x.sku_id && x.isVeg === undefined && x.veg === undefined &&
+            keys.length <= 10 && keys.every((k) => CAT_CARD_KEYS.has(k))
+          ) {
+            return true;
+          }
+          return false;
+        };
 
-    const hasDirectPrice = (x) => {
-      if (!x || typeof x !== 'object') return false;
-      const p = Number(
-        x.price ?? x.sellingPrice ?? x.finalPrice ?? x.offerPrice ?? x.basePrice ??
-        x.mrp ?? x.minPrice ?? x.startingPrice ?? x.comboPrice ?? x.discountedPrice ??
-        x.pricing?.price ?? x.pricing?.finalPrice ?? x.amount ?? 0
-      );
-      if (Number.isFinite(p) && p > 0) return true;
-      for (const k of ['sizes', 'skuSizes', 'variants', 'options']) {
-        if (Array.isArray(x[k]) && x[k].some((s) => Number(s?.price ?? s?.sellingPrice ?? s?.finalPrice ?? s?.offerPrice ?? s?.mrp ?? s?.amount ?? 0) > 0)) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    const hasNestedProducts = (x) => {
-      if (!x || typeof x !== 'object') return false;
-      for (const k of ['products', 'curatedProducts', 'productsList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
-        if (Array.isArray(x[k]) && x[k].length > 0) return true;
-      }
-      return false;
-    };
-
-    const isCategoryNavObject = (x, responseMeta = null) => {
-      if (!x || typeof x !== 'object') return false;
-      if (hasDirectPrice(x)) return false;
-      if (hasNestedProducts(x)) return true;
-      if (x.curatedCategoryId || x.categoryId || x.category_id || x.categoryCode || x.isCategory) return true;
-      if (String(x.type || x.nodeType || '').toUpperCase() === 'CATEGORY') return true;
-      const cid = extractCategoryNavId(x);
-      const name = String(x.name || x.title || x.displayName || '').trim();
-      if (cid && KNOWN_CAT_NAV_ID_RE.test(cid)) return true;
-      if (name && /^(show\s*all\s*categories|see\s*more|view\s*all|all\s*categories)$/i.test(name)) return true;
-      // Domino's returns real numeric categories ("1", "2", "4", "20"...) and sub-categories ("GARLIC_BREADS_DIPS", "TACOS_PARCELS")
-      // as minimal { id, name, image } objects with NO skuId/price/isVeg!
-      const kindMeta = String(responseMeta?.kind || '').toUpperCase();
-      if (cid && name && /CATEGOR/.test(kindMeta)) return true;
-      const keys = Object.keys(x);
-      if (
-        cid && name &&
-        !x.skuId && !x.sku_id && !x.isVeg && x.isVeg !== false && x.veg === undefined &&
-        keys.length <= 7 && keys.every((k) => CAT_CARD_KEYS.has(k))
-      ) {
-        return true;
-      }
-      return false;
-    };
-
-    const tagCategoryLabel = (item, label) => {
-      if (!item || typeof item !== 'object' || !label) return item;
-      if (item.categoryName || item.category || item._catLabel) return item;
-      return { ...item, _catLabel: label };
-    };
+        const tagCategoryLabel = (item, label) => {
+          if (!item || typeof item !== 'object' || !label) return item;
+          const cleanLbl = extractDisplayText(label);
+          if (!cleanLbl || /^\d+$/.test(cleanLbl) || /^menu$/i.test(cleanLbl)) return item;
+          const existing = extractDisplayText(item.categoryName || item.category || item._catLabel);
+          if (existing && !/^\d+$/.test(existing) && !/^menu$/i.test(existing)) return item;
+          return { ...item, _catLabel: cleanLbl };
+        };
 
     const summarizeSchema = (schema) => {
       if (!schema || typeof schema !== 'object') return null;
@@ -1927,7 +2468,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       return deduped.slice(0, isSeeMore ? 3 : 3);
     };
 
-    const MAX_CAT_FETCHES = 45;
+    const MAX_CAT_FETCHES = 60;
     const seenCatIds = new Set();
     let totalCatFetches = 0;
 
@@ -1970,6 +2511,15 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
             continue;
           }
           const { products, newSubCats } = classifyResponseItems(cList, isSeeMore ? '' : label, cRes.data);
+          const embeddedSubCats = extractCategoryList(cRes.data);
+          const seenLocal = new Set(newSubCats.map((sc) => extractCategoryNavId(sc)).filter(Boolean));
+          for (const ec of embeddedSubCats) {
+            const eid = extractCategoryNavId(ec);
+            if (eid && !seenCatIds.has(eid) && !seenLocal.has(eid)) {
+              seenLocal.add(eid);
+              newSubCats.push(ec);
+            }
+          }
           attempts.push({ args: reqArgs, cand: cand.label, ok: true, count: cList.length, products: products.length, newCats: newSubCats.length });
           if (products.length) {
             allProducts.push(...products);
@@ -2102,67 +2652,233 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       }
     };
 
-    // Step 0: Resolve real storeId BEFORE calling browse-menu (Domino's browse-menu strictly requires BOTH storeId & cartId!)
+    // Step 0: Refine storeId & bind coordinates into the session's cartId BEFORE browse-menu (which strictly requires BOTH storeId & cartId!)
     let prefetchedComboRes = null;
-    if (!storeInfo.storeId && session && !hitRateLimit) {
+    const validLat0 = toValidCoord(storeInfo?.lat, -90, 90);
+    const validLng0 = toValidCoord(storeInfo?.lng, -180, 180);
+    const hasCoordsNow = hasValidCoords(validLat0, validLng0);
+    const desiredCoordsKey = hasCoordsNow ? `${validLat0.toFixed(3)}:${validLng0.toFixed(3)}` : '';
+    const needCartCoordSync = Boolean(
+      session &&
+        (!storeInfo.storeId || (desiredCoordsKey && session.cartCoordsKey !== desiredCoordsKey))
+    );
+
+    const recordStep0 = (label, resObj, errObj = null, extra = {}) => {
+      if (errObj) {
+        attempts.push({ tool: label, ok: false, error: String(errObj.message || errObj).slice(0, 200), ...extra });
+        return;
+      }
+      const d = resObj?.data;
+      const rawSid = d && typeof d === 'object' ? deepFindValue(d, STORE_ID_KEYS, 5) : undefined;
+      attempts.push({
+        tool: label,
+        ok: !resObj?.inlineError,
+        keys: d && typeof d === 'object' ? Object.keys(d).slice(0, 12) : [],
+        storeIdFound: storeInfo.storeId || null,
+        ...(rawSid !== undefined && !storeInfo.storeId ? { storeIdRaw: String(rawSid) } : {}),
+        ...(resObj?.inlineError ? { error: resObj.inlineError } : {}),
+        ...(!storeInfo.storeId ? { preview: previewPayload(d, 220) } : {}),
+        ...extra
+      });
+    };
+
+    const pushCoordsToResolveStore = async (tag, extraArgs = {}) => {
+      if (!session || hitRateLimit || storeInfo.storeId) return null;
+      const args = {
+        ...(session.cartId ? { cartId: String(session.cartId) } : {}),
+        ...extraArgs
+      };
+      try {
+        const rStore = await callMenuToolSafe('resolve-delivery-store', args);
+        enrichStoreFromPayload(rStore.data);
+        recordStep0(tag, rStore);
+        const parsed = extractStoreFromPayload(rStore.data, storeInfo, session);
+        if (!storeInfo.storeId && parsed.firstPlaceId) {
+          try {
+            const pRes = await callMenuToolSafe('resolve-delivery-store', {
+              ...(session.cartId ? { cartId: String(session.cartId) } : {}),
+              placeId: parsed.firstPlaceId
+            });
+            enrichStoreFromPayload(pRes.data);
+            recordStep0(`${tag}:placeId`, pRes);
+            return pRes;
+          } catch (pErr) {
+            recordStep0(`${tag}:placeId`, null, pErr);
+            if (isRateLimitErr(pErr)) hitRateLimit = true;
+          }
+        }
+        return rStore;
+      } catch (rsErr) {
+        recordStep0(tag, null, rsErr);
+        if (isRateLimitErr(rsErr)) hitRateLimit = true;
+        return null;
+      }
+    };
+
+    if (needCartCoordSync && session && !hitRateLimit) {
+      const hadPrefilledCart = Boolean(session.cartId);
       if (!session.cartId) {
         try {
           const disc = await obtainCartIdForSession(session, { userId, skipStoreCapture: true, geo: storeInfo });
           if (disc.sessionExpired) {
             menuError = disc.sessionExpiredMessage || "Domino's session expired. Re-verify OTP in Admin → Sessions & Live OTP.";
           }
+          if (disc.probeLog?.length) {
+            attempts.push({ tool: 'obtain-cart:pre', ok: Boolean(disc.cartId), cartIdFound: Boolean(disc.cartId), probes: disc.probeLog.length });
+          }
         } catch (discErr) {
           if (isRateLimitErr(discErr)) hitRateLimit = true;
         }
       }
-      const hasCoordsNow =
-        storeInfo?.lat !== null &&
-        storeInfo?.lat !== undefined &&
-        storeInfo?.lng !== null &&
-        storeInfo?.lng !== undefined &&
-        Number.isFinite(Number(storeInfo.lat)) &&
-        Number.isFinite(Number(storeInfo.lng));
-      if (!storeInfo.storeId && session.cartId && hasCoordsNow && !hitRateLimit) {
+
+      // 1) Push current coordinates directly into resolve-delivery-store with the prefilled cartId
+      if (!storeInfo.storeId && hasCoordsNow && !hitRateLimit) {
+        await pushCoordsToResolveStore('resolve-delivery-store:pre', {
+          latitude: String(validLat0),
+          longitude: String(validLng0)
+        });
+      } else if (storeInfo.storeId && desiredCoordsKey && session.cartCoordsKey !== desiredCoordsKey && hasCoordsNow && !hitRateLimit) {
+        // StoreId already known, but session's cartId was previously bound to different coords — sync coords silently!
         try {
-          const rStore = await callMenuToolSafe('resolve-delivery-store', {
-            cartId: String(session.cartId),
-            latitude: String(storeInfo.lat),
-            longitude: String(storeInfo.lng)
+          await callMenuToolSafe('resolve-delivery-store', {
+            ...(session.cartId ? { cartId: String(session.cartId) } : {}),
+            storeId: String(storeInfo.storeId),
+            latitude: String(validLat0),
+            longitude: String(validLng0)
           });
-          attempts.push({ tool: 'resolve-delivery-store:pre', ok: !rStore.inlineError, storeIdFound: storeInfo.storeId || null, ...(rStore.inlineError ? { error: rStore.inlineError } : {}) });
-        } catch (rsErr) {
-          attempts.push({ tool: 'resolve-delivery-store:pre', ok: false, error: rsErr.message });
-          if (isRateLimitErr(rsErr)) hitRateLimit = true;
+          session.cartCoordsKey = desiredCoordsKey;
+          store.saveSoon();
+        } catch {
+          // non-fatal coord sync
         }
       }
+
+      // 2) If coords alone returned no storeId, try real reverse-geocoded searchQuery (pincode / name / city)
+      if (!storeInfo.storeId && !hitRateLimit) {
+        const searchHint = String(storeInfo.pincode || storeInfo.city || storeInfo.address || '').trim();
+        if (searchHint && searchHint.length >= 3 && !/^Domino's Delivery/i.test(searchHint)) {
+          await pushCoordsToResolveStore('resolve-delivery-store:query', {
+            searchQuery: searchHint,
+            ...(hasCoordsNow ? { latitude: String(validLat0), longitude: String(validLng0) } : {})
+          });
+        }
+      }
+
+      // 3) Check get-existing-cart (prefilled cart may already hold storeId or bound store info)
+      if (!storeInfo.storeId && !hitRateLimit && (!liveToolsList.length || liveToolsMap.has('get-existing-cart'))) {
+        try {
+          const ecRes = await callMenuToolSafe('get-existing-cart', {
+            ...(session.cartId ? { cartId: String(session.cartId) } : {}),
+            ...(hasCoordsNow ? { latitude: String(validLat0), longitude: String(validLng0) } : {})
+          });
+          enrichStoreFromPayload(ecRes.data);
+          recordStep0('get-existing-cart:pre', ecRes);
+        } catch (ecErr) {
+          recordStep0('get-existing-cart:pre', null, ecErr);
+          if (isRateLimitErr(ecErr)) hitRateLimit = true;
+        }
+      }
+
+      // 4) Call get-combos WITH coordinates & cartId (not empty {}) to extract bound storeId
       if (!storeInfo.storeId && !hitRateLimit) {
         try {
-          prefetchedComboRes = await callMenuToolSafe('get-combos', {});
+          prefetchedComboRes = await callMenuToolSafe('get-combos', {
+            ...(session.cartId ? { cartId: String(session.cartId) } : {}),
+            ...(hasCoordsNow ? { latitude: String(validLat0), longitude: String(validLng0) } : {})
+          });
           if (prefetchedComboRes.data && typeof prefetchedComboRes.data === 'object') {
             sampleKeys.combos = Object.keys(prefetchedComboRes.data).slice(0, 15);
           }
-          attempts.push({
-            tool: 'get-combos:pre',
-            ok: !prefetchedComboRes.inlineError,
-            storeIdFound: storeInfo.storeId || null,
-            ...(prefetchedComboRes.inlineError ? { error: prefetchedComboRes.inlineError } : {})
-          });
+          enrichStoreFromPayload(prefetchedComboRes.data);
+          recordStep0('get-combos:pre', prefetchedComboRes);
         } catch (cPreErr) {
-          attempts.push({ tool: 'get-combos:pre', ok: false, error: cPreErr.message });
+          recordStep0('get-combos:pre', null, cPreErr);
           if (isRateLimitErr(cPreErr)) hitRateLimit = true;
         }
       }
+
+      // 5) If prefilled cartId was UNBOUND (e.g. get-combos returned { storeId: null, count: 0 }), try a fresh real cartId and re-bind coordinates!
+      if (!storeInfo.storeId && hadPrefilledCart && !hitRateLimit) {
+        const prevCartId = String(session.cartId || '');
+        try {
+          const fresh = await obtainCartIdForSession(session, {
+            userId,
+            skipStoreCapture: true,
+            geo: storeInfo,
+            forceNew: true
+          });
+          if (!fresh.cartId && !fresh.sessionExpired && prevCartId) {
+            session.cartId = prevCartId;
+            store.saveSoon();
+          }
+          attempts.push({ tool: 'obtain-cart:fresh', ok: Boolean(fresh.cartId), cartIdFound: Boolean(fresh.cartId), ...(prevCartId && !fresh.cartId ? { restoredPrevCart: true } : {}) });
+          if (fresh.sessionExpired) {
+            menuError = fresh.sessionExpiredMessage || "Domino's session expired.";
+          } else if (fresh.cartId && hasCoordsNow) {
+            await pushCoordsToResolveStore('resolve-delivery-store:freshCart', {
+              latitude: String(validLat0),
+              longitude: String(validLng0)
+            });
+            if (!storeInfo.storeId && !hitRateLimit) {
+              try {
+                const fcRes = await callMenuToolSafe('get-combos', {
+                  cartId: String(fresh.cartId),
+                  latitude: String(validLat0),
+                  longitude: String(validLng0)
+                });
+                enrichStoreFromPayload(fcRes.data);
+                recordStep0('get-combos:freshCart', fcRes);
+                if (extractList(fcRes.data).length) prefetchedComboRes = fcRes;
+              } catch (fcErr) {
+                recordStep0('get-combos:freshCart', null, fcErr);
+                if (isRateLimitErr(fcErr)) hitRateLimit = true;
+              }
+            }
+          }
+        } catch (fErr) {
+          recordStep0('obtain-cart:fresh', null, fErr);
+          if (isRateLimitErr(fErr)) hitRateLimit = true;
+        }
+      }
+
+      // 6) Final read-only storeId discovery fallbacks: saved addresses & order history
+      if (!storeInfo.storeId && !hitRateLimit) {
+        for (const [histTool, histArgs] of [
+          ['get-saved-addresses', {}],
+          ['get-previously-ordered-items', {}],
+          ['get-recent-orders-for-reorder', {}]
+        ]) {
+          if (storeInfo.storeId || hitRateLimit) break;
+          if (liveToolsList.length && !liveToolsMap.has(histTool)) continue;
+          try {
+            const hRes = await callMenuToolSafe(histTool, histArgs);
+            enrichStoreFromPayload(hRes.data);
+            recordStep0(`${histTool}:pre`, hRes);
+          } catch (hErr) {
+            recordStep0(`${histTool}:pre`, null, hErr);
+            if (isRateLimitErr(hErr)) hitRateLimit = true;
+          }
+        }
+      }
+
       if (storeInfo.storeId) {
         storeInfo.cacheKey = String(storeInfo.storeId);
         if (!storeInfo.name || storeInfo.name.startsWith("Domino's Delivery")) {
           storeInfo.name = `Domino's Store ${storeInfo.storeId}`;
         }
+        if (session.cartId && desiredCoordsKey) {
+          session.cartCoordsKey = desiredCoordsKey;
+          store.saveSoon();
+        }
       }
     }
 
-    const browseReady = Boolean(buildBaseStoreArgs().storeId);
+    const browseSchemaSummary = getBrowseSchemaSummary();
+    const schemaRequiresStoreId = Boolean(browseSchemaSummary?.required?.includes('storeId'));
+    const baseArgsNow = buildBaseStoreArgs();
+    const browseReady = Boolean(baseArgsNow.storeId) || (!schemaRequiresStoreId && Boolean(baseArgsNow.latitude && baseArgsNow.longitude));
     if (!browseReady && !menuError) {
-      menuError = 'Could not determine Domino\'s storeId for these coordinates yet (browse-menu requires both storeId and cartId). Verify an active OTP session or retry location.';
+      menuError = "Could not determine Domino's storeId for these coordinates yet (browse-menu requires both storeId and cartId). Verify an active OTP session or retry location.";
     }
 
     const browsePageSize = 50;
@@ -2174,35 +2890,28 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           sampleKeys.browsePage1 = Object.keys(res.data).slice(0, 15);
         }
         const list = extractList(res.data);
-        if (res.inlineError && !list.length) {
+        const embeddedCats = page === 1 ? extractCategoryList(res.data) : [];
+        if (res.inlineError && !list.length && !embeddedCats.length) {
           menuError = res.inlineError;
           attempts.push({ args: pageArgs, ok: false, error: res.inlineError });
           break;
         }
-        attempts.push({ args: pageArgs, ok: true, count: list.length });
+        attempts.push({ args: pageArgs, ok: true, count: list.length, ...(embeddedCats.length ? { cats: embeddedCats.length } : {}) });
         if (!list.length) {
-          const cats = Array.isArray(res.data?.categories)
-            ? res.data.categories
-            : Array.isArray(res.data?.curatedCategories)
-            ? res.data.curatedCategories
-            : Array.isArray(res.data?.data?.categories)
-            ? res.data.data.categories
-            : Array.isArray(res.data?.response?.categories)
-            ? res.data.response.categories
-            : [];
-          if (page === 1 && cats.length) {
-            await fetchCategoriesInParallel(cats, res.data);
+          if (page === 1 && embeddedCats.length) {
+            await fetchCategoriesInParallel(embeddedCats, res.data);
           }
           break;
         }
         const catNavItems = page === 1 ? list.filter((x) => isCategoryNavObject(x, res.data) && !hasNestedProducts(x)) : [];
         const nonCatItems = list.filter((x) => !(isCategoryNavObject(x, res.data) && !hasNestedProducts(x)));
-        if (page === 1 && catNavItems.length) {
-          if (nonCatItems.length) allProducts.push(...nonCatItems);
-          await fetchCategoriesInParallel(catNavItems, res.data);
+        if (nonCatItems.length) allProducts.push(...nonCatItems);
+        // Crawl BOTH list category cards AND any sibling categories[] array even when products[] is non-empty!
+        if (page === 1 && (catNavItems.length || embeddedCats.length)) {
+          const combinedCats = [...catNavItems, ...embeddedCats];
+          await fetchCategoriesInParallel(combinedCats, res.data);
           break;
         }
-        allProducts.push(...list);
         if (list.length < 30) break;
         page += 1;
       } catch (err) {
@@ -2214,8 +2923,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
 
     // If primary showAll browse-menu yielded zero items, probe ONLY real schema-supported shapes
     if (browseReady && !allProducts.length && !hitRateLimit) {
-      const liveSummary = getBrowseSchemaSummary();
-      const liveProps = Object.keys(liveSummary?.properties || {});
+      const liveProps = Object.keys(browseSchemaSummary?.properties || {});
       const fallbacks = [
         { page: 1, pageSize: browsePageSize },
         {},
@@ -2231,17 +2939,20 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
             sampleKeys[fallbackArgs.action || (Object.keys(fallbackArgs).length ? 'pagedNoShowAll' : 'baseStoreOnly')] = Object.keys(fbRes.data).slice(0, 15);
           }
           const fbList = extractList(fbRes.data);
-          if (fbRes.inlineError && !fbList.length) {
+          const fbEmbeddedCats = extractCategoryList(fbRes.data);
+          if (fbRes.inlineError && !fbList.length && !fbEmbeddedCats.length) {
             if (!menuError) menuError = fbRes.inlineError;
             attempts.push({ args: fallbackArgs, ok: false, error: fbRes.inlineError });
             continue;
           }
-          attempts.push({ args: fallbackArgs, ok: true, count: fbList.length });
-          if (fbList.length) {
+          attempts.push({ args: fallbackArgs, ok: true, count: fbList.length, ...(fbEmbeddedCats.length ? { cats: fbEmbeddedCats.length } : {}) });
+          if (fbList.length || fbEmbeddedCats.length) {
             const firstCats = fbList.filter((x) => isCategoryNavObject(x, fbRes.data) && !hasNestedProducts(x));
             const firstItems = fbList.filter((x) => !(isCategoryNavObject(x, fbRes.data) && !hasNestedProducts(x)));
             if (firstItems.length) allProducts.push(...firstItems);
-            if (firstCats.length) await fetchCategoriesInParallel(firstCats, fbRes.data);
+            if (firstCats.length || fbEmbeddedCats.length) {
+              await fetchCategoriesInParallel([...firstCats, ...fbEmbeddedCats], fbRes.data);
+            }
             if (allProducts.length) {
               menuError = null;
               break;
@@ -2260,14 +2971,18 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
 
     let combos = [];
     let bestsellers = [];
-    if (prefetchedComboRes) {
-      if (!prefetchedComboRes.inlineError) combos = extractList(prefetchedComboRes.data);
-    } else if (!hitRateLimit) {
+    if (prefetchedComboRes && !prefetchedComboRes.inlineError) {
+      combos = extractList(prefetchedComboRes.data);
+    }
+    if (!combos.length && !hitRateLimit) {
       try {
         const comboRes = await callMenuToolSafe('get-combos', {});
         if (comboRes.data && typeof comboRes.data === 'object') sampleKeys.combos = Object.keys(comboRes.data).slice(0, 15);
         if (comboRes.inlineError) attempts.push({ tool: 'get-combos', ok: false, error: comboRes.inlineError });
-        else combos = extractList(comboRes.data);
+        else {
+          combos = extractList(comboRes.data);
+          if (!combos.length) sampleKeys.combosPreview = previewPayload(comboRes.data, 220);
+        }
       } catch (cErr) {
         attempts.push({ tool: 'get-combos', ok: false, error: cErr.message });
         if (isRateLimitErr(cErr)) hitRateLimit = true;
@@ -2283,7 +2998,10 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           }
         }
         if (bestRes.inlineError) attempts.push({ tool: 'get-bestsellers', ok: false, error: bestRes.inlineError });
-        else bestsellers = extractList(bestRes.data);
+        else {
+          bestsellers = extractList(bestRes.data);
+          if (!bestsellers.length) sampleKeys.bestsellersPreview = previewPayload(bestRes.data, 220);
+        }
       } catch (bErr) {
         attempts.push({ tool: 'get-bestsellers', ok: false, error: bErr.message });
       }
@@ -2295,16 +3013,18 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
         ? {
             keys: Object.keys(firstRawSample).slice(0, 20),
             preview: {
-              skuId: firstRawSample.skuId ?? firstRawSample.id ?? firstRawSample.code ?? null,
-              name: firstRawSample.name ?? firstRawSample.title ?? null,
+              skuId: extractDisplayText(firstRawSample.skuId ?? firstRawSample.id ?? firstRawSample.code) || null,
+              name: extractDisplayText(firstRawSample.name ?? firstRawSample.productName ?? firstRawSample.itemName ?? firstRawSample.title) || null,
               price: firstRawSample.price ?? firstRawSample.sellingPrice ?? firstRawSample.basePrice ?? null,
-              category: firstRawSample.categoryName ?? firstRawSample.category ?? firstRawSample._catLabel ?? null
+              category: extractDisplayText(firstRawSample.categoryName ?? firstRawSample.category ?? firstRawSample._catLabel) || null
             }
           }
         : null;
 
+    const finalStoreId = cleanStoreIdValue(storeInfo.storeId);
+    const resolvedKey = finalStoreId || key;
     const normalized = normalizeLiveMcpMenu({
-      store: { ...storeInfo, cacheKey: key },
+      store: { ...storeInfo, storeId: finalStoreId, cacheKey: resolvedKey },
       rawProducts: allProducts,
       rawCombos: combos,
       rawBestsellers: bestsellers
@@ -2324,9 +3044,15 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       else normalized.menuWarning = `Some catalog items could not refresh: ${menuError}`;
     }
     const finalBase = buildBaseStoreArgs();
+    normalized.assignedSessionId = session?.id || null;
+    normalized.assignedSessionLabel = session?.label || null;
     normalized.menuDebug = {
-      cacheKey: key,
-      storeId: storeInfo.storeId || finalBase.storeId || '',
+      cacheKey: resolvedKey,
+      storeId: finalStoreId || finalBase.storeId || '',
+      assignedSessionId: session?.id || null,
+      assignedSessionLabel: session?.label || null,
+      assignedSessionMenuOnly: Boolean(session?.menuOnly),
+      sessionAttempt: sessionAttempt + 1,
       baseStoreArgsSent: {
         storeId: finalBase.storeId || null,
         hasLat: Boolean(finalBase.latitude),
@@ -2343,7 +3069,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       },
       categoriesDiscovered: seenCatIds.size,
       totalCategoryFetches: totalCatFetches,
-      browseSchema: getBrowseSchemaSummary(),
+      browseSchema: browseSchemaSummary,
       sampleCategory,
       sampleItemKeys,
       sampleComboKeys: combos[0] && typeof combos[0] === 'object' ? Object.keys(combos[0]).slice(0, 20) : null,
@@ -2353,18 +3079,65 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       hasCartId: Boolean(session?.cartId)
     };
 
-    await captureAndCacheMenuImages(normalized, userId);
-    if (normalized.items.length > 0 || !cached?.items?.length) {
-      store.state.menuCache[key] = normalized;
-      if (storeInfo.storeId && storeInfo.storeId !== key) {
-        store.state.menuCache[storeInfo.storeId] = normalized;
+    // Hydrate already-cached local image paths synchronously; download missing images in the background so UI renders fast!
+    await captureAndCacheMenuImages(normalized, userId, { background: true });
+
+    // NEVER overwrite or pollute menuCache with an empty broken menu!
+    if (normalized.items.length > 0) {
+      store.state.menuCache[resolvedKey] = normalized;
+      if (key !== resolvedKey) store.state.menuCache[key] = normalized;
+      if (geoKey && geoKey !== resolvedKey) store.state.menuCache[geoKey] = normalized;
+      // Keep menuCache bounded (max 30 unique entries)
+      const cacheKeys = Object.keys(store.state.menuCache);
+      if (cacheKeys.length > 60) {
+        const sorted = cacheKeys
+          .map((ck) => [ck, Date.parse(store.state.menuCache[ck]?.syncedAt || '') || 0])
+          .sort((a, b) => a[1] - b[1]);
+        for (const [oldCk] of sorted.slice(0, cacheKeys.length - 60)) {
+          delete store.state.menuCache[oldCk];
+        }
       }
       store.saveSoon();
+      return { done: true, value: { ...normalized, fromCache: false } };
     }
-      return { ...normalized, fromCache: false };
-    } finally {
-      releaseMenuSession(session);
+
+    lastAttemptResult = { ...normalized, fromCache: false };
+    // Fail over to another active session if this session expired or returned 0 items due to auth/cart/storeId issue
+    const canFailover =
+      sessionAttempt + 1 < maxSessionAttempts &&
+      (sawSessionFailoverErr || isSessionAuthError(menuError) || isCartInvalidOrMissingError(menuError) || !finalStoreId) &&
+      getAnyActiveSession(excludeIds);
+    if (canFailover) {
+      routerMetrics.failovers += 1;
+      return { done: false };
     }
+
+    // If live refresh returned 0 items but we have a REAL previously cached menu for this exact store, serve it with a warning!
+    if (cachedStoreMatches && cached?.items?.length) {
+      return {
+        done: true,
+        value: {
+          ...cached,
+          fromCache: true,
+          staleFallback: true,
+          menuWarning: menuError
+            ? `Showing last synced menu (live refresh issue: ${menuError})`
+            : 'Showing last synced menu (store returned 0 items just now).'
+        }
+      };
+    }
+
+    return { done: true, value: lastAttemptResult };
+      } finally {
+        releaseMenuSession(session);
+      }
+      });
+      if (attemptOutcome?.done) return attemptOutcome.value;
+    }
+    if (cachedStoreMatches && cached?.items?.length) {
+      return { ...cached, fromCache: true, staleFallback: true, menuWarning: 'Showing last synced menu.' };
+    }
+    return lastAttemptResult;
   })();
 
   inFlightMenuSync.set(key, job);

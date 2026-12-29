@@ -132,43 +132,239 @@ export const MCP_TOOLS_SPEC = [
   }
 ];
 
-export function extractList(payload) {
-  if (!payload) return [];
-  if (Array.isArray(payload)) return payload;
-  if (typeof payload === 'object') {
-    for (const key of [
-      'products',
-      'curatedProducts',
-      'productsList',
-      'productsData',
-      'bestsellerProducts',
-      'comboProducts',
-      'items',
-      'combos',
-      'bestsellers',
-      'menu',
-      'menuItems',
-      'catalog',
-      'records',
-      'data',
-      'results',
-      'list',
-      'content',
-      'categories',
-      'curatedCategories',
-      'categoryList',
-      'subCategories'
-    ]) {
-      if (Array.isArray(payload[key]) && payload[key].length) return payload[key];
+export function extractDisplayText(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.replace(/\s+/g, ' ').trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) {
+    for (const entry of val) {
+      const t = extractDisplayText(entry);
+      if (t) return t;
     }
-    for (const nestedKey of ['data', 'result', 'response', 'body', 'output', 'payload', 'menu', 'catalog']) {
-      if (payload[nestedKey] && typeof payload[nestedKey] === 'object') {
-        const inner = extractList(payload[nestedKey]);
-        if (inner.length) return inner;
+    return '';
+  }
+  if (typeof val === 'object') {
+    for (const k of ['displayName', 'display_name', 'name', 'title', 'label', 'text', 'en', 'value', 'heading', 'categoryName', 'productName']) {
+      if (val[k] !== undefined && val[k] !== null && typeof val[k] !== 'object') {
+        const s = String(val[k]).replace(/\s+/g, ' ').trim();
+        if (s) return s;
       }
     }
   }
+  return '';
+}
+
+export function parseMoneyNum(v) {
+  if (v === undefined || v === null || v === '' || typeof v === 'boolean') return 0;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  if (typeof v === 'object') {
+    for (const k of ['finalPrice', 'offerPrice', 'sellingPrice', 'discountedPrice', 'price', 'amount', 'value', 'mrp']) {
+      const nested = parseMoneyNum(v[k]);
+      if (nested > 0) return nested;
+    }
+    return 0;
+  }
+  // Extract the first valid number after removing commas so "Rs. 249" -> 249 (NOT .249!)
+  const cleaned = String(v).replace(/,/g, '');
+  const match = cleaned.match(/\d+(?:\.\d+)?/);
+  if (!match) return 0;
+  const n = Number(match[0]);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function normalizeDominosImageUrl(raw) {
+  if (!raw) return '';
+  let url = '';
+  if (typeof raw === 'string') {
+    url = raw.trim();
+  } else if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      const candidate = normalizeDominosImageUrl(entry);
+      if (candidate) return candidate;
+    }
+    return '';
+  } else if (typeof raw === 'object') {
+    for (const k of [
+      'url', 'src', 'imageUrl', 'image_url', 'imgUrl', 'mediaUrl', 'href', 'link', 'path',
+      'defaultImage', 'thumbnail', 'desktopImage', 'mobileImage', 'largeImage', 'mediumImage',
+      'smallImage', 'cardImage', 'image', 'assetUrl'
+    ]) {
+      const candidate = normalizeDominosImageUrl(raw[k]);
+      if (candidate) return candidate;
+    }
+    return '';
+  }
+  if (!url || url === 'null' || url === 'undefined' || url === 'none') return '';
+  if (url.startsWith('/catalog-images/') || url.startsWith('/images/')) return url;
+  if (url.startsWith('data:')) return '';
+  if (url.startsWith('//')) return `https:${url}`;
+  if (url.startsWith('/nextgen-catalog/')) return `https://cdn.jflimages.co.in${url}`;
+  if (url.startsWith('/')) return `https://cdn.jflimages.co.in${url}`;
+  if (/^https?:\/\//i.test(url)) return url;
+  if (url.startsWith('nextgen-catalog/') || /^[\w./-]+\.(jpg|jpeg|png|webp|gif)(\?.*)?$/i.test(url)) {
+    return `https://cdn.jflimages.co.in/${url.replace(/^\/+/, '')}`;
+  }
+  return '';
+}
+
+function humanizeSlug(str) {
+  const s = String(str || '').trim();
+  if (!s) return '';
+  // Convert ALL_CAPS_SNAKE or snake_case into Title Case
+  if (/^[A-Z0-9_ -]+$/.test(s) && s.includes('_')) {
+    return s
+      .toLowerCase()
+      .split('_')
+      .filter(Boolean)
+      .map((w) => (w === 'and' ? '&' : w[0].toUpperCase() + w.slice(1)))
+      .join(' ');
+  }
+  return s;
+}
+
+export function canonicalCategory(rawCat) {
+  const raw = extractDisplayText(rawCat);
+  const c = humanizeSlug(raw).replace(/\s+/g, ' ').trim();
+  if (!c || /^\d+$/.test(c)) return 'Menu';
+  if (/^veg\s+pizzas?$/i.test(c)) return 'Veg Pizzas';
+  if (/^non[-\s]*veg\s+pizzas?$/i.test(c)) return 'Non-Veg Pizzas';
+  if (/^bestsellers?$|^recommended$|^best\s+sellers?$/i.test(c)) return 'Bestsellers';
+  if (/^garlic\s+breads?\s*(&|and)\s*dips?$/i.test(c)) return 'Garlic Breads & Dips';
+  if (/^garlic\s+breads?\s*(&|and)\s*sides?$/i.test(c)) return 'Garlic Breads & Sides';
+  if (/^tacos?\s*(&|and)\s*parcels?$/i.test(c)) return 'Tacos & Parcels';
+  if (/^pizza\s*mania$/i.test(c)) return 'Pizza Mania';
+  if (/^beverages?\s*(&|and)\s*desserts?$/i.test(c)) return 'Beverages & Desserts';
+  if (/^beverages?|^drinks?$/i.test(c)) return 'Beverages';
+  if (/^desserts?$/i.test(c)) return 'Desserts';
+  if (/^combos?$|^dynamic\s*combos?$|^value\s*combos?$/i.test(c)) return 'Combos';
+  if (/^sides?$|^starters?$/i.test(c)) return 'Sides';
+  if (/^cheese\s*burst(\s*pizzas?)?$/i.test(c)) return 'Cheese Burst Pizza';
+  if (/^cheese\s*volcano$/i.test(c)) return 'Cheese Volcano';
+  if (/^cheese\s*lava$/i.test(c)) return 'Cheese Lava';
+  if (/^deals?$|^offers?$/i.test(c)) return 'Deals';
+  if (/^new\s*launch(es)?$/i.test(c)) return 'New Launches';
+  return c;
+}
+
+const CATEGORY_LIST_KEYS = [
+  'categories',
+  'curatedCategories',
+  'categoryList',
+  'subCategories',
+  'subCategoryList',
+  'sections',
+  'menuCategories'
+];
+
+const NESTED_CONTAINER_KEYS = ['data', 'result', 'response', 'body', 'output', 'payload', 'menu', 'catalog'];
+
+export function extractCategoryList(payload, depth = 0) {
+  if (!payload || typeof payload !== 'object' || depth > 4) return [];
+  if (Array.isArray(payload)) return [];
+  const out = [];
+  for (const key of CATEGORY_LIST_KEYS) {
+    if (Array.isArray(payload[key]) && payload[key].length) {
+      out.push(...payload[key]);
+    }
+  }
+  if (out.length) return out;
+  for (const nk of NESTED_CONTAINER_KEYS) {
+    if (payload[nk] && typeof payload[nk] === 'object' && !Array.isArray(payload[nk])) {
+      const inner = extractCategoryList(payload[nk], depth + 1);
+      if (inner.length) return inner;
+    }
+  }
   return [];
+}
+
+export function extractList(payload, depth = 0) {
+  if (!payload || depth > 5) return [];
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && trimmed.length <= 2_000_000) {
+      try {
+        return extractList(JSON.parse(trimmed), depth + 1);
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+  if (Array.isArray(payload)) return payload;
+  if (typeof payload !== 'object') return [];
+
+  // 1. Prefer product/item arrays first; merge sibling arrays if multiple non-empty groups exist
+  const collected = [];
+  const usedKeys = new Set();
+  for (const key of [
+    'products',
+    'curatedProducts',
+    'productsList',
+    'productList',
+    'productsData',
+    'bestsellerProducts',
+    'bestsellerList',
+    'comboProducts',
+    'comboList',
+    'items',
+    'itemList',
+    'combos',
+    'bestsellers',
+    'recommendations',
+    'menuItems',
+    'menuList',
+    'pizzas',
+    'sides',
+    'beverages',
+    'desserts',
+    'dishes',
+    'offers',
+    'deals',
+    'skus'
+  ]) {
+    if (Array.isArray(payload[key]) && payload[key].length) {
+      usedKeys.add(key);
+      for (const el of payload[key]) {
+        if (el && typeof el === 'object' && !el._catLabel && !el.categoryName && !el.category && ['pizzas', 'sides', 'beverages', 'desserts', 'combos', 'comboProducts', 'bestsellers', 'bestsellerProducts'].includes(key)) {
+          collected.push({ ...el, _catLabel: humanizeSlug(key.replace(/Products$/, '')) });
+        } else {
+          collected.push(el);
+        }
+      }
+    }
+  }
+  if (collected.length) return collected;
+
+  // 2. Fallback generic list keys
+  for (const key of ['catalog', 'menu', 'records', 'results', 'list', 'content', 'cards', 'entries', 'nodes', 'data']) {
+    if (!usedKeys.has(key) && Array.isArray(payload[key]) && payload[key].length) return payload[key];
+  }
+
+  // 3. Category container arrays (when no direct product arrays exist)
+  for (const key of CATEGORY_LIST_KEYS) {
+    if (Array.isArray(payload[key]) && payload[key].length) return payload[key];
+  }
+
+  // 4. Recurse into known nested wrapper objects (or JSON-encoded strings)
+  for (const nestedKey of NESTED_CONTAINER_KEYS) {
+    const val = payload[nestedKey];
+    if (val && ((typeof val === 'object' && !Array.isArray(val)) || (typeof val === 'string' && (val.trim().startsWith('{') || val.trim().startsWith('['))))) {
+      const inner = extractList(val, depth + 1);
+      if (inner.length) return inner;
+    }
+  }
+
+  // 5. Keyed object map of category -> array of products (e.g. { "Veg Pizzas": [...], "Sides": [...] })
+  const mappedOut = [];
+  for (const [k, v] of Object.entries(payload)) {
+    if (['error', 'errors', 'warnings', 'messages', 'actions', 'predictions', 'meta', 'pagination'].includes(k)) continue;
+    if (Array.isArray(v) && v.length && v.every((x) => x && typeof x === 'object')) {
+      for (const item of v) {
+        mappedOut.push(item.categoryName || item.category || item._catLabel ? item : { ...item, _catLabel: humanizeSlug(k) });
+      }
+    }
+  }
+  return mappedOut;
 }
 
 /**
@@ -179,28 +375,14 @@ export function extractList(payload) {
 export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], rawBestsellers = [] }) {
   const bestsellerIds = new Set();
   for (const b of extractList(rawBestsellers)) {
-    const id = b?.skuId || b?.id || b?.productCode || b?.code;
-    if (id) bestsellerIds.add(String(id));
+    const id = extractDisplayText(b?.skuId || b?.sku_id || b?.id || b?.productCode || b?.code);
+    if (id) bestsellerIds.add(id);
   }
 
   const items = [];
+  const bySku = new Map();
   const removedUnavailable = [];
-  const seen = new Set();
-
-  const normalizeDominosImageUrl = (raw) => {
-    if (!raw) return '';
-    let url = typeof raw === 'string' ? raw.trim() : typeof raw === 'object' ? String(raw.url || raw.src || raw.imageUrl || '').trim() : '';
-    if (!url) return '';
-    if (url.startsWith('/catalog-images/') || url.startsWith('/images/')) return url;
-    if (url.startsWith('//')) return `https:${url}`;
-    if (url.startsWith('/nextgen-catalog/')) return `https://cdn.jflimages.co.in${url}`;
-    if (url.startsWith('/')) return `https://cdn.jflimages.co.in${url}`;
-    if (/^https?:\/\//i.test(url)) return url;
-    if (url.startsWith('nextgen-catalog/') || /^[\w.-]+\.(jpg|jpeg|png|webp|gif)$/i.test(url)) {
-      return `https://cdn.jflimages.co.in/${url.replace(/^\/+/, '')}`;
-    }
-    return '';
-  };
+  const seenUnavailable = new Set();
 
   const proxyImage = (raw) => {
     const url = normalizeDominosImageUrl(raw);
@@ -209,40 +391,18 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     return `/api/image-proxy?url=${encodeURIComponent(url)}`;
   };
 
-  const toNum = (v) => {
-    if (v === undefined || v === null || v === '') return 0;
-    const cleaned = typeof v === 'string' ? v.replace(/[^\d.]/g, '') : v;
-    const n = Number(cleaned);
-    return Number.isFinite(n) ? n : 0;
-  };
-
-  const canonicalCategory = (rawCat) => {
-    const c = String(rawCat || '').replace(/\s+/g, ' ').trim();
-    if (!c) return 'Menu';
-    if (/^veg\s+pizzas?$/i.test(c)) return 'Veg Pizzas';
-    if (/^non[-\s]*veg\s+pizzas?$/i.test(c)) return 'Non-Veg Pizzas';
-    if (/^bestsellers?$|^recommended$/i.test(c)) return 'Bestsellers';
-    if (/^garlic\s+breads?\s*(&|and)\s*dips?$/i.test(c)) return 'Garlic Breads & Dips';
-    if (/^garlic\s+breads?\s*(&|and)\s*sides?$/i.test(c)) return 'Garlic Breads & Sides';
-    if (/^tacos?\s*(&|and)\s*parcels?$/i.test(c)) return 'Tacos & Parcels';
-    if (/^pizza\s*mania$/i.test(c)) return 'Pizza Mania';
-    if (/^beverages?$/i.test(c)) return 'Beverages';
-    if (/^desserts?$/i.test(c)) return 'Desserts';
-    if (/^combos?$/i.test(c)) return 'Combos';
-    return c;
-  };
-
   const CAT_CARD_KEYS = new Set([
-    'id', 'name', 'title', 'displayName', 'image', 'imageUrl', 'image_url', 'count', 'slug', 'param',
+    'id', 'name', 'title', 'displayName', 'label', 'image', 'imageUrl', 'image_url', 'icon', 'thumbnail',
+    'count', 'productsCount', 'itemCount', 'slug', 'param', 'parentId', 'hasSubCategories', 'subCategories',
     'categoryId', 'curatedCategoryId', 'category_id', 'categoryCode', 'type', 'nodeType', 'isCategory',
-    '_catLabel', '_paramHint', 'sequence', 'sortOrder', 'order', 'description', 'subtitle'
+    'isActive', 'available', '_catLabel', '_paramHint', 'sequence', 'sortOrder', 'order', 'description', 'subtitle'
   ]);
 
   const NON_VEG_HINT_RE = /\b(non[-\s]*veg|chicken|pepperoni|keema|mutton|prawn|fish|salami|meat|egg|sausage|barbeque chicken|tikka chicken|bbq chicken)\b/i;
 
   const firstPosNum = (...vals) => {
     for (const v of vals) {
-      const n = toNum(v);
+      const n = parseMoneyNum(v);
       if (n > 0) return Math.round(n * 100) / 100;
     }
     return 0;
@@ -251,14 +411,25 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
   const resolvePricePair = (obj = {}, fallbackObj = null) => {
     const selling = firstPosNum(
       obj.finalPrice,
+      obj.final_price,
       obj.offerPrice,
+      obj.offer_price,
       obj.discountedPrice,
+      obj.discounted_price,
       obj.sellingPrice,
+      obj.selling_price,
       obj.price,
+      obj.unitPrice,
+      obj.unit_price,
       obj.displayPrice,
+      obj.display_price,
       obj.netPrice,
+      obj.net_price,
       obj.effectivePrice,
       obj.comboPrice,
+      obj.combo_price,
+      obj.rate,
+      obj.cost,
       obj.pricing?.finalPrice,
       obj.pricing?.offerPrice,
       obj.pricing?.sellingPrice,
@@ -266,9 +437,18 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       obj.priceInfo?.offerPrice,
       obj.priceInfo?.sellingPrice,
       obj.priceInfo?.price,
+      obj.priceDetails?.offerPrice,
+      obj.priceDetails?.sellingPrice,
+      obj.priceDetails?.finalPrice,
+      obj.priceDetails?.price,
+      obj.priceBreakup?.finalPrice,
+      obj.priceBreakup?.sellingPrice,
+      obj.priceBreakup?.price,
       obj.basePrice,
+      obj.base_price,
       obj.minPrice,
       obj.startingPrice,
+      obj.startingFrom,
       obj.amount,
       fallbackObj?.finalPrice,
       fallbackObj?.offerPrice,
@@ -278,8 +458,12 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     );
     const explicitMrp = firstPosNum(
       obj.mrp,
+      obj.mrpPrice,
+      obj.mrp_price,
       obj.originalPrice,
+      obj.original_price,
       obj.listPrice,
+      obj.list_price,
       obj.regularPrice,
       obj.strikePrice,
       obj.strikethroughPrice,
@@ -289,6 +473,9 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       obj.pricing?.listPrice,
       obj.priceInfo?.mrp,
       obj.priceInfo?.originalPrice,
+      obj.priceDetails?.mrp,
+      obj.priceDetails?.originalPrice,
+      obj.priceBreakup?.mrp,
       obj.basePrice,
       fallbackObj?.mrp,
       fallbackObj?.originalPrice,
@@ -306,19 +493,23 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     if (src.length) {
       return src
         .map((c) => {
-          if (typeof c === 'string') return { name: c, price: 0, skuId: null };
+          if (typeof c === 'string') return { name: c.trim(), price: 0, skuId: null };
           const price = firstPosNum(c.price, c.surcharge, c.extraPrice, c.additionalPrice, c.finalPrice, 0);
+          const cName = extractDisplayText(c.name || c.crustName || c.crust_name || c.label || c.title) || 'Standard';
+          const cSku = extractDisplayText(c.skuId || c.sku_id);
+          const cSizeId = extractDisplayText(c.sizeId || c.size_id);
           return {
-            name: String(c.name || c.crustName || c.label || 'Standard').trim(),
+            name: cName,
             price,
-            ...(c.skuId || c.sku_id ? { skuId: String(c.skuId || c.sku_id) } : {}),
-            ...(c.sizeId || c.size_id ? { sizeId: String(c.sizeId || c.size_id) } : {})
+            ...(cSku ? { skuId: cSku } : {}),
+            ...(cSizeId ? { sizeId: cSizeId } : {})
           };
         })
         .filter((c) => c.name);
     }
-    if (rawObj && (rawObj.defaultCrust || rawObj.crustName)) {
-      return [{ name: String(rawObj.defaultCrust?.name || rawObj.defaultCrust || rawObj.crustName).trim(), price: 0 }];
+    if (rawObj && (rawObj.defaultCrust || rawObj.crustName || rawObj.crust_name)) {
+      const nm = extractDisplayText(rawObj.defaultCrust || rawObj.crustName || rawObj.crust_name);
+      if (nm) return [{ name: nm, price: 0 }];
     }
     return [];
   };
@@ -335,8 +526,8 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     const out = [];
     for (const t of src) {
       if (!t || typeof t !== 'object') continue;
-      const tid = String(t.skuId || t.sku_id || t.toppingId || t.id || t.code || '').trim();
-      const tName = String(t.name || t.toppingName || t.title || t.label || tid).trim();
+      const tid = extractDisplayText(t.skuId || t.sku_id || t.toppingId || t.id || t.code);
+      const tName = extractDisplayText(t.name || t.toppingName || t.title || t.label) || tid;
       if (!tid || !tName || seenTop.has(tid)) continue;
       seenTop.add(tid);
       const pair = resolvePricePair(t);
@@ -345,14 +536,14 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
           ? t.isVeg
           : typeof t.veg === 'boolean'
           ? t.veg
-          : !NON_VEG_HINT_RE.test(`${t.type || ''} ${t.foodType || ''} ${tName}`);
+          : !NON_VEG_HINT_RE.test(`${extractDisplayText(t.type)} ${extractDisplayText(t.foodType)} ${tName}`);
       out.push({
         skuId: tid,
         name: tName,
         price: pair.price,
         mrp: pair.mrp,
         isVeg,
-        group: String(t.group || t.category || (isVeg ? 'Veg Toppings' : 'Non-Veg Toppings'))
+        group: extractDisplayText(t.group || t.category) || (isVeg ? 'Veg Toppings' : 'Non-Veg Toppings')
       });
     }
     return out;
@@ -363,32 +554,35 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       (Array.isArray(rawObj.comboGroups) && rawObj.comboGroups.length && rawObj.comboGroups) ||
       (Array.isArray(rawObj.groups) && rawObj.groups.length && rawObj.groups) ||
       (Array.isArray(rawObj.childGroups) && rawObj.childGroups.length && rawObj.childGroups) ||
+      (Array.isArray(rawObj.productGroups) && rawObj.productGroups.length && rawObj.productGroups) ||
       [];
     const out = [];
     for (const g of src) {
       if (!g || typeof g !== 'object') continue;
-      const gid = String(g.groupId || g.group_id || g.id || g.code || g.name || '').trim();
+      const gid = extractDisplayText(g.groupId || g.group_id || g.id || g.code || g.name);
       const rawOpts = Array.isArray(g.items) ? g.items : Array.isArray(g.products) ? g.products : Array.isArray(g.options) ? g.options : [];
       if (!gid || !rawOpts.length) continue;
       const options = rawOpts
         .map((o) => {
           if (!o || typeof o !== 'object') return null;
-          const oid = String(o.skuId || o.sku_id || o.productId || o.id || '').trim();
-          const oname = String(o.name || o.title || o.productName || oid).trim();
+          const oid = extractDisplayText(o.skuId || o.sku_id || o.productId || o.id || o.code);
+          const oname = extractDisplayText(o.name || o.title || o.productName || o.itemName || o.label) || oid;
           if (!oid || !oname) return null;
+          const rawOptImg = normalizeDominosImageUrl(o.image || o.imageUrl || o.image_url || o.thumbnail || o.media || o.images || '');
           return {
             skuId: oid,
             name: oname,
             price: firstPosNum(o.extraPrice, o.priceDelta, o.surcharge, o.price, 0),
             isVeg: typeof o.isVeg === 'boolean' ? o.isVeg : !NON_VEG_HINT_RE.test(oname),
-            image: proxyImage(o.image || o.imageUrl || '')
+            image: proxyImage(rawOptImg),
+            rawImageUrl: rawOptImg || null
           };
         })
         .filter(Boolean);
       if (!options.length) continue;
       out.push({
         groupId: gid,
-        name: String(g.name || g.title || g.label || gid).trim(),
+        name: extractDisplayText(g.name || g.title || g.label) || gid,
         minSelect: Math.max(0, Number(g.minSelect ?? g.min ?? 1) || 1),
         maxSelect: Math.max(1, Number(g.maxSelect ?? g.max ?? 1) || 1),
         options
@@ -397,26 +591,147 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     return out;
   };
 
-  const pushEntry = (raw, menuTypeDefault = 'MAIN', categoryDefault = 'Menu') => {
-    if (!raw || typeof raw !== 'object') return;
+  const extractBestName = (raw, fallbackId = '') => {
+    const candidates = [
+      raw.name,
+      raw.productName,
+      raw.product_name,
+      raw.itemName,
+      raw.item_name,
+      raw.displayName,
+      raw.display_name,
+      raw.comboName,
+      raw.combo_name,
+      raw.menuItemName,
+      raw.fullName,
+      raw.shortName,
+      raw.title,
+      raw.heading,
+      raw.label,
+      raw.product?.name,
+      raw.details?.name,
+      raw.info?.name
+    ];
+    for (const c of candidates) {
+      const txt = extractDisplayText(c);
+      if (txt && txt.toLowerCase() !== 'null' && txt.toLowerCase() !== 'undefined') return txt;
+    }
+    return humanizeSlug(fallbackId) || fallbackId;
+  };
+
+  const extractBestCategory = (raw, categoryDefault = 'Menu') => {
+    const candidates = [
+      raw.categoryName,
+      raw.category_name,
+      raw.catName,
+      raw.curatedCategoryName,
+      raw.category,
+      raw.subCategoryName,
+      raw.subCategory,
+      raw.sectionName,
+      raw.section,
+      raw.groupName,
+      raw.parentCategory,
+      raw.productCategory,
+      raw.menuCategory,
+      raw._catLabel,
+      categoryDefault
+    ];
+    for (const c of candidates) {
+      const txt = extractDisplayText(c);
+      if (!txt || /^\d+$/.test(txt)) continue;
+      const canon = canonicalCategory(txt);
+      if (canon && canon !== 'Menu') return canon;
+    }
+    return canonicalCategory(categoryDefault);
+  };
+
+  const extractBestImage = (raw) => {
+    const candidates = [
+      raw.image,
+      raw.imageUrl,
+      raw.image_url,
+      raw.imgUrl,
+      raw.productImageUrl,
+      raw.productImage,
+      raw.itemImage,
+      raw.thumbnail,
+      raw.mediaUrl,
+      raw.media,
+      raw.images,
+      raw.imageUrls,
+      raw.defaultImage,
+      raw.mobileImage,
+      raw.desktopImage,
+      raw.cardImage,
+      raw.heroImage,
+      raw.largeImage,
+      raw.mediumImage,
+      raw.smallImage,
+      raw.imageLink,
+      raw.imagePath,
+      raw.imgPath,
+      raw.bannerUrl,
+      raw.bannerImage,
+      raw.assetUrl,
+      raw.assets,
+      raw.mediaDetails,
+      raw.photo,
+      raw.pic,
+      raw.img,
+      raw.icon,
+      Array.isArray(raw.sizes) ? raw.sizes.find((s) => s?.image || s?.imageUrl)?.image || raw.sizes.find((s) => s?.imageUrl)?.imageUrl : '',
+      Array.isArray(raw.variants) ? raw.variants.find((s) => s?.image || s?.imageUrl)?.image || raw.variants.find((s) => s?.imageUrl)?.imageUrl : ''
+    ];
+    for (const c of candidates) {
+      const u = normalizeDominosImageUrl(c);
+      if (u) return u;
+    }
+    return '';
+  };
+
+  const isGenericCategory = (cat) => !cat || cat === 'Menu' || cat === 'Bestsellers' || /^\d+$/.test(String(cat));
+
+  const pushEntry = (inputRaw, menuTypeDefault = 'MAIN', categoryDefault = 'Menu') => {
+    if (!inputRaw || typeof inputRaw !== 'object') return;
+    // Unwrap { product: { skuId, name, price, ... } } container objects when outer shell only wraps product
+    let raw = inputRaw;
+    if (
+      !resolvePricePair(raw).price &&
+      !raw.skuId && !raw.sku_id &&
+      raw.product && typeof raw.product === 'object' && !Array.isArray(raw.product)
+    ) {
+      raw = {
+        ...raw.product,
+        ...(raw._catLabel && !raw.product._catLabel ? { _catLabel: raw._catLabel } : {}),
+        ...(raw.categoryName && !raw.product.categoryName ? { categoryName: raw.categoryName } : {})
+      };
+    }
+
     // Recursively unwrap category/subCategory container nodes that hold nested product arrays
     const rawPricePair = resolvePricePair(raw);
     const hasOwnPrice = rawPricePair.price > 0;
     if (!hasOwnPrice) {
-      for (const childKey of ['products', 'curatedProducts', 'productsList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
+      let unwrappedAny = false;
+      for (const childKey of ['products', 'curatedProducts', 'productsList', 'productList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
         if (Array.isArray(raw[childKey]) && raw[childKey].length) {
+          unwrappedAny = true;
+          const parentCat = extractBestCategory(raw, categoryDefault);
           for (const child of raw[childKey]) {
-            pushEntry(child, menuTypeDefault, raw.name || raw.categoryName || raw.title || categoryDefault);
+            pushEntry(child, menuTypeDefault, parentCat);
           }
-          return;
         }
       }
+      if (unwrappedAny) return;
     }
 
-    const skuId = String(raw.skuId || raw.sku_id || raw.sku || raw.comboId || raw.combo_id || raw.itemId || raw.productId || raw.product_id || raw.id || raw.productCode || raw.code || raw.name || '').trim();
-    if (!skuId || seen.has(skuId)) return;
+    const skuId = extractDisplayText(
+      raw.skuId || raw.sku_id || raw.sku || raw.comboId || raw.combo_id || raw.itemId || raw.item_id ||
+      raw.productId || raw.product_id || raw.id || raw.productCode || raw.code || raw.name
+    );
+    if (!skuId) return;
 
-    const name = String(raw.name || raw.productName || raw.title || raw.displayName || skuId).trim();
+    const name = extractBestName(raw, skuId);
     const rawSizes = Array.isArray(raw.sizes)
       ? raw.sizes
       : Array.isArray(raw.skuSizes)
@@ -426,13 +741,14 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       : Array.isArray(raw.options)
       ? raw.options
       : [];
+
     const splitSizeAndCrust = (rawObj, fallbackLabel = '') => {
-      const explicitSize = String(rawObj.sizeName || rawObj.size || rawObj.defaultSize?.name || '').trim();
-      const explicitCrust = String(rawObj.crustName || rawObj.crustType || rawObj.baseName || rawObj.base || rawObj.crust?.name || (typeof rawObj.crust === 'string' ? rawObj.crust : '') || '').trim();
+      const explicitSize = extractDisplayText(rawObj.sizeName || rawObj.size_name || rawObj.size || rawObj.defaultSize);
+      const explicitCrust = extractDisplayText(rawObj.crustName || rawObj.crust_name || rawObj.crustType || rawObj.baseName || rawObj.base || rawObj.crust);
       if (explicitSize || explicitCrust) {
         return { sizeLabel: explicitSize || fallbackLabel || 'Standard', crustLabel: explicitCrust };
       }
-      const combined = String(rawObj.name || rawObj.title || rawObj.label || fallbackLabel || '').trim();
+      const combined = extractDisplayText(rawObj.name || rawObj.title || rawObj.label) || fallbackLabel;
       const dashMatch = combined.match(/^(Regular|Medium|Large|Personal|Small|Giant|Big|Single|Serves\s*\d+)\s*[-–|/:]\s*(.+)$/i);
       if (dashMatch) return { sizeLabel: dashMatch[1].trim(), crustLabel: dashMatch[2].trim() };
       const parenMatch = combined.match(/^(Regular|Medium|Large|Personal|Small|Giant)\s*\(([^)]+)\)$/i);
@@ -442,13 +758,15 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
 
     const rawSizesList = rawSizes
       .map((s, idx) => {
+        if (!s || typeof s !== 'object') return null;
         const sp = resolvePricePair(s, raw);
         if (sp.price <= 0) return null;
         const { sizeLabel, crustLabel } = splitSizeAndCrust(s, `Option ${idx + 1}`);
         const sizeCrusts = normalizeCrusts(s.crusts || s.crustOptions || s.bases, s);
+        const sSku = extractDisplayText(s.skuId || s.sku_id || s.sku);
         return {
           sizeId: s.sizeId ?? s.size_id ?? s.id ?? idx + 1,
-          ...(s.skuId || s.sku_id ? { skuId: String(s.skuId || s.sku_id) } : {}),
+          ...(sSku ? { skuId: sSku } : {}),
           name: sizeLabel,
           crustLabel,
           price: sp.price,
@@ -462,7 +780,6 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       .filter(Boolean);
 
     // Group flat variants that share the same sizeName with distinct crustLabel (e.g. Medium + Hand Tossed / Cheese Burst)
-    // so Size cards and Crust chips map 1-to-1 to Domino's EXACT variant skuId and live price!
     const hasGroupedCrusts =
       rawSizesList.length > 1 &&
       rawSizesList.every((v) => Boolean(v.crustLabel) && !v.crusts) &&
@@ -506,7 +823,7 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       }));
     }
 
-    const defaultSizeLabel = String(raw.sizeName || raw.size || raw.defaultSize?.name || raw.defaultSize || 'Standard').trim() || 'Standard';
+    const defaultSizeLabel = extractDisplayText(raw.sizeName || raw.size_name || raw.size || raw.defaultSize) || 'Standard';
     const finalSizes = sizes.length
       ? sizes
       : rawPricePair.price > 0
@@ -528,9 +845,9 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     const rawKeys = Object.keys(raw);
     const isPureCategoryCard =
       !finalSizes.length &&
-      !raw.skuId && !raw.sku_id && !raw.isVeg && raw.isVeg !== false && raw.veg === undefined &&
-      raw.id !== undefined && raw.name !== undefined &&
-      rawKeys.length <= 7 && rawKeys.every((k) => CAT_CARD_KEYS.has(k));
+      !raw.skuId && !raw.sku_id && raw.isVeg === undefined && raw.veg === undefined &&
+      raw.id !== undefined && (raw.name !== undefined || raw.title !== undefined || raw.displayName !== undefined) &&
+      rawKeys.length <= 10 && rawKeys.every((k) => CAT_CARD_KEYS.has(k));
 
     const isCatNav =
       !finalSizes.length &&
@@ -541,7 +858,56 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
         /^(show\s*all\s*categories|see\s*more|view\s*all|all\s*categories)$/i.test(name));
     if (isCatNav) return;
 
-    seen.add(skuId);
+    const rawImg = extractBestImage(raw);
+    const resolvedCategory = extractBestCategory(raw, categoryDefault);
+    const desc = extractDisplayText(raw.description || raw.shortDescription || raw.shortDesc || raw.desc || raw.subtitle).slice(0, 260);
+    const crusts = normalizeCrusts(raw.crusts || raw.crustOptions, raw);
+    const toppings = normalizeToppings(raw);
+    const comboGroups = normalizeComboGroups(raw);
+
+    // If this SKU was already ingested, enrich/merge missing details (better category, real name, image, description, bestseller flag)
+    if (bySku.has(skuId)) {
+      const existing = bySku.get(skuId);
+      if (isGenericCategory(existing.category) && !isGenericCategory(resolvedCategory)) {
+        existing.category = resolvedCategory;
+      }
+      if (existing.name === existing.skuId && name && name !== skuId) {
+        existing.name = name;
+      }
+      if (!existing.rawImageUrl && rawImg) {
+        existing.rawImageUrl = rawImg;
+        existing.image = proxyImage(rawImg);
+      }
+      if (!existing.description && desc) existing.description = desc;
+      if (!existing.toppings?.length && toppings.length) existing.toppings = toppings;
+      if (!existing.crusts?.length && crusts.length) existing.crusts = crusts;
+      if (!existing.comboGroups?.length && comboGroups.length) existing.comboGroups = comboGroups;
+      if (bestsellerIds.has(skuId) || resolvedCategory === 'Bestsellers' || raw.isBestseller) {
+        existing.isBestseller = true;
+      }
+      if (finalSizes.length > (existing.sizes?.length || 0)) {
+        existing.sizes = finalSizes;
+        const lowest = [...finalSizes].sort((a, b) => a.price - b.price)[0];
+        existing.basePrice = lowest.price;
+        existing.baseMrp = lowest.mrp >= lowest.price ? lowest.mrp : lowest.price;
+        existing.mrp = existing.baseMrp;
+        existing.hasDiscount = Boolean(existing.baseMrp > existing.basePrice || finalSizes.some((s) => s.hasDiscount));
+        existing.discountAmount = existing.baseMrp > existing.basePrice ? Math.round((existing.baseMrp - existing.basePrice) * 100) / 100 : 0;
+        existing.discountPercent = existing.baseMrp > existing.basePrice ? Math.round(((existing.baseMrp - existing.basePrice) / existing.baseMrp) * 100) : 0;
+        existing.maxDiscountPercent = Math.max(existing.discountPercent, ...finalSizes.map((s) => s.discountPercent || 0));
+      } else if (finalSizes.length) {
+        const lowest = [...finalSizes].sort((a, b) => a.price - b.price)[0];
+        if (lowest.mrp > existing.baseMrp && lowest.price <= existing.basePrice) {
+          existing.baseMrp = lowest.mrp;
+          existing.mrp = lowest.mrp;
+          existing.hasDiscount = Boolean(existing.baseMrp > existing.basePrice || finalSizes.some((s) => s.hasDiscount));
+          existing.discountAmount = existing.baseMrp > existing.basePrice ? Math.round((existing.baseMrp - existing.basePrice) * 100) / 100 : 0;
+          existing.discountPercent = existing.baseMrp > existing.basePrice ? Math.round(((existing.baseMrp - existing.basePrice) / existing.baseMrp) * 100) : 0;
+          existing.maxDiscountPercent = Math.max(existing.discountPercent, existing.maxDiscountPercent || 0, ...finalSizes.map((s) => s.discountPercent || 0));
+        }
+      }
+      return;
+    }
 
     const unavailableFlag =
       raw.available === false ||
@@ -557,36 +923,22 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       String(raw.status || '').toUpperCase() === 'INACTIVE';
 
     if (unavailableFlag) {
-      removedUnavailable.push({ skuId, name, reason: `Unavailable at store ${store?.storeId || ''}` });
+      if (!seenUnavailable.has(skuId)) {
+        seenUnavailable.add(skuId);
+        removedUnavailable.push({ skuId, name, reason: `Unavailable at store ${store?.storeId || ''}` });
+      }
       return;
     }
 
     if (!finalSizes.length) {
-      removedUnavailable.push({ skuId, name, reason: 'No active price returned by store' });
+      if (!seenUnavailable.has(skuId)) {
+        seenUnavailable.add(skuId);
+        removedUnavailable.push({ skuId, name, reason: 'No active price returned by store' });
+      }
       return;
     }
 
-    const rawImgCandidate =
-      raw.image ||
-      raw.imageUrl ||
-      raw.image_url ||
-      raw.imgUrl ||
-      raw.thumbnail ||
-      raw.mediaUrl ||
-      raw.media ||
-      raw.img ||
-      raw.productImage ||
-      raw.defaultImage ||
-      raw.mobileImage ||
-      raw.desktopImage ||
-      raw.imageLink ||
-      raw.bannerUrl ||
-      raw.photo ||
-      raw.pic ||
-      '';
-    const rawImg = normalizeDominosImageUrl(rawImgCandidate);
-    const resolvedCategory = canonicalCategory(raw.categoryName || raw.category || raw._catLabel || categoryDefault);
-    const vegHintStr = `${raw.type || ''} ${raw.foodType || ''} ${raw.categoryName || ''} ${raw.category || ''} ${raw._catLabel || ''} ${categoryDefault || ''} ${name}`;
+    const vegHintStr = `${extractDisplayText(raw.type)} ${extractDisplayText(raw.foodType)} ${resolvedCategory} ${categoryDefault || ''} ${name}`;
     const isVeg =
       typeof raw.isVeg === 'boolean'
         ? raw.isVeg
@@ -598,10 +950,6 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
         ? false
         : true;
 
-    const crusts = normalizeCrusts(raw.crusts || raw.crustOptions, raw);
-    const toppings = normalizeToppings(raw);
-    const comboGroups = normalizeComboGroups(raw);
-
     // Pick lowest-priced size for card display price + matching MRP (never mismatch MRP from a larger size!)
     const lowestSize = [...finalSizes].sort((a, b) => a.price - b.price)[0];
     const basePrice = lowestSize.price;
@@ -611,14 +959,14 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     const discountPercent = baseMrp > basePrice ? Math.round(((baseMrp - basePrice) / baseMrp) * 100) : 0;
     const maxDiscountPercent = Math.max(discountPercent, ...finalSizes.map((s) => s.discountPercent || 0));
 
-    items.push({
+    const entry = {
       skuId,
       name,
       category: resolvedCategory,
       menuType: String(raw.menuType || menuTypeDefault),
       isVeg,
       isBestseller: Boolean(raw.isBestseller || bestsellerIds.has(skuId) || resolvedCategory === 'Bestsellers'),
-      description: String(raw.description || raw.shortDescription || raw.shortDesc || raw.desc || '').slice(0, 260),
+      description: desc,
       image: proxyImage(rawImg),
       rawImageUrl: rawImg || null,
       basePrice,
@@ -636,12 +984,14 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       available: true,
       storeId: store?.storeId || '',
       source: 'live_mcp'
-    });
+    };
+    bySku.set(skuId, entry);
+    items.push(entry);
   };
 
-  for (const c of extractList(rawCombos)) pushEntry(c, 'DYNAMIC_COMBO', 'Combos');
-  for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', p.categoryName || p.category || p._catLabel || 'Menu');
-  for (const b of extractList(rawBestsellers)) pushEntry(b, 'MAIN', b.categoryName || b.category || b._catLabel || 'Bestsellers');
+  for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', extractBestCategory(p, 'Menu'));
+  for (const c of extractList(rawCombos)) pushEntry(c, 'DYNAMIC_COMBO', extractBestCategory(c, 'Combos'));
+  for (const b of extractList(rawBestsellers)) pushEntry(b, 'MAIN', extractBestCategory(b, 'Bestsellers'));
 
   const CAT_ORDER = [
     'Bestsellers',
@@ -663,15 +1013,16 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     'Paneer Maxxx',
     'Chicken Maxxx',
     'Chicken Feast',
+    'Sides',
     'Beverages',
     'Desserts',
     'Beverages & Desserts'
   ];
   const orderIdx = (cat) => {
     const i = CAT_ORDER.findIndex((x) => x.toLowerCase() === String(cat).toLowerCase());
-    return i === -1 ? 999 : i;
+    return i === -1 ? (cat === 'Menu' ? 1000 : 999) : i;
   };
-  const categories = [...new Set(items.map((i) => i.category))].sort((a, b) => orderIdx(a) - orderIdx(b) || a.localeCompare(b));
+  const categories = [...new Set(items.map((i) => i.category).filter(Boolean))].sort((a, b) => orderIdx(a) - orderIdx(b) || a.localeCompare(b));
   const discountedCount = items.filter((i) => i.hasDiscount).length;
   const nonDiscountedCount = items.length - discountedCount;
   return {

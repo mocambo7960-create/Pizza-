@@ -17,15 +17,19 @@ import {
   maskProxyUrl,
   resetProxyAgent
 } from './server/proxy.js';
-import { searchIndiaPlaces, reverseGeocodeIndia } from './server/geocoder.js';
+import { searchIndiaPlaces, reverseGeocodeIndia, toValidCoord, hasValidCoords } from './server/geocoder.js';
 import {
   probeConnection,
   getLastProbeResult,
   callDominosTool,
   resolveStoreLive,
   syncLiveMenuForStore,
+  getCachedMenuForKey,
   normalizeIndianMobile,
   captureAndCacheMenuImages,
+  cacheImageFromUrl,
+  makeSafeSkuFileBase,
+  findCachedImageFile,
   CATALOG_IMG_DIR,
   closeMcpTransportSession,
   purgeSessionRuntimeCaches,
@@ -58,7 +62,7 @@ import {
   getEngineTelemetry,
   closeIdleAccountSessions
 } from './server/bulkEngine.js';
-import { normalizeLiveMcpMenu } from './server/catalog.js';
+import { normalizeLiveMcpMenu, normalizeDominosImageUrl } from './server/catalog.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 8080);
@@ -68,7 +72,7 @@ const SIGN_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toStrin
 app.use(express.json({ limit: '4mb' }));
 app.use(express.static(path.resolve(process.cwd(), 'public')));
 app.use('/uploads', express.static(UPLOAD_DIR));
-app.use('/catalog-images', express.static(CATALOG_IMG_DIR));
+app.use('/catalog-images', express.static(CATALOG_IMG_DIR, { maxAge: '7d', immutable: false }));
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
@@ -166,54 +170,98 @@ async function generateQrDataUrl(amount, note) {
 function computeOrderTotals(rawItems, menuData) {
   const menuMap = new Map((menuData?.items || []).map((i) => [String(i.skuId), i]));
   const normalized = [];
+  const priceChanges = [];
   let subtotal = 0;
   let subtotalMrp = 0;
 
-  for (const line of rawItems) {
-    const qty = Math.max(1, Math.min(20, Number(line.quantity || 1)));
-    const catalogItem = menuMap.get(String(line.skuId));
+  for (const line of Array.isArray(rawItems) ? rawItems : []) {
+    const qty = Math.max(1, Math.min(20, Math.round(Number(line?.quantity || 1))));
+    const catalogItem = menuMap.get(String(line?.skuId || ''));
     if (!catalogItem) {
-      throw new Error(`Item "${line.name || line.skuId}" is not available in the live store menu.`);
+      const err = new Error(`Item "${line?.name || line?.skuId || 'Unknown'}" is not available in the live store menu.`);
+      err.code = 'ITEM_UNAVAILABLE';
+      throw err;
     }
-    const sizeObj = (catalogItem.sizes || []).find((s) => String(s.sizeId) === String(line.sizeId)) || catalogItem.sizes[0];
+    const sizes = Array.isArray(catalogItem.sizes) && catalogItem.sizes.length
+      ? catalogItem.sizes
+      : [{
+          sizeId: '2',
+          name: 'Standard',
+          price: Number(catalogItem.basePrice || 0),
+          mrp: Number(catalogItem.baseMrp || catalogItem.basePrice || 0),
+          skuId: catalogItem.skuId,
+          crusts: catalogItem.crusts || []
+        }];
+    const sizeObj = sizes.find((s) => String(s.sizeId) === String(line?.sizeId)) || sizes[0];
     const crustPool = Array.isArray(sizeObj?.crusts) && sizeObj.crusts.length ? sizeObj.crusts : catalogItem.crusts || [];
-    const crustObj = crustPool.find((c) => (typeof c === 'string' ? c : c.name) === line.crust) || crustPool[0] || null;
+    const crustObj = crustPool.find((c) => (typeof c === 'string' ? c : c.name) === line?.crust) || crustPool[0] || null;
     const crustName = typeof crustObj === 'string' ? crustObj : crustObj?.name || '';
     const crustPrice = typeof crustObj === 'object' ? Number(crustObj?.price || 0) : 0;
 
-    // Server-validated toppings (zero client-trusted prices)
+    // Server-validated toppings (zero client-trusted prices, deduped by skuId)
     const allowedToppings = new Map((catalogItem.toppings || []).map((t) => [String(t.skuId), t]));
+    const topSeen = new Set();
     const toppings = [];
     let toppingsPrice = 0;
-    for (const rawTop of Array.isArray(line.toppings) ? line.toppings.slice(0, 12) : []) {
-      const catTop = allowedToppings.get(String(rawTop?.skuId || ''));
+    for (const rawTop of Array.isArray(line?.toppings) ? line.toppings.slice(0, 12) : []) {
+      const tid = String(rawTop?.skuId || '').trim();
+      if (!tid || topSeen.has(tid)) continue;
+      const catTop = allowedToppings.get(tid);
       if (!catTop) continue;
-      const tQty = Math.max(1, Math.min(5, Number(rawTop?.quantity || 1)));
+      topSeen.add(tid);
+      const tQty = Math.max(1, Math.min(5, Math.round(Number(rawTop?.quantity || 1))));
       const tPrice = Number(catTop.price || 0);
       toppingsPrice += tPrice * tQty;
       toppings.push({ skuId: String(catTop.skuId), name: catTop.name, price: tPrice, quantity: tQty });
     }
 
-    // Server-validated combo childItems
-    const groupMap = new Map((catalogItem.comboGroups || []).map((g) => [String(g.groupId), g]));
+    // Server-validated combo childItems + required combo group enforcement
+    const groupList = Array.isArray(catalogItem.comboGroups) ? catalogItem.comboGroups : [];
+    const groupMap = new Map(groupList.map((g) => [String(g.groupId), g]));
     const childItems = [];
     let comboExtraPrice = 0;
-    for (const rawCh of Array.isArray(line.childItems) ? line.childItems.slice(0, 16) : []) {
+    for (const rawCh of Array.isArray(line?.childItems) ? line.childItems.slice(0, 16) : []) {
       const grp = groupMap.get(String(rawCh?.groupId || ''));
       if (!grp) continue;
       const opt = (grp.options || []).find((o) => String(o.skuId) === String(rawCh?.skuId || ''));
       if (!opt) continue;
-      const cQty = Math.max(1, Math.min(5, Number(rawCh?.quantity || 1)));
+      const cQty = Math.max(1, Math.min(5, Math.round(Number(rawCh?.quantity || 1))));
       const cPrice = Number(opt.price || 0);
       comboExtraPrice += cPrice * cQty;
       childItems.push({ groupId: String(grp.groupId), skuId: String(opt.skuId), name: opt.name, quantity: cQty, price: cPrice });
     }
+    for (const grp of groupList) {
+      if (Number(grp.minSelect || 0) > 0 && Array.isArray(grp.options) && grp.options.length) {
+        const pickedCount = childItems.filter((ch) => ch.groupId === String(grp.groupId)).reduce((s, ch) => s + ch.quantity, 0);
+        if (pickedCount < Number(grp.minSelect)) {
+          const err = new Error(`Please select a required option for "${grp.name}" in "${catalogItem.name}".`);
+          err.code = 'COMBO_SELECTION_REQUIRED';
+          throw err;
+        }
+      }
+    }
 
     const variantSkuId = String((typeof crustObj === 'object' && crustObj?.skuId) || sizeObj?.skuId || catalogItem.skuId);
-    const sizeMrp = Number(sizeObj?.mrp || sizeObj?.price || 0);
+    const resolvedSizeId = String((typeof crustObj === 'object' && crustObj?.sizeId) || sizeObj?.sizeId || '2');
+    const baseSizeSell = Number(sizeObj?.price ?? catalogItem.basePrice ?? 0);
+    const sizeMrp = Number(sizeObj?.mrp || baseSizeSell || 0);
     const extras = crustPrice + toppingsPrice + comboExtraPrice;
-    const unitPrice = Math.round((Number(sizeObj.price) + extras) * 100) / 100;
-    const unitMrp = Math.round((Math.max(sizeMrp, Number(sizeObj.price)) + extras) * 100) / 100;
+    const unitPrice = Math.round((baseSizeSell + extras) * 100) / 100;
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+      const err = new Error(`Item "${catalogItem.name}" has no valid live price right now. Refresh the menu and try again.`);
+      err.code = 'INVALID_PRICE';
+      throw err;
+    }
+    const unitMrp = Math.round((Math.max(sizeMrp, baseSizeSell) + extras) * 100) / 100;
+    const clientUnitPrice = Number(line?.unitPrice);
+    if (Number.isFinite(clientUnitPrice) && clientUnitPrice > 0 && Math.abs(clientUnitPrice - unitPrice) > 0.01) {
+      priceChanges.push({
+        skuId: catalogItem.skuId,
+        name: catalogItem.name,
+        oldPrice: Math.round(clientUnitPrice * 100) / 100,
+        newPrice: unitPrice
+      });
+    }
     const lineTotal = Math.round(unitPrice * qty * 100) / 100;
     const lineMrp = Math.round(unitMrp * qty * 100) / 100;
     const lineSavings = Math.max(0, Math.round((lineMrp - lineTotal) * 100) / 100);
@@ -224,8 +272,8 @@ function computeOrderTotals(rawItems, menuData) {
       variantSkuId,
       name: catalogItem.name,
       menuType: catalogItem.menuType || 'MAIN',
-      sizeId: sizeObj.sizeId,
-      sizeName: sizeObj.name,
+      sizeId: resolvedSizeId,
+      sizeName: sizeObj?.name || 'Standard',
       crust: crustName,
       crustPrice,
       toppings,
@@ -245,7 +293,7 @@ function computeOrderTotals(rawItems, menuData) {
   const totalSavings = Math.max(0, Math.round((subtotalMrp - subtotal) * 100) / 100);
   const taxes = Math.round(subtotal * 0.05 * 100) / 100;
   const payableTotal = Math.round((subtotal + taxes) * 100) / 100;
-  return { items: normalized, subtotal, subtotalMrp, totalSavings, taxes, payableTotal };
+  return { items: normalized, subtotal, subtotalMrp, totalSavings, taxes, payableTotal, priceChanges };
 }
 
 // ---------- Health & SSE ----------
@@ -377,33 +425,36 @@ app.get('/api/stream', (req, res) => {
   req.on('close', () => { clearInterval(keepalive); sseClients.delete(entry); });
 });
 
-// ---------- SSRF-Safe Image Proxy ----------
+// ---------- SSRF-Safe Disk-Cached Image Proxy ----------
 app.get('/api/image-proxy', async (req, res) => {
-  let rawUrl = String(req.query.url || '').trim();
-  if (rawUrl.startsWith('//')) rawUrl = `https:${rawUrl}`;
-  else if (rawUrl.startsWith('/')) rawUrl = `https://cdn.jflimages.co.in${rawUrl}`;
+  const rawInput = String(req.query.url || '').trim();
+  const rawUrl = normalizeDominosImageUrl(rawInput);
+  if (!rawUrl || rawUrl.startsWith('/catalog-images/') || rawUrl.startsWith('/images/')) {
+    return res.status(400).json({ error: 'Valid remote image URL required.' });
+  }
   if (!isAllowedImageUrl(rawUrl)) return res.status(400).json({ error: 'Image domain not allowed.' });
+
+  const urlHash = crypto.createHash('sha1').update(rawUrl).digest('hex').slice(0, 20);
+  const fileBase = `url_${urlHash}`;
+  const serveCached = (filename) => {
+    const ext = path.extname(filename).toLowerCase();
+    const mime =
+      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    return res.sendFile(path.join(CATALOG_IMG_DIR, filename));
+  };
+
+  const existing = findCachedImageFile(fileBase);
+  if (existing) return serveCached(existing);
+
   const user = getAuthUser(req);
   try {
-    const resp = await proxiedFetch(
-      rawUrl,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          Referer: 'https://pizzaonline.dominos.co.in/',
-          'User-Agent': 's-dominos-ordering/1.2'
-        }
-      },
-      { userId: user?.id || req.ip || 'anon', endpoint: 'image-proxy', timeoutMs: 10_000 }
-    );
-    const ct = resp.headers.get('content-type') || '';
-    if (!resp.ok || !ct.startsWith('image/') || resp.buffer.byteLength > 5 * 1024 * 1024) {
-      return res.status(502).end();
+    const localUrl = await cacheImageFromUrl(rawUrl, fileBase, user?.id || req.ip || 'anon');
+    if (localUrl && localUrl.startsWith('/catalog-images/')) {
+      return serveCached(path.basename(localUrl));
     }
-    res.setHeader('Content-Type', ct);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.send(resp.buffer);
+    res.status(502).end();
   } catch {
     res.status(502).end();
   }
@@ -463,9 +514,9 @@ app.get('/api/location/search', async (req, res) => {
 });
 
 app.get('/api/location/reverse', async (req, res) => {
-  const lat = Number(req.query.lat);
-  const lng = Number(req.query.lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+  const lat = toValidCoord(req.query.lat, -90, 90);
+  const lng = toValidCoord(req.query.lng, -180, 180);
+  if (!hasValidCoords(lat, lng)) {
     return res.status(400).json({ error: 'Valid lat & lng required.' });
   }
   try {
@@ -479,10 +530,20 @@ app.get('/api/location/reverse', async (req, res) => {
 // ---------- LIVE Domino's Store & Menu Resolution (ZERO MOCK FALLBACK) ----------
 app.post('/api/location/resolve', async (req, res) => {
   const user = getAuthUser(req);
+  const isAdmin = Boolean(user && isUserAdmin(user));
   try {
     const { searchQuery, lat, lng, placeId, forceRefresh } = req.body || {};
+    const validLat = toValidCoord(lat, -90, 90);
+    const validLng = toValidCoord(lng, -180, 180);
+    const hasCoords = hasValidCoords(validLat, validLng);
     const resolved = await resolveStoreLive(
-      { searchQuery, lat, lng, placeId, forceRefresh: Boolean(forceRefresh) },
+      {
+        searchQuery,
+        lat: hasCoords ? validLat : undefined,
+        lng: hasCoords ? validLng : undefined,
+        placeId,
+        forceRefresh: Boolean(forceRefresh)
+      },
       user?.id || 'guest'
     );
 
@@ -493,21 +554,32 @@ app.post('/api/location/resolve', async (req, res) => {
         geo: resolved.geo,
         store: resolved.store,
         menu: { source: 'live_mcp', store: resolved.store, items: [], removedUnavailable: [], categories: [], syncedAt: new Date().toISOString() },
+        ...(isAdmin ? { assignedSessionId: resolved.assignedSessionId || null, assignedSessionLabel: resolved.assignedSessionLabel || null } : {}),
         rateLimit: getRateLimitSnapshot(user?.id)
       });
     }
 
     let menu;
     try {
+      const storeHasCoords = hasValidCoords(resolved.store.lat, resolved.store.lng);
+      const geoHasCoords = hasValidCoords(resolved.geo?.lat, resolved.geo?.lng);
       const storeForMenu = {
         ...resolved.store,
-        ...(resolved.store.lat === null || resolved.store.lat === undefined ? (resolved.geo?.lat != null ? { lat: Number(resolved.geo.lat) } : {}) : {}),
-        ...(resolved.store.lng === null || resolved.store.lng === undefined ? (resolved.geo?.lng != null ? { lng: Number(resolved.geo.lng) } : {}) : {})
+        ...(!storeHasCoords && geoHasCoords ? { lat: Number(resolved.geo.lat), lng: Number(resolved.geo.lng) } : {})
       };
+      // Pass the EXACT same Domino's session that resolved the store (sticky affinity!)
       menu = await syncLiveMenuForStore(storeForMenu, {
         forceRefresh: Boolean(forceRefresh),
-        userId: user?.id || 'guest'
+        userId: user?.id || 'guest',
+        preferredAccountId: resolved.assignedSessionId || ''
       });
+      if (menu?.store?.storeId && !resolved.store.storeId) {
+        resolved.store.storeId = menu.store.storeId;
+        resolved.store.cacheKey = menu.store.storeId;
+        if (!resolved.store.name || resolved.store.name.startsWith("Domino's Delivery")) {
+          resolved.store.name = menu.store.name || `Domino's Store ${menu.store.storeId}`;
+        }
+      }
     } catch (menuErr) {
       menu = {
         source: 'live_mcp',
@@ -520,20 +592,21 @@ app.post('/api/location/resolve', async (req, res) => {
         syncedAt: new Date().toISOString()
       };
     }
-    const isAdmin = Boolean(user && isUserAdmin(user));
-    const safeMenu = menu && !isAdmin ? { ...menu, menuDebug: undefined } : menu;
+    const safeMenu = menu && !isAdmin
+      ? { ...menu, menuDebug: undefined, assignedSessionId: undefined, assignedSessionLabel: undefined }
+      : menu;
     res.json({
       connected: true,
       source: 'live_mcp',
       geo: resolved.geo,
       store: resolved.store,
       menu: safeMenu,
+      ...(isAdmin ? { assignedSessionId: menu?.assignedSessionId || resolved.assignedSessionId || null, assignedSessionLabel: menu?.assignedSessionLabel || resolved.assignedSessionLabel || null } : {}),
       rateLimit: getRateLimitSnapshot(user?.id)
     });
   } catch (err) {
     // Return REAL geocoded coordinates/address alongside the exact honest upstream error (ZERO fake store/menu data).
     const status = err.code === 'LOCATION_NOT_FOUND' ? 404 : err.code === 'LOCATION_REQUIRED' ? 400 : err.status || 502;
-    const isAdmin = Boolean(user && isUserAdmin(user));
     res.status(status).json({
       connected: false,
       error: err.message,
@@ -544,6 +617,8 @@ app.post('/api/location/resolve', async (req, res) => {
             debug: {
               argsSent: err.argsSent || null,
               hasActiveSession: Boolean(err.hasActiveSession),
+              assignedAccount: err.assignedAccount || null,
+              assignedSessionId: err.assignedSessionId || null,
               toolNames: err.toolNames || [],
               cartProbeLog: err.cartProbeLog || [],
               toolSchemaInfo: err.toolSchemaInfo || null,
@@ -559,22 +634,35 @@ app.post('/api/location/resolve', async (req, res) => {
 app.get('/api/menu', async (req, res) => {
   const user = getAuthUser(req);
   const isAdmin = Boolean(user && isUserAdmin(user));
-  const storeId = String(req.query.storeId || '').trim();
+  const storeId = String(req.query.storeId || req.query.cacheKey || '').trim();
   if (!storeId) return res.status(400).json({ error: 'storeId is required.' });
-  const cached = store.state.menuCache[storeId];
+  const cached = getCachedMenuForKey(storeId);
   if (!cached) {
-    return res.status(404).json({ error: 'No live menu cached for this store yet. Resolve a location with an active Domino\'s connection first.' });
+    return res.status(404).json({ error: "No live menu cached for this store yet. Resolve a location with an active Domino's connection first." });
   }
-  if (req.query.refresh === '1') {
+  const ttlMs = (store.state.settings.menuTtlSeconds || 180) * 1000;
+  const isStale = !cached.syncedAt || Date.now() - Date.parse(cached.syncedAt) >= ttlMs || !cached.items?.length;
+  const stripForClient = (m) => (!isAdmin && m ? { ...m, menuDebug: undefined, assignedSessionId: undefined, assignedSessionLabel: undefined } : m);
+  if (req.query.refresh === '1' || isStale) {
     try {
-      const fresh = await syncLiveMenuForStore(cached.store, { forceRefresh: true, userId: user?.id || 'guest' });
-      const safeFresh = !isAdmin ? { ...fresh, menuDebug: undefined } : fresh;
-      return res.json({ source: 'live_mcp', store: cached.store, menu: safeFresh, rateLimit: getRateLimitSnapshot(user?.id) });
+      const fresh = await syncLiveMenuForStore({ ...cached.store }, {
+        forceRefresh: req.query.refresh === '1',
+        userId: user?.id || 'guest'
+      });
+      return res.json({ source: fresh.source || 'live_mcp', store: fresh.store || cached.store, menu: stripForClient(fresh), rateLimit: getRateLimitSnapshot(user?.id) });
     } catch (err) {
+      if (cached.items?.length && req.query.refresh !== '1') {
+        return res.json({
+          source: cached.source,
+          store: cached.store,
+          menu: stripForClient({ ...cached, staleFallback: true, menuWarning: `Showing last synced menu (${err.message})` }),
+          rateLimit: getRateLimitSnapshot(user?.id)
+        });
+      }
       return res.status(err.status || 502).json({ error: err.message, code: err.code || 'SYNC_FAILED' });
     }
   }
-  res.json({ source: cached.source, store: cached.store, menu: cached, rateLimit: getRateLimitSnapshot(user?.id) });
+  res.json({ source: cached.source, store: cached.store, menu: stripForClient(cached), rateLimit: getRateLimitSnapshot(user?.id) });
 });
 
 // ---------- User Profile & Shared Indian Address Formatting / Validation ----------
@@ -614,8 +702,8 @@ function normalizeSavedAddressInput(raw = {}) {
     receiverName: cleanText(raw.receiverName, 80),
     receiverPhone: normalizeIndianPhoneInput(raw.receiverPhone),
     altPhone: normalizeIndianPhoneInput(raw.altPhone),
-    lat: Number.isFinite(Number(raw.lat)) && raw.lat !== null && raw.lat !== '' ? Number(raw.lat) : null,
-    lng: Number.isFinite(Number(raw.lng)) && raw.lng !== null && raw.lng !== '' ? Number(raw.lng) : null
+    lat: toValidCoord(raw.lat, -90, 90),
+    lng: toValidCoord(raw.lng, -180, 180)
   };
   obj.formattedAddress = formatAddressLine(obj);
   return obj;
@@ -826,7 +914,79 @@ app.post('/api/wallet/deposit', requireAuth, upload.single('proof'), (req, res) 
   res.json({ ok: true, request: record });
 });
 
-// ---------- Orders (Uses ONLY real live cached store menu) ----------
+// ---------- Cart Validation & Orders (Uses ONLY real live cached store menu) ----------
+app.post('/api/cart/validate', (req, res) => {
+  try {
+    const { storeId, cacheKey, items, address, receiver, requireAddress = false } = req.body || {};
+    const menuKey = String(storeId || cacheKey || '').trim();
+    const menuData = getCachedMenuForKey(menuKey) || getCachedMenuForKey(cacheKey);
+    if (!menuData || !menuData.items?.length) {
+      return res.status(400).json({
+        ok: false,
+        code: 'MENU_NOT_LOADED',
+        error: "Live store menu is not loaded yet. Detect your location to connect a deliverable Domino's store."
+      });
+    }
+    const storeDeliverable = menuData.store?.deliverable !== false;
+    if (!storeDeliverable) {
+      return res.status(400).json({
+        ok: false,
+        code: 'UNSERVICEABLE',
+        storeDeliverable: false,
+        error: "Domino's does not deliver to the selected location yet."
+      });
+    }
+    if (!Array.isArray(items) || !items.length) {
+      return res.status(400).json({ ok: false, code: 'EMPTY_CART', error: 'Your cart is empty. Add at least one item first.' });
+    }
+    const totals = computeOrderTotals(items, menuData);
+    let addressValid = null;
+    let addressError = null;
+    let addressField = null;
+    if (requireAddress || (address && (address.houseNo || address.landmark))) {
+      const normAddr = normalizeSavedAddressInput({
+        ...(address || {}),
+        forSomeoneElse: Boolean(receiver?.forSomeoneElse),
+        receiverName: receiver?.name || '',
+        receiverPhone: receiver?.phone || '',
+        altPhone: receiver?.altPhone || ''
+      });
+      const v = validateIndianAddress(normAddr, { requireReceiver: Boolean(requireAddress) });
+      addressValid = v.ok;
+      if (!v.ok) {
+        addressError = v.error;
+        addressField = v.field;
+      }
+    }
+    const activeSessionsCount = store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length;
+    res.json({
+      ok: true,
+      storeDeliverable: true,
+      store: {
+        storeId: menuData.store?.storeId || '',
+        name: menuData.store?.name || '',
+        city: menuData.store?.city || '',
+        etaMinutes: menuData.store?.etaMinutes || null,
+        deliverable: true
+      },
+      sessionAvailable: activeSessionsCount > 0,
+      items: totals.items,
+      subtotal: totals.subtotal,
+      subtotalMrp: totals.subtotalMrp,
+      totalSavings: totals.totalSavings,
+      taxes: totals.taxes,
+      payableTotal: totals.payableTotal,
+      priceChanges: totals.priceChanges,
+      addressValid,
+      addressError,
+      addressField,
+      readyToOrder: Boolean(storeDeliverable && totals.items.length && addressValid !== false)
+    });
+  } catch (err) {
+    res.status(400).json({ ok: false, code: err.code || 'CART_INVALID', error: err.message });
+  }
+});
+
 app.post('/api/orders', requireAuth, async (req, res) => {
   try {
     const { storeId, address, receiver, paymentMethod, legsInput } = req.body || {};
@@ -842,26 +1002,38 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       return res.status(400).json({ field: addrCheck.field, error: addrCheck.error });
     }
     const menuKey = String(storeId || req.body?.cacheKey || '').trim();
-    const menuData = store.state.menuCache[menuKey];
+    const menuData = getCachedMenuForKey(menuKey) || getCachedMenuForKey(req.body?.cacheKey);
     if (!menuData || !menuData.items?.length) {
-      return res.status(400).json({ error: 'Live store menu is not loaded yet. Connect Domino\'s MCP proxy and resolve a deliverable location first.' });
+      return res.status(400).json({ error: "Live store menu is not loaded yet. Connect Domino's MCP proxy and resolve a deliverable location first." });
     }
+    if (menuData.store?.deliverable === false) {
+      return res.status(400).json({ code: 'UNSERVICEABLE', error: "Domino's does not deliver to the selected location yet." });
+    }
+    // Preserve valid address coords; fall back to resolved store coords only if address lacks valid coords
+    const storeLat = toValidCoord(menuData.store?.lat, -90, 90);
+    const storeLng = toValidCoord(menuData.store?.lng, -180, 180);
+    const finalLat = hasValidCoords(normAddr.lat, normAddr.lng) ? normAddr.lat : hasValidCoords(storeLat, storeLng) ? storeLat : null;
+    const finalLng = hasValidCoords(normAddr.lat, normAddr.lng) ? normAddr.lng : hasValidCoords(storeLat, storeLng) ? storeLng : null;
 
     const rawLegs = Array.isArray(legsInput) && legsInput.length ? legsInput : [];
     if (!rawLegs.length || rawLegs.length > 25) {
       return res.status(400).json({ error: 'Provide between 1 and 25 order bundles.' });
     }
+    if (rawLegs.some((l) => !Array.isArray(l?.items) || !l.items.length)) {
+      return res.status(400).json({ error: 'Each order bundle must contain at least one item.' });
+    }
 
     let expandedLegs = rawLegs;
     if (store.state.settings.bulkDefaults?.splitPerItemOrCombo !== false && rawLegs.length === 1 && req.body?.orderKind !== 'bulk') {
       const onlyLeg = rawLegs[0];
-      const totalItemsQty = (onlyLeg.items || []).reduce((sum, it) => sum + Number(it.quantity || 1), 0);
+      const legItems = Array.isArray(onlyLeg.items) ? onlyLeg.items : [];
+      const totalItemsQty = legItems.reduce((sum, it) => sum + Math.max(1, Math.round(Number(it?.quantity || 1))), 0);
       if (totalItemsQty > 1 && totalItemsQty <= 20) {
         expandedLegs = [];
-        for (const it of onlyLeg.items) {
-          const qty = Math.max(1, Number(it.quantity || 1));
+        for (const it of legItems) {
+          const qty = Math.max(1, Math.min(20, Math.round(Number(it?.quantity || 1))));
           for (let q = 0; q < qty; q++) {
-            expandedLegs.push({ label: `Order Leg #${expandedLegs.length + 1} (${it.name})`, preferredCategory: 'any', items: [{ ...it, quantity: 1 }] });
+            expandedLegs.push({ label: `Order Leg #${expandedLegs.length + 1} (${it.name || it.skuId})`, preferredCategory: 'any', items: [{ ...it, quantity: 1 }] });
           }
         }
       }
@@ -871,6 +1043,7 @@ app.post('/api/orders', requireAuth, async (req, res) => {
     const orderId = uid('ord');
     const orderCode = `SDO-${Math.floor(10000 + Math.random() * 89999)}`;
     const builtLegs = [];
+    const allPriceChanges = [];
     let grandSubtotal = 0;
     let grandMrp = 0;
     let grandSavings = 0;
@@ -879,6 +1052,7 @@ app.post('/api/orders', requireAuth, async (req, res) => {
 
     expandedLegs.forEach((rawLeg, i) => {
       const totals = computeOrderTotals(rawLeg.items || [], menuData);
+      if (totals.priceChanges?.length) allPriceChanges.push(...totals.priceChanges);
       grandSubtotal += totals.subtotal;
       grandMrp += totals.subtotalMrp;
       grandSavings += totals.totalSavings;
@@ -896,7 +1070,7 @@ app.post('/api/orders', requireAuth, async (req, res) => {
         taxes: totals.taxes,
         payableTotal: totals.payableTotal,
         status: paymentMethod === 'wallet' ? 'PAYMENT_CONFIRMED' : 'PENDING_PAYMENT',
-        stepLabel: paymentMethod === 'wallet' ? 'Payment received — awaiting confirmation' : 'Awaiting UPI QR payment confirmation',
+        stepLabel: paymentMethod === 'wallet' ? 'Payment received — awaiting store confirmation' : 'Awaiting UPI QR payment confirmation',
         assignedAccountId: null,
         assignedAccountLabel: null,
         assignedAccountCategory: null,
@@ -905,6 +1079,11 @@ app.post('/api/orders', requireAuth, async (req, res) => {
         hiddenGiftCardId: null,
         hiddenGiftCardCode: null,
         hiddenGiftCardAmount: 0,
+        dominosCartId: null,
+        liveCartGrandTotal: 0,
+        cartSummary: null,
+        cartError: null,
+        addressValidation: null,
         dominosOrderId: null,
         etaMinutes: menuData.store?.etaMinutes || null,
         riderName: null,
@@ -912,7 +1091,7 @@ app.post('/api/orders', requireAuth, async (req, res) => {
         mapUrl: null,
         cancellationReason: null,
         updatedAt: now,
-        timeline: [{ at: now, status: 'CREATED', note: 'Order leg created', userNote: 'Order received' }]
+        timeline: [{ at: now, status: 'CREATED', note: 'Order leg created (server-validated against live menu)', userNote: 'Order received' }]
       });
     });
 
@@ -945,13 +1124,19 @@ app.post('/api/orders', requireAuth, async (req, res) => {
         floorTower: normAddr.floorTower,
         street: normAddr.street,
         landmark: normAddr.landmark,
-        city: normAddr.city,
-        pincode: normAddr.pincode,
+        city: normAddr.city || menuData.store?.city || '',
+        pincode: normAddr.pincode || menuData.store?.pincode || '',
         instructions: normAddr.instructions,
         addressType: normAddr.addressType,
         formattedAddress: normAddr.formattedAddress,
-        lat: normAddr.lat,
-        lng: normAddr.lng
+        lat: finalLat,
+        lng: finalLng
+      },
+      addressValidation: {
+        ok: true,
+        deliverable: true,
+        checkedAt: now,
+        source: 'menu_store'
       },
       receiver: {
         forSomeoneElse: normAddr.forSomeoneElse,
@@ -980,17 +1165,29 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       legs: builtLegs
     };
 
-    store.state.orders.unshift(order);
-    store.save();
-
     let qr = null;
     if (order.paymentMethod === 'qr_direct') {
-      qr = await generateQrDataUrl(grandTotal, `Order ${orderCode}`);
+      try {
+        qr = await generateQrDataUrl(grandTotal, `Order ${orderCode}`);
+      } catch (qrErr) {
+        qrErr.code = qrErr.code || 'UPI_NOT_CONFIGURED';
+        throw qrErr;
+      }
     }
+
+    store.state.orders.unshift(order);
+    store.save();
     engineEvents.emit('event', { type: 'order_created', orderId: order.id, userId: req.user.id, status: order.status });
-    res.json({ ok: true, order: store.sanitizeOrderForUser(order), qr, walletBalance: req.user.walletBalance });
+    res.json({
+      ok: true,
+      cartValidated: true,
+      priceChanges: allPriceChanges,
+      order: store.sanitizeOrderForUser(order),
+      qr,
+      walletBalance: req.user.walletBalance
+    });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: err.message, code: err.code || 'ORDER_CREATE_ERR' });
   }
 });
 
@@ -1023,6 +1220,52 @@ app.post('/api/orders/:id/payment-proof', requireAuth, upload.single('proof'), (
   store.save();
   engineEvents.emit('event', { type: 'payment_proof_submitted', orderId: order.id, userId: req.user.id });
   res.json({ ok: true, order: store.sanitizeOrderForUser(order) });
+});
+
+app.post('/api/orders/:id/sync-cart', requireAuth, async (req, res) => {
+  const isAdmin = isUserAdmin(req.user);
+  const order = store.state.orders.find((o) => o.id === req.params.id && (isAdmin || o.userId === req.user.id));
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (['CANCELLED', 'DELIVERED'].includes(order.status)) {
+    return res.status(400).json({ error: `Cannot sync cart for a ${order.status.toLowerCase()} order.` });
+  }
+  const targetLegs = (order.legs || []).filter((l) => !l.dominosOrderId && !['CANCELLED', 'DELIVERED'].includes(l.status));
+  if (!targetLegs.length) {
+    return res.status(400).json({ error: 'All items in this order are already placed or closed.' });
+  }
+  const results = [];
+  for (const leg of targetLegs) {
+    try {
+      const out = await buildCartForLeg(order.id, leg.id, {
+        applyDefaultPromo: false
+      });
+      results.push(
+        isAdmin
+          ? { legId: leg.id, ok: out.ok, error: out.error || null, cartSummary: out.cartSummary || null, addressValidation: out.addressValidation || null }
+          : {
+              legId: leg.id,
+              ok: out.ok,
+              error: out.ok ? null : out.code === 'UNSERVICEABLE' ? out.error : 'Could not sync cart with the Domino\'s store right now.',
+              liveGrandTotal: out.cartSummary?.grandTotal || null,
+              addressValidated: Boolean(out.addressValidation?.ok)
+            }
+      );
+    } catch (err) {
+      results.push({
+        legId: leg.id,
+        ok: false,
+        code: err.code || 'SYNC_ERR',
+        error: isAdmin ? err.message : 'Store cart verification is temporarily unavailable.'
+      });
+    }
+  }
+  const allOk = results.length > 0 && results.every((r) => r.ok);
+  res.status(allOk ? 200 : results.some((r) => r.ok) ? 200 : 502).json({
+    ok: results.some((r) => r.ok),
+    allSynced: allOk,
+    results,
+    order: isAdmin ? order : store.sanitizeOrderForUser(order)
+  });
 });
 
 const customerTrackCooldown = new Map();
@@ -1267,6 +1510,7 @@ function serializeAccountForBackup(acc) {
     phone: acc.phone || '',
     category: ['fresh', 'used', 'old'].includes(acc.category) ? acc.category : 'fresh',
     categorySource: acc.categorySource || 'manual',
+    menuOnly: Boolean(acc.menuOnly),
     classification: acc.classification || null,
     sessionToken: acc.sessionToken || '',
     cartId: acc.cartId || '',
@@ -1281,10 +1525,25 @@ function serializeAccountForBackup(acc) {
 }
 
 app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
+  const sessionRouter = getSessionRouterStats();
+  const byAcc = sessionRouter.assignedUsersByAccount || {};
   res.json({
-    accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)),
-    sessionRouter: getSessionRouterStats()
+    accounts: store.state.accounts.map((a) => ({
+      ...store.sanitizeAccountForClient(a),
+      assignedUsers: byAcc[a.id] || []
+    })),
+    sessionRouter
   });
+});
+
+app.patch('/api/admin/accounts/:id/menu-only', requireAdmin, (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Account not found.' });
+  const nextVal = req.body?.menuOnly !== undefined ? Boolean(req.body.menuOnly) : !Boolean(acc.menuOnly);
+  acc.menuOnly = nextVal;
+  store.save();
+  emitAdminEvent('sessions_updated', { accountId: acc.id, action: nextVal ? 'menu_only_on' : 'menu_only_off' });
+  res.json({ ok: true, account: store.sanitizeAccountForClient(acc), sessionRouter: getSessionRouterStats() });
 });
 
 app.get('/api/admin/accounts/export', requireAdmin, (req, res) => {
@@ -1943,6 +2202,8 @@ app.post('/api/admin/wallet-requests/:id/decision', requireAdmin, async (req, re
   wr.status = action;
   wr.adminNote = String(req.body?.note || '').slice(0, 200);
   wr.updatedAt = new Date().toISOString();
+  let dispatch = null;
+  let dispatchError = null;
   if (wr.status === 'approved') {
     if (wr.purpose === 'wallet_deposit') {
       store.adjustWallet(wr.userId, wr.amount, `Approved QR Deposit (UTR: ${wr.utr || 'verified'})`, wr.id);
@@ -1950,17 +2211,22 @@ app.post('/api/admin/wallet-requests/:id/decision', requireAdmin, async (req, re
       const order = store.state.orders.find((o) => o.id === wr.orderId);
       if (order) {
         order.paymentStatus = 'confirmed';
+        if (order.status === 'PENDING_PAYMENT') order.status = 'PAYMENT_CONFIRMED';
         for (const leg of order.legs) if (leg.status === 'PENDING_PAYMENT') leg.status = 'PAYMENT_CONFIRMED';
         engineEvents.emit('event', { type: 'order_update', orderId: order.id, userId: order.userId, status: order.status });
         if (req.body?.autoDispatch) {
-          try { await dispatchOrderBatch(order.id); } catch {}
+          try {
+            dispatch = await dispatchOrderBatch(order.id);
+          } catch (err) {
+            dispatchError = err.message;
+          }
         }
       }
     }
   }
   store.save();
   engineEvents.emit('event', { type: 'wallet_decision', userId: wr.userId, requestId: wr.id, status: wr.status });
-  res.json({ ok: true, request: wr });
+  res.json({ ok: true, request: wr, ...(dispatch ? { dispatch } : {}), ...(dispatchError ? { dispatchError } : {}) });
 });
 app.post('/api/admin/users/:id/wallet-adjust', requireAdmin, (req, res) => {
   const delta = Number(req.body?.amount || 0);
@@ -2125,28 +2391,50 @@ app.post('/api/admin/connections/run-tool', requireAdmin, async (req, res) => {
 });
 
 app.get('/api/admin/menu/status', requireAdmin, (_req, res) => {
-  const cachedFiles = fs.existsSync(CATALOG_IMG_DIR) ? fs.readdirSync(CATALOG_IMG_DIR) : [];
-  const stores = Object.values(store.state.menuCache || {}).map((m) => ({
-    storeId: m.store?.storeId, storeName: m.store?.name, source: m.source,
-    availableCount: m.items?.length || 0, removedUnavailable: m.removedUnavailable || [], syncedAt: m.syncedAt
-  }));
+  const cachedFiles = fs.existsSync(CATALOG_IMG_DIR) ? fs.readdirSync(CATALOG_IMG_DIR).filter((f) => !f.endsWith('.tmp')) : [];
+  const seenStores = new Set();
+  const stores = [];
+  for (const [k, m] of Object.entries(store.state.menuCache || {})) {
+    const id = String(m?.store?.storeId || m?.store?.cacheKey || k || '').trim();
+    if (!id || seenStores.has(id)) continue;
+    seenStores.add(id);
+    stores.push({
+      storeId: m.store?.storeId || id,
+      cacheKey: m.store?.cacheKey || k,
+      storeName: m.store?.name,
+      source: m.source,
+      availableCount: m.items?.length || 0,
+      categoriesCount: m.categories?.length || 0,
+      capturedImagesCount: m.capturedImagesCount || 0,
+      assignedSessionLabel: m.assignedSessionLabel || null,
+      removedUnavailable: m.removedUnavailable || [],
+      syncedAt: m.syncedAt
+    });
+  }
   res.json({ stores, capturedImages: cachedFiles.map((f) => `/catalog-images/${f}`), overrides: store.state.settings.imageOverrides || {} });
 });
 
 app.post('/api/admin/menu/upload-image', requireAdmin, upload.single('image'), (req, res) => {
-  const skuId = String(req.body?.skuId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (!skuId || !req.file) return res.status(400).json({ error: 'SKU ID and image file are required.' });
+  const rawSku = String(req.body?.skuId || '').trim();
+  if (!rawSku || !req.file) return res.status(400).json({ error: 'SKU ID and image file are required.' });
+  const fileBase = makeSafeSkuFileBase(rawSku);
   const ext = path.extname(req.file.filename).toLowerCase() || '.jpg';
-  const targetName = `${skuId}${ext}`;
+  const targetName = `${fileBase}${ext}`;
   fs.renameSync(req.file.path, path.join(CATALOG_IMG_DIR, targetName));
   if (!store.state.settings.imageOverrides) store.state.settings.imageOverrides = {};
   const publicUrl = `/catalog-images/${targetName}`;
-  store.state.settings.imageOverrides[skuId] = publicUrl;
+  store.state.settings.imageOverrides[rawSku] = publicUrl;
+  store.state.settings.imageOverrides[fileBase] = publicUrl;
   for (const menu of Object.values(store.state.menuCache || {})) {
-    for (const it of menu.items || []) if (it.skuId === skuId) it.image = publicUrl;
+    for (const it of menu.items || []) {
+      if (String(it.skuId) === rawSku || makeSafeSkuFileBase(it.skuId) === fileBase) {
+        it.image = publicUrl;
+        it.imageCaptured = true;
+      }
+    }
   }
   store.save();
-  res.json({ ok: true, skuId, imageUrl: publicUrl });
+  res.json({ ok: true, skuId: rawSku, imageUrl: publicUrl });
 });
 
 app.post('/api/admin/menu/import-json', requireAdmin, async (req, res) => {

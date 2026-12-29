@@ -62,6 +62,73 @@
           minute: '2-digit'
         })
       : '—';
+  const toValidCoordClient = (v, min, max) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < min || n > max) return null;
+    return n;
+  };
+  const hasValidCoordsClient = (lat, lng) => {
+    const la = toValidCoordClient(lat, -90, 90);
+    const ln = toValidCoordClient(lng, -180, 180);
+    if (la === null || ln === null) return false;
+    return !(Math.abs(la) < 0.0001 && Math.abs(ln) < 0.0001);
+  };
+  let cartHydrated = false;
+  let checkoutValidateTimer = null;
+  const cartLineKey = (it) => {
+    const tops = (Array.isArray(it?.toppings) ? it.toppings : [])
+      .map((t) => `${String(t.skuId)}:${Number(t.quantity || 1)}`)
+      .sort()
+      .join(',');
+    const chs = (Array.isArray(it?.childItems) ? it.childItems : [])
+      .map((c) => `${String(c.groupId)}=${String(c.skuId)}:${Number(c.quantity || 1)}`)
+      .sort()
+      .join(',');
+    return [
+      String(it?.skuId || ''),
+      String(it?.variantSkuId || it?.skuId || ''),
+      String(it?.sizeId || ''),
+      String(it?.crust || ''),
+      tops,
+      chs
+    ].join('|');
+  };
+  function saveCartToStorage() {
+    if (!cartHydrated) return;
+    try {
+      localStorage.setItem(
+        'sdo_cart_v1',
+        JSON.stringify({
+          storeKey: state.store?.storeId || state.store?.cacheKey || '',
+          items: state.cart,
+          savedAt: new Date().toISOString()
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  function loadCartFromStorage() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('sdo_cart_v1') || 'null');
+      if (raw && Array.isArray(raw.items)) {
+        state.cart = raw.items
+          .filter((it) => it && it.skuId && Number(it.quantity || 0) > 0)
+          .slice(0, 30)
+          .map((it) => ({
+            ...it,
+            quantity: Math.max(1, Math.min(20, Math.round(Number(it.quantity || 1)))),
+            toppings: Array.isArray(it.toppings) ? it.toppings : [],
+            childItems: Array.isArray(it.childItems) ? it.childItems : []
+          }));
+      }
+    } catch {
+      // ignore corrupt cart storage
+    } finally {
+      cartHydrated = true;
+    }
+  }
 
   function toast(msg, kind = 'info') {
     const stack = $('toastStack');
@@ -124,7 +191,7 @@
       }
       setConnBadge(isAdmin ? 'ADD OTP' : 'OFFLINE', false);
     }
-    bumpEl($('connDotPill'));
+    bumpEl($('globalConnBadge'));
   }
 
   async function api(url, opts = {}) {
@@ -271,15 +338,16 @@
     const pane = $(`atab${tabKey[0].toUpperCase()}${tabKey.slice(1)}`);
     if (pane) pane.classList.add('active');
     if (!state.user?.isAdmin) return;
-    if (tabKey === 'overview') {
+    if (tabKey === 'health' || tabKey === 'overview') {
       loadAdminOverview();
       loadAdminHealthCheck();
-    } else if (tabKey === 'sessions') {
+    } else if (tabKey === 'accounts' || tabKey === 'sessions') {
       loadAdminAccounts();
     } else if (tabKey === 'orders') {
       loadAdminOrders();
     } else if (tabKey === 'connections') {
       loadAdminConnections();
+      loadAdminMenuAudit();
     } else if (tabKey === 'menu') {
       loadAdminMenuAudit();
     } else if (tabKey === 'promos') {
@@ -403,7 +471,7 @@
         }
         if (msg.type === 'health_updated') {
           applyHealthBadge(msg.activeSessions, msg.proxyEnabled);
-          if (msg.activeSessions === 0 && !state.store?.deliverable) {
+          if (msg.activeSessions === 0 && state.store && !state.store.deliverable) {
             renderStoreAndMenu();
           }
         }
@@ -476,7 +544,7 @@
             }
             menu.innerHTML = places
               .map((p, i) => {
-                const hasCoords = Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng)) && p.lat !== null && p.lng !== null;
+                const hasCoords = hasValidCoordsClient(p.lat, p.lng);
                 const prec = p.coordPrecision === 'exact_pincode' ? ' · exact pin' : p.coordPrecision === 'district_approx' ? ' · approx' : '';
                 const coordText = hasCoords
                   ? `${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}${prec}`
@@ -523,7 +591,7 @@
       $('modalLocCoords')?.classList.add('hidden');
       return;
     }
-    const hasCoords = Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng)) && geo.lat !== null && geo.lng !== null;
+    const hasCoords = hasValidCoordsClient(geo.lat, geo.lng);
     const coordStr = hasCoords ? `${Number(geo.lat).toFixed(5)}, ${Number(geo.lng).toFixed(5)}` : '';
     const title = geo.name || geo.suburb || geo.city || 'Current location detected';
     const sub = geo.displayName || [geo.city, geo.state, geo.pincode].filter(Boolean).join(', ') || 'Live GPS coordinates captured';
@@ -650,15 +718,22 @@
   function saveLastLocation(payload, geo) {
     if (geo && typeof geo === 'object') state.lastGeo = geo;
     try {
+      const candLat = geo?.lat ?? payload?.lat ?? null;
+      const candLng = geo?.lng ?? payload?.lng ?? null;
+      const valid = hasValidCoordsClient(candLat, candLng);
       const label = geo?.name || geo?.city || payload?.searchQuery || '';
       localStorage.setItem(
         'sdo_last_loc',
         JSON.stringify({
-          payload,
+          payload: valid
+            ? { lat: Number(candLat), lng: Number(candLng), ...(payload?.searchQuery ? { searchQuery: payload.searchQuery } : {}) }
+            : payload?.searchQuery
+            ? { searchQuery: payload.searchQuery }
+            : null,
           label,
           pincode: geo?.pincode || '',
-          lat: geo?.lat ?? payload?.lat ?? null,
-          lng: geo?.lng ?? payload?.lng ?? null,
+          lat: valid ? Number(candLat) : null,
+          lng: valid ? Number(candLng) : null,
           savedAt: new Date().toISOString()
         })
       );
@@ -708,7 +783,7 @@
         variantSkuId: (typeof matchCrust === 'object' && matchCrust?.skuId) || matchSize?.skuId || live.skuId,
         name: live.name || c.name,
         image: live.image || c.image,
-        sizeId: matchSize ? matchSize.sizeId : c.sizeId,
+        sizeId: (typeof matchCrust === 'object' && matchCrust?.sizeId) || (matchSize ? matchSize.sizeId : c.sizeId),
         sizeName: matchSize?.name || c.sizeName,
         toppings: nextToppings,
         unitPrice: nextPrice,
@@ -723,6 +798,9 @@
       if (updatedCount) parts.push(`${updatedCount} item price${updatedCount > 1 ? 's' : ''} updated`);
       if (removedCount) parts.push(`${removedCount} unavailable item${removedCount > 1 ? 's' : ''} removed`);
       toast(`Live store sync: ${parts.join(', ')}.`, removedCount ? 'error' : 'info');
+    } else {
+      state.cart = nextCart;
+      saveCartToStorage();
     }
   }
 
@@ -814,27 +892,40 @@
 
   function requestGpsLocation() {
     if (!navigator.geolocation) {
-      return showGpsError('Your browser does not support GPS location. Open this site in Chrome/Safari with HTTPS.');
+      return showGpsError('Your browser does not support GPS location. Try entering your 6-digit pincode or landmark above.');
     }
     setGpsLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          if ($('gpsStatusTitle')) $('gpsStatusTitle').textContent = 'Checking nearest Domino\'s store…';
-          await resolveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        } finally {
-          setGpsLocating(false);
-        }
-      },
-      (err) => {
+    const onPos = async (pos) => {
+      try {
+        if ($('gpsStatusTitle')) $('gpsStatusTitle').textContent = 'Checking nearest Domino\'s store…';
+        await resolveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+      } finally {
         setGpsLocating(false);
-        if (err?.code === 1) {
-          showGpsError('Location permission was denied. Click the lock/site-settings icon in your browser bar, allow Location, and tap Detect again.');
-        } else if (err?.code === 3) {
-          showGpsError('GPS timed out. Move near a window or enable High Accuracy Location, then try again.');
-        } else {
-          showGpsError('Could not read GPS right now. Ensure device Location/GPS is turned on and retry.');
+      }
+    };
+    const onFinalErr = (err) => {
+      setGpsLocating(false);
+      if (err?.code === 1) {
+        showGpsError('Location permission was denied. Allow Location in browser site settings or enter your 6-digit pincode above.');
+      } else if (err?.code === 3) {
+        showGpsError('GPS timed out. Move near a window, or enter your 6-digit pincode / landmark above.');
+      } else {
+        showGpsError('Could not read GPS right now. Ensure Location/GPS is on, or enter your 6-digit pincode above.');
+      }
+    };
+    navigator.geolocation.getCurrentPosition(
+      onPos,
+      (err) => {
+        if (err?.code === 2 || err?.code === 3) {
+          if ($('gpsStatusSub')) $('gpsStatusSub').textContent = 'High-accuracy GPS slow — trying network location…';
+          navigator.geolocation.getCurrentPosition(
+            onPos,
+            onFinalErr,
+            { enableHighAccuracy: false, timeout: 15000, maximumAge: 120000 }
+          );
+          return;
         }
+        onFinalErr(err);
       },
       { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 }
     );
@@ -875,18 +966,18 @@
         state.bulkDraftLegs = null;
         state.cart.push({
           skuId: item.skuId,
-          variantSkuId: (typeof cr === 'object' && cr?.skuId) || sz?.skuId || item.skuId,
+          variantSkuId: String((typeof cr === 'object' && cr?.skuId) || sz?.skuId || item.skuId),
           name: item.name,
-          menuType: item.menuType,
-          sizeId: sz?.sizeId || '',
+          menuType: item.menuType || 'MAIN',
+          sizeId: String((typeof cr === 'object' && cr?.sizeId) || sz?.sizeId || '2'),
           sizeName: sz?.name || 'Standard',
           crust: getCrustName(cr),
           crustPrice: crExtra,
           toppings: [],
           childItems: [],
           quantity: 1,
-          unitPrice: baseSell + crExtra,
-          unitMrp: baseMrp + crExtra,
+          unitPrice: Math.round((baseSell + crExtra) * 100) / 100,
+          unitMrp: Math.round((baseMrp + crExtra) * 100) / 100,
           image: item.image
         });
       }
@@ -899,6 +990,13 @@
     const s = state.store;
     const m = state.menu;
     $('liveConnectState').classList.add('hidden');
+    if (!s) {
+      $('unserviceableBox').classList.add('hidden');
+      $('menuFilterBar').classList.add('hidden');
+      $('menuGrid').innerHTML = '';
+      $('openCartBtn').disabled = state.cart.length === 0;
+      return;
+    }
     const deliverable = Boolean(s?.deliverable);
 
     setConnBadge(deliverable ? 'LIVE STORE' : 'NO DELIVERY', deliverable);
@@ -925,26 +1023,24 @@
 
     $('openCartBtn').disabled = !deliverable && state.cart.length === 0;
 
-    if (s) {
-      $('headerStoreName').textContent = s.name;
-      $('headerStoreMeta').textContent = deliverable
-        ? `${s.etaMinutes ? `${s.etaMinutes} min · ` : ''}${s.city || ''}`
-        : 'Not deliverable here';
-      $('syncStoreTitle').textContent = deliverable ? s.name : 'Delivery unavailable at this location';
-      $('syncStoreDetail').textContent = deliverable
-        ? m?.menuError && !(m?.items || []).length
-          ? `Store connected, but live menu fetch returned an error: ${m.menuError}`
-          : m?.menuWarning
-          ? `Showing ${m?.items?.length || 0} available items · ${m.menuWarning}`
-          : `Showing ${m?.items?.length || 0} live available items · Prices & stock sync automatically (${fmtTime(m?.syncedAt)})`
-        : 'Domino\'s does not deliver to this GPS location yet.';
-      $('heroEtaLabel').textContent = deliverable && s.etaMinutes ? `${s.etaMinutes} min ETA` : 'Live Store Sync';
-      $('heroStoreBadge').textContent = deliverable ? (s.storeId ? `Store ${s.storeId}` : 'Live Store') : 'Unavailable';
-      $('unserviceableQueryLabel').textContent = state.lastQuery || s.city || 'this area';
-      $('unserviceableDetail').textContent = s.rawMessage
-        ? `Domino's returned: ${s.rawMessage}`
-        : 'Try moving to a nearby deliverable area and tap Re-detect Location.';
-    }
+    $('headerStoreName').textContent = s.name;
+    $('headerStoreMeta').textContent = deliverable
+      ? `${s.etaMinutes ? `${s.etaMinutes} min · ` : ''}${s.city || ''}`
+      : 'Not deliverable here';
+    $('syncStoreTitle').textContent = deliverable ? s.name : 'Delivery unavailable at this location';
+    $('syncStoreDetail').textContent = deliverable
+      ? m?.menuError && !(m?.items || []).length
+        ? `Store connected, but live menu fetch returned an error: ${m.menuError}`
+        : m?.menuWarning
+        ? `Showing ${m?.items?.length || 0} available items · ${m.menuWarning}`
+        : `Showing ${m?.items?.length || 0} live available items · Prices & stock sync automatically (${fmtTime(m?.syncedAt)})`
+      : 'Domino\'s does not deliver to this GPS location yet.';
+    $('heroEtaLabel').textContent = deliverable && s.etaMinutes ? `${s.etaMinutes} min ETA` : 'Live Store Sync';
+    $('heroStoreBadge').textContent = deliverable ? (s.storeId ? `Store ${s.storeId}` : 'Live Store') : 'Unavailable';
+    $('unserviceableQueryLabel').textContent = state.lastQuery || s.city || 'this area';
+    $('unserviceableDetail').textContent = s.rawMessage
+      ? `Domino's returned: ${s.rawMessage}`
+      : 'Try moving to a nearby deliverable area and tap Re-detect Location.';
 
     $('unserviceableBox').classList.toggle('hidden', deliverable);
     $('menuFilterBar').classList.toggle('hidden', !deliverable || !(m?.items || []).length);
@@ -965,9 +1061,13 @@
             ${isAdmin && m.menuDebug ? '<button class="btn btn-outline" id="menuCopyDebugBtn" type="button">Copy Debug JSON</button>' : ''}
           </div>
         </div>`;
-      $('menuErrorRetryBtn')?.addEventListener('click', () =>
-        resolveLocation(state.lastResolvePayload || { searchQuery: s.storeId || s.city }, true)
-      );
+      $('menuErrorRetryBtn')?.addEventListener('click', () => {
+        if (state.lastResolvePayload) return resolveLocation(state.lastResolvePayload, true);
+        if (hasValidCoordsClient(state.lastGeo?.lat, state.lastGeo?.lng)) {
+          return resolveLocation({ lat: Number(state.lastGeo.lat), lng: Number(state.lastGeo.lng) }, true);
+        }
+        return requestGpsLocation();
+      });
       $('menuCopyDebugBtn')?.addEventListener('click', async () => {
         try {
           await navigator.clipboard.writeText(JSON.stringify(m.menuDebug, null, 2));
@@ -981,9 +1081,16 @@
 
     const allItems = m?.items || [];
     const catCounts = new Map();
+    const catSet = new Set();
     let discountedTotal = 0;
+    for (const c of m?.categories || []) {
+      const label = String(c || '').trim();
+      if (label) catSet.add(label);
+    }
     for (const it of allItems) {
-      catCounts.set(it.category, (catCounts.get(it.category) || 0) + 1);
+      const label = String(it.category || 'Menu').trim() || 'Menu';
+      catSet.add(label);
+      catCounts.set(label, (catCounts.get(label) || 0) + 1);
       if (it.hasDiscount || Number(it.baseMrp || 0) > Number(it.basePrice || 0)) discountedTotal += 1;
     }
     const regularTotal = Math.max(0, allItems.length - discountedTotal);
@@ -992,7 +1099,12 @@
     if ($('regularOnlyBtn')) $('regularOnlyBtn').classList.toggle('active', state.priceFilter === 'regular');
     if ($('menuSortSelect')) $('menuSortSelect').value = state.sortBy || 'default';
 
-    const cats = ['All', ...(m?.categories || [])];
+    const mergedCats = [...catSet].sort((a, b) => {
+      if (a === 'Menu' && b !== 'Menu') return 1;
+      if (b === 'Menu' && a !== 'Menu') return -1;
+      return 0;
+    });
+    const cats = ['All', ...mergedCats];
     if (!cats.includes(state.selectedCategory)) state.selectedCategory = 'All';
     $('categoryPills').innerHTML = cats
       .map((c) => {
@@ -1009,7 +1121,7 @@
         })
       );
 
-    const q = state.searchQuery.trim().toLowerCase();
+    const q = String(state.searchQuery || '').trim().toLowerCase();
     const isItemDiscounted = (it) => Boolean(it.hasDiscount || Number(it.baseMrp || it.mrp || 0) > Number(it.basePrice || 0));
     const getItemDiscPct = (it) => {
       if (it.discountPercent > 0) return Number(it.discountPercent);
@@ -1019,11 +1131,12 @@
     };
 
     const items = allItems.filter((it) => {
-      if (state.selectedCategory !== 'All' && it.category !== state.selectedCategory) return false;
+      const itemCat = String(it.category || 'Menu').trim() || 'Menu';
+      if (state.selectedCategory !== 'All' && itemCat !== state.selectedCategory) return false;
       if (state.vegOnly && !it.isVeg) return false;
       if (state.priceFilter === 'discounted' && !isItemDiscounted(it)) return false;
       if (state.priceFilter === 'regular' && isItemDiscounted(it)) return false;
-      if (q && !`${it.name} ${it.description} ${it.category}`.toLowerCase().includes(q)) return false;
+      if (q && !`${it.name || ''} ${it.description || ''} ${itemCat}`.toLowerCase().includes(q)) return false;
       return true;
     });
 
@@ -1059,6 +1172,8 @@
 
     $('menuGrid').innerHTML = items
       .map((it) => {
+        const itemName = String(it.name || it.skuId || 'Menu Item').trim();
+        const itemCat = String(it.category || 'Menu').trim() || 'Menu';
         const sizeCount = (it.sizes || []).length;
         const hasCustom = sizeCount > 1 || (it.crusts || []).length > 1 || (it.toppings || []).length > 0 || (it.comboGroups || []).length > 0;
         const inCartQty = qtyBySku.get(String(it.skuId)) || 0;
@@ -1093,15 +1208,18 @@
                </div>
              </div>`
           : `<button class="btn btn-primary btn-sm" data-add-sku="${esc(it.skuId)}" type="button">${hasCustom ? 'Customize' : '+ Add'}</button>`;
-        const isCutout = /beverage|drink|coke|cola|sprite|fanta|thums|water|coffee|juice|cake|dip/i.test(`${it.category || ''} ${it.name || ''}`);
-        const imgSrc = it.image || '';
+        const isCutout = /beverage|drink|coke|cola|sprite|fanta|thums|water|coffee|juice|cake|dip/i.test(`${itemCat} ${itemName}`);
+        const rawUrl = it.rawImageUrl && /^https?:\/\//i.test(String(it.rawImageUrl)) ? String(it.rawImageUrl) : '';
+        const proxyFallback = rawUrl ? `/api/image-proxy?url=${encodeURIComponent(rawUrl)}` : '';
+        const imgSrc = it.image || proxyFallback || '';
+        const fbAttr = imgSrc && proxyFallback && imgSrc !== proxyFallback ? ` data-fb-src="${esc(proxyFallback)}"` : '';
         const imgHtml = imgSrc
-          ? `<img src="${esc(imgSrc)}" alt="${esc(it.name)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid'" />
-             <div class="mc-img-fallback" style="display:none"><img src="/images/logo.jpg" alt="" /><span>${esc(it.name)}</span></div>`
-          : `<div class="mc-img-fallback"><img src="/images/logo.jpg" alt="" /><span>${esc(it.name)}</span></div>`;
+          ? `<img class="mc-photo" src="${esc(imgSrc)}"${fbAttr} alt="${esc(itemName)}" loading="lazy" referrerpolicy="no-referrer" />
+             <div class="mc-img-fallback" style="display:none"><img src="/images/logo.jpg" alt="" /><span>${esc(itemName)}</span></div>`
+          : `<div class="mc-img-fallback"><img src="/images/logo.jpg" alt="" /><span>${esc(itemName)}</span></div>`;
         return `
       <article class="menu-card">
-        <div class="mc-img mc-clickable${isCutout ? ' is-contain' : ''}" data-add-sku="${esc(it.skuId)}" role="button" tabindex="0" aria-label="Customize ${esc(it.name)}">
+        <div class="mc-img mc-clickable${isCutout ? ' is-contain' : ''}" data-add-sku="${esc(it.skuId)}" role="button" tabindex="0" aria-label="Customize ${esc(itemName)}">
           ${imgHtml}
           <span class="veg-dot ${it.isVeg ? '' : 'nv'}" title="${it.isVeg ? 'Veg' : 'Non-Veg'}"></span>
           ${it.isBestseller ? '<span class="best-tag">Bestseller</span>' : ''}
@@ -1109,7 +1227,8 @@
           ${customHint ? `<span class="size-pill">${esc(customHint)}</span>` : ''}
         </div>
         <div class="mc-body">
-          <h3 class="mc-clickable" data-add-sku="${esc(it.skuId)}">${esc(it.name)}</h3>
+          <span class="mc-cat-tag">${esc(itemCat)}</span>
+          <h3 class="mc-clickable" data-add-sku="${esc(it.skuId)}">${esc(itemName)}</h3>
           <p>${esc(it.description || '')}</p>
           <div class="mc-foot">
             ${priceHtml}
@@ -1121,8 +1240,32 @@
       .join('');
 
     $('menuGrid')
+      .querySelectorAll('img.mc-photo')
+      .forEach((img) =>
+        img.addEventListener('error', () => {
+          const fb = img.dataset.fbSrc;
+          if (fb && !img.dataset.fbTried) {
+            img.dataset.fbTried = '1';
+            img.src = fb;
+            return;
+          }
+          img.style.display = 'none';
+          if (img.nextElementSibling) img.nextElementSibling.style.display = 'grid';
+        })
+      );
+    $('menuGrid')
       .querySelectorAll('[data-add-sku]')
-      .forEach((btn) => btn.addEventListener('click', () => openCustomizer(btn.dataset.addSku)));
+      .forEach((btn) => {
+        btn.addEventListener('click', () => openCustomizer(btn.dataset.addSku));
+        if (btn.getAttribute('role') === 'button') {
+          btn.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openCustomizer(btn.dataset.addSku);
+            }
+          });
+        }
+      });
     $('menuGrid')
       .querySelectorAll('[data-qty-dec]')
       .forEach((btn) => btn.addEventListener('click', () => changeSkuCartQty(btn.dataset.qtyDec, -1)));
@@ -1404,7 +1547,13 @@
       state.cart[state.editingCartIndex] = lineObj;
       state.editingCartIndex = null;
     } else {
-      state.cart.push(lineObj);
+      const key = cartLineKey(lineObj);
+      const match = state.cart.find((c) => cartLineKey(c) === key);
+      if (match) {
+        match.quantity = Math.min(20, Number(match.quantity || 1) + Number(lineObj.quantity || 1));
+      } else {
+        state.cart.push(lineObj);
+      }
     }
     updateCartBadge(true);
     if (state.store?.deliverable) renderStoreAndMenu();
@@ -1418,6 +1567,7 @@
   }
 
   function updateCartBadge(bump = false) {
+    saveCartToStorage();
     const count = state.cart.reduce((s, i) => s + i.quantity, 0);
     const total = state.cart.reduce((s, i) => s + i.unitPrice * i.quantity, 0);
     $('cartCountLabel').textContent = String(count);
@@ -1814,7 +1964,7 @@
   }
 
   function updateProfileBulkSizes() {
-    const item = (state.menu?.items || []).find((i) => i.skuId === $('bulkItemSelect').value);
+    const item = (state.menu?.items || []).find((i) => String(i.skuId) === String($('bulkItemSelect').value));
     if (!item) return;
     $('bulkSizeSelect').innerHTML = (item.sizes || [])
       .map((s) => `<option value="${esc(s.sizeId)}" data-price="${Number(s.price || 0)}">${esc(s.name)} — ${inr(s.price)}</option>`)
@@ -1823,7 +1973,7 @@
   }
 
   function updateProfileBulkEstimate() {
-    const item = (state.menu?.items || []).find((i) => i.skuId === $('bulkItemSelect').value);
+    const item = (state.menu?.items || []).find((i) => String(i.skuId) === String($('bulkItemSelect').value));
     const szOpt = $('bulkSizeSelect').selectedOptions[0];
     const qty = Math.max(2, Math.min(25, Number($('bulkQtyInput').value || 10)));
     if (!item || !szOpt) return;
@@ -1835,20 +1985,30 @@
   }
 
   function startBulkCheckoutFromProfile() {
-    const item = (state.menu?.items || []).find((i) => i.skuId === $('bulkItemSelect').value);
+    const item = (state.menu?.items || []).find((i) => String(i.skuId) === String($('bulkItemSelect').value));
     const szOpt = $('bulkSizeSelect').selectedOptions[0];
     const qty = Math.max(2, Math.min(25, Number($('bulkQtyInput').value || 10)));
     if (!item || !szOpt) return toast('Connect a deliverable store location on the Order tab first.', 'error');
-
+    const sz = (item.sizes || []).find((s) => String(s.sizeId) === String(szOpt.value)) || (item.sizes || [])[0];
+    const crustPool = Array.isArray(sz?.crusts) && sz.crusts.length ? sz.crusts : item.crusts || [];
+    const cr = crustPool[0];
+    const crExtra = getCrustPrice(cr);
+    const baseSell = Number(sz?.price ?? szOpt.dataset.price ?? item.basePrice ?? 0);
+    const baseMrp = Math.max(baseSell, Number(sz?.mrp ?? item.baseMrp ?? baseSell));
     const line = {
       skuId: item.skuId,
+      variantSkuId: String((typeof cr === 'object' && cr?.skuId) || sz?.skuId || item.skuId),
       name: item.name,
-      menuType: item.menuType,
-      sizeId: szOpt.value,
-      sizeName: (item.sizes || []).find((s) => String(s.sizeId) === String(szOpt.value))?.name || 'Standard',
-      crust: getCrustName(item.crusts?.[0]),
+      menuType: item.menuType || 'MAIN',
+      sizeId: String((typeof cr === 'object' && cr?.sizeId) || sz?.sizeId || szOpt.value || '2'),
+      sizeName: sz?.name || 'Standard',
+      crust: getCrustName(cr),
+      crustPrice: crExtra,
+      toppings: [],
+      childItems: [],
       quantity: 1,
-      unitPrice: Number(szOpt.dataset.price || 0),
+      unitPrice: Math.round((baseSell + crExtra) * 100) / 100,
+      unitMrp: Math.round((baseMrp + crExtra) * 100) / 100,
       image: item.image
     };
     state.bulkDraftLegs = Array.from({ length: qty }, (_, idx) => ({
@@ -1984,12 +2144,118 @@
     syncTypePills('checkoutAddrTypePills', 'addrType', $('addrType')?.value || 'Home');
     updateSomeoneElseUI('checkout');
     updateAddressPreview('checkout');
+
+    const hasItems = isBulk || state.cart.length > 0;
+    const deliverable = Boolean(state.store?.deliverable);
+    const submitBtn = $('placeOrderSubmitBtn');
+    if (submitBtn) submitBtn.disabled = !hasItems || !deliverable;
+    if (!hasItems) {
+      setCheckoutValidationBanner('Add at least one item from the Order tab to continue.', 'warn');
+    } else if (!deliverable) {
+      setCheckoutValidationBanner("Domino's does not deliver to the selected location yet. Update your delivery area first.", 'err');
+    } else {
+      setCheckoutValidationBanner('Checking live store menu, prices & delivery readiness…', '');
+      scheduleCheckoutValidation();
+    }
+  }
+
+  function setCheckoutValidationBanner(msg, kind = '') {
+    const el = $('checkoutValidationBanner');
+    if (!el) return;
+    if (!msg) {
+      el.classList.add('hidden');
+      el.textContent = '';
+      return;
+    }
+    el.className = `checkout-val-banner mt-12${kind ? ` ${kind}` : ''}`;
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function buildCheckoutAddressPayload() {
+    const silentGeo = getSilentGeoFields();
+    const saved = state.selectedCheckoutAddrId
+      ? (state.addresses || []).find((a) => a.id === state.selectedCheckoutAddrId)
+      : null;
+    const useSavedCoords = saved && hasValidCoordsClient(saved.lat, saved.lng);
+    return {
+      houseNo: cleanAddrText($('addrHouse').value, 120),
+      landmark: cleanAddrText($('addrLandmark').value, 140),
+      addressType: $('addrType').value || 'Home',
+      city: cleanAddrText((saved?.city || silentGeo.city || ''), 80),
+      pincode: normPincode(saved?.pincode || silentGeo.pincode || ''),
+      street: cleanAddrText((saved?.street || silentGeo.street || ''), 140),
+      lat: useSavedCoords ? Number(saved.lat) : silentGeo.lat,
+      lng: useSavedCoords ? Number(saved.lng) : silentGeo.lng
+    };
+  }
+
+  function scheduleCheckoutValidation() {
+    clearTimeout(checkoutValidateTimer);
+    checkoutValidateTimer = setTimeout(() => {
+      validateCheckoutCart({ silent: true });
+    }, 180);
+  }
+
+  async function validateCheckoutCart({ silent = false } = {}) {
+    const isBulk = Boolean(state.bulkDraftLegs?.length);
+    const itemsToCheck = isBulk ? state.bulkDraftLegs[0]?.items || [] : state.cart;
+    if (!itemsToCheck.length) return { ok: false, error: 'Cart is empty.' };
+    if (!state.store?.deliverable) {
+      setCheckoutValidationBanner("Domino's does not deliver to this location yet.", 'err');
+      if ($('placeOrderSubmitBtn')) $('placeOrderSubmitBtn').disabled = true;
+      return { ok: false, error: "Domino's does not deliver to this location yet." };
+    }
+    try {
+      const addr = buildCheckoutAddressPayload();
+      const data = await api('/api/cart/validate', {
+        method: 'POST',
+        body: {
+          storeId: state.store?.storeId || state.store?.cacheKey || '',
+          cacheKey: state.store?.cacheKey || '',
+          items: itemsToCheck,
+          address: addr,
+          receiver: {
+            forSomeoneElse: Boolean($('recSomeoneElse')?.checked),
+            name: cleanAddrText($('recName')?.value || '', 80),
+            phone: normIndianPhone($('recPhone')?.value || '')
+          },
+          requireAddress: false
+        }
+      });
+      if ($('placeOrderSubmitBtn')) $('placeOrderSubmitBtn').disabled = false;
+      const changedN = (data.priceChanges || []).length;
+      if (changedN && !isBulk) {
+        setCheckoutValidationBanner(
+          `Live store updated ${changedN} item price${changedN > 1 ? 's' : ''}. New subtotal ${inr2(data.subtotal)} (+GST ${inr2(data.taxes)} = ${inr2(data.payableTotal)}).`,
+          'warn'
+        );
+      } else if (data.sessionAvailable === false) {
+        setCheckoutValidationBanner(
+          `Cart verified (${inr2(data.payableTotal)} incl. GST). Order will be queued until a live Domino's store session is ready.`,
+          'warn'
+        );
+      } else {
+        setCheckoutValidationBanner(
+          `✓ Live cart & prices verified with ${data.store?.name || "Domino's"} (${inr2(data.payableTotal)} incl. 5% GST).`,
+          'ok'
+        );
+      }
+      return data;
+    } catch (err) {
+      setCheckoutValidationBanner(err.message || 'Could not validate cart right now.', 'err');
+      if (!silent) toast(err.message || 'Cart validation failed.', 'error');
+      return { ok: false, error: err.message, code: err.data?.code || '' };
+    }
   }
 
   async function submitOrder() {
     if (!state.user) {
       openModal('authModal');
       return toast('Sign in with Google first to place your order.', 'info');
+    }
+    if (!state.store?.deliverable) {
+      return toast("Domino's doesn't deliver to the selected location yet. Detect a deliverable area first.", 'error');
     }
     const isBulk = Boolean(state.bulkDraftLegs?.length);
     const legsInput = isBulk
@@ -1999,13 +2265,7 @@
       : [];
     if (!legsInput.length) return toast('Add at least one item first.', 'error');
 
-    const silentGeo = getSilentGeoFields();
-    const addr = {
-      houseNo: cleanAddrText($('addrHouse').value, 120),
-      landmark: cleanAddrText($('addrLandmark').value, 140),
-      addressType: $('addrType').value || 'Home',
-      ...silentGeo
-    };
+    const addr = buildCheckoutAddressPayload();
     const receiver = {
       forSomeoneElse: $('recSomeoneElse').checked,
       name: cleanAddrText($('recName').value, 80),
@@ -2035,6 +2295,7 @@
     const shouldSaveAddr = Boolean($('saveNewAddrCheck')?.checked);
     const payload = {
       storeId: state.store?.storeId || state.store?.cacheKey || '',
+      cacheKey: state.store?.cacheKey || '',
       orderKind: isBulk ? 'bulk' : 'single',
       paymentMethod: payMethod,
       address: addr,
@@ -2044,7 +2305,14 @@
 
     try {
       $('placeOrderSubmitBtn').disabled = true;
+      const precheck = await validateCheckoutCart({ silent: true });
+      if (!precheck.ok && ['ITEM_UNAVAILABLE', 'COMBO_SELECTION_REQUIRED', 'UNSERVICEABLE', 'MENU_NOT_LOADED', 'INVALID_PRICE'].includes(precheck.code)) {
+        return toast(precheck.error || 'Please review your cart items before ordering.', 'error');
+      }
       const data = await api('/api/orders', { method: 'POST', body: payload });
+      if ((data.priceChanges || []).length) {
+        toast(`Live menu synced ${data.priceChanges.length} updated price${data.priceChanges.length > 1 ? 's' : ''} before creating your order.`, 'info');
+      }
       if (shouldSaveAddr) {
         try {
           const saved = await api('/api/profile/addresses', {
@@ -2074,6 +2342,7 @@
       else {
         state.cart = [];
         updateCartBadge();
+        if (state.store?.deliverable) renderStoreAndMenu();
       }
       closeModal('checkoutModal');
 
@@ -2084,6 +2353,7 @@
         $('orderQrPayee').textContent = `UPI: ${data.qr.upiId} (${data.qr.upiName})`;
         $('orderProofOrderId').value = data.order.id;
         $('orderProofUtr').value = '';
+        if ($('orderProofFile')) $('orderProofFile').value = '';
         openModal('orderQrModal');
       } else {
         toast(`Order ${data.order.orderCode} placed! Live updates appear under Track.`, 'success');
@@ -2094,9 +2364,10 @@
         setFieldError(checkoutIdMap[err.data.field], err.message);
         $(checkoutIdMap[err.data.field])?.focus();
       }
+      setCheckoutValidationBanner(err.message, 'err');
       toast(err.message, 'error');
     } finally {
-      $('placeOrderSubmitBtn').disabled = false;
+      $('placeOrderSubmitBtn').disabled = !(isBulk || state.cart.length) || !state.store?.deliverable;
     }
   }
 
@@ -2237,6 +2508,11 @@
                     .join('')}
                 </div>
                 <div class="muted small">${esc(l.stepLabel || '')}</div>
+                ${
+                  !l.dominosOrderId && (l.cartSynced || l.addressValidated || l.cartError)
+                    ? `<div class="muted small">${l.cartSynced ? `✓ Synced with store${l.liveCartGrandTotal ? ` (${inr2(l.liveCartGrandTotal)})` : ''}` : ''}${l.addressValidated ? ' · Address verified' : ''}${l.cartError ? ` <span style="color:#b45309">· ${esc(l.cartError)}</span>` : ''}</div>`
+                    : ''
+                }
                 ${l.dominosOrderId ? `<div>Domino's Order #: <code>#${esc(l.dominosOrderId)}</code></div>` : ''}
                 ${l.riderPhone ? `<div class="rider-card-pro"><div><small>Delivery Partner</small><strong>${esc(l.riderName || 'Domino\'s Rider')} · ${esc(l.riderPhone)}</strong></div><div class="rider-actions"><a class="rider-call-btn" href="tel:${esc(l.riderPhone)}">Call Rider</a><button class="rider-copy-btn" data-copy-rider="${esc(l.riderPhone)}" type="button">Copy</button></div></div>` : ''}
                 ${l.mapUrl ? `<a class="btn btn-outline btn-sm mt-8" href="${esc(l.mapUrl)}" target="_blank" rel="noopener">Open Live Map Tracking →</a>` : ''}
@@ -2606,8 +2882,16 @@
       const routerEl = $('sessionRouterStats');
       if (routerEl && data.sessionRouter) {
         const sr = data.sessionRouter;
+        const stratLabel =
+          sr.strategy === 'dedicated_menu_session'
+            ? 'Dedicated Menu Session'
+            : sr.strategy === 'sticky_user_round_robin'
+            ? 'Sticky User + RR'
+            : 'Round-Robin';
         routerEl.innerHTML = [
-          `<span class="pool-pill active">Router: Round-Robin</span>`,
+          `<span class="pool-pill active">Router: ${esc(stratLabel)}</span>`,
+          sr.dedicatedMenuSessions ? `<span class="pool-pill ok">${sr.dedicatedMenuSessions} Menu-Only</span>` : '',
+          `<span class="pool-pill">${sr.pinnedUsersCount || 0} Pinned Users</span>`,
           `<span class="pool-pill">${sr.busyLeases || 0} Busy Leases</span>`,
           `<span class="pool-pill">${sr.cachedAreas || 0} Cached Areas</span>`,
           `<span class="pool-pill">${sr.cacheHits || 0} Cache Hits</span>`,
@@ -2641,7 +2925,18 @@
           const tip = cls?.reason
             ? `${cls.reason}${cls.detectedAt ? ` (checked ${fmtTime(cls.detectedAt)})` : ''}`
             : 'Will auto-detect after OTP verification or click Auto-Detect';
+          const assignedUsers = Array.isArray(a.assignedUsers) ? a.assignedUsers : [];
+          const userPills = assignedUsers
+            .slice(0, 4)
+            .map((u) => {
+              const uLabel = typeof u === 'string' ? u : u?.userId || u?.label || u?.name || 'user';
+              return `<span class="acc-meta-pill user-pin" title="Pinned customer session">user:${esc(String(uLabel).slice(0, 18))}</span>`;
+            })
+            .join('') +
+            (assignedUsers.length > 4 ? `<span class="acc-meta-pill user-pin">+${assignedUsers.length - 4} users</span>` : '');
           const metaPills = [
+            a.menuOnly ? `<span class="acc-meta-pill user-pin" title="Reserved for menu & store lookups (orders skip unless needed)">MENU ONLY</span>` : '',
+            userPills,
             a.cartIdPreview ? `<span class="acc-meta-pill" title="Captured Domino's cartId">cart:${esc(a.cartIdPreview)}</span>` : '',
             a.selectedStoreName ? `<span class="acc-meta-pill" title="Bound delivery store">${esc(a.selectedStoreName)}</span>` : '',
             Number(a.walletBalance) > 0 ? `<span class="acc-meta-pill" title="Domino's Wallet">₹${Number(a.walletBalance).toFixed(0)}</span>` : '',
@@ -2682,6 +2977,7 @@
               <div class="btn-row">
                 <button class="btn btn-outline btn-sm" data-otp-send="${esc(a.id)}" type="button">Send OTP</button>
                 <button class="btn btn-outline btn-sm" data-otp-verify="${esc(a.id)}" data-otp-phone="${esc(a.phone)}" type="button">Verify</button>
+                <button class="btn ${a.menuOnly ? 'btn-emerald' : 'btn-outline'} btn-sm" data-acc-menu-only="${esc(a.id)}" data-menu-only="${a.menuOnly ? '1' : '0'}" type="button" title="Use this account strictly for menu & store lookup">${a.menuOnly ? 'Menu: ON' : 'Menu Only'}</button>
                 <button class="btn btn-cobalt btn-sm" data-acc-detect="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'}>Auto-Detect</button>
                 <button class="btn btn-outline btn-sm" data-acc-export="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'} title="Copy portable session JSON backup">JSON</button>
                 <button class="btn btn-outline btn-sm" data-acc-refresh="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'}>Refresh</button>
@@ -2693,6 +2989,24 @@
           </tr>`;
         })
         .join('');
+
+      $('adminAccountsBody')
+        .querySelectorAll('[data-acc-menu-only]')
+        .forEach((b) =>
+          b.addEventListener('click', async () => {
+            const id = b.dataset.accMenuOnly;
+            const next = b.dataset.menuOnly !== '1';
+            setBtnBusy(b, 'Saving…');
+            try {
+              await api(`/api/admin/accounts/${id}/menu-only`, { method: 'PATCH', body: { menuOnly: next } });
+              toast(next ? 'Session reserved for menu & store discovery.' : 'Session returned to normal pool.', 'success');
+              loadAdminAccounts({ id, kind: 'ok' });
+            } catch (err) {
+              toast(err.message || 'Could not update session role.', 'error');
+              clearBtnBusy(b);
+            }
+          })
+        );
 
       $('adminAccountsBody')
         .querySelectorAll('[data-acc-export]')
@@ -2929,6 +3243,15 @@
                   ${
                     l.dominosCartId
                       ? `<br/>CART: <code>${esc(l.dominosCartId)}</code> · Live Total: <strong>${inr2(l.liveCartGrandTotal || 0)}</strong>${cs?.subTotal != null ? ` (Sub ${inr2(cs.subTotal)}` : ''}${cs?.tax != null ? ` · Tax ${inr2(cs.tax)}` : ''}${cs?.discount ? ` · Disc -${inr2(cs.discount)}` : ''}${cs?.subTotal != null ? ')' : ''}${cs?.appliedPromo ? ` · Promo ${esc(cs.appliedPromo)}` : ''}`
+                      : ''
+                  }
+                  ${
+                    l.addressValidation
+                      ? `<br/>ADDRESS: ${
+                          l.addressValidation.ok
+                            ? `<span style="color:#047857">✓ Verified deliverable (${esc(l.addressValidation.storeId || l.resolvedStoreId || '')}${l.addressValidation.etaMinutes ? `, ${l.addressValidation.etaMinutes} min` : ''})</span>`
+                            : `<span style="color:#b91c1c">✗ Not deliverable: ${esc(l.addressValidation.message || 'Check address')}</span>`
+                        }`
                       : ''
                   }
                   ${cs?.storeBindWarning ? `<br/><span style="color:#b45309">Store bind note: ${esc(cs.storeBindWarning)}</span>` : ''}
@@ -3310,17 +3633,20 @@
       const data = await api('/api/admin/menu/status');
       const stores = data.stores || [];
       $('adminMenuAuditBox').innerHTML = stores.length
-        ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Store</th><th>Source</th><th>Available</th><th>Auto-Removed</th><th>Synced</th></tr></thead><tbody>${stores
+        ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Store</th><th>Source</th><th>Available</th><th>Categories</th><th>Images Cached</th><th>Assigned Session</th><th>Auto-Removed</th><th>Synced</th></tr></thead><tbody>${stores
             .map(
               (s) => `<tr>
                 <td><strong>${esc(s.storeName || s.storeId)}</strong></td>
                 <td>${statusBadge(s.source)}</td>
                 <td>${s.availableCount}</td>
+                <td>${s.categoriesCount ?? '—'}</td>
+                <td>${s.capturedImagesCount ?? '—'}</td>
+                <td>${s.assignedSessionLabel ? `<span class="acc-meta-pill user-pin">${esc(s.assignedSessionLabel)}</span>` : '<span class="muted">—</span>'}</td>
                 <td>${(s.removedUnavailable || []).map((r) => esc(r.name)).join(', ') || 'None'}</td>
                 <td>${fmtTime(s.syncedAt)}</td>
               </tr>`
             )
-            .join('')}</tbody></table></div><p class="mt-8">Cached product images: <strong>${(data.capturedImages || []).length}</strong></p>`
+            .join('')}</tbody></table></div><p class="mt-8">Total cached product images on disk: <strong>${(data.capturedImages || []).length}</strong></p>`
         : 'No stores synced yet.';
     } catch {
       // ignore
@@ -3547,9 +3873,56 @@
       requestGpsLocation();
     });
 
+    const wireLocationSearch = (inputId, menuId, goBtnId, closeOnPick) => {
+      let pickedPlace = null;
+      const inp = $(inputId);
+      const goBtn = $(goBtnId);
+      if (!inp) return;
+      attachAutocomplete(inputId, menuId, (p) => {
+        pickedPlace = p;
+        if (closeOnPick) closeModal('locationModal');
+        if (hasValidCoordsClient(p.lat, p.lng)) {
+          resolveLocation({ lat: Number(p.lat), lng: Number(p.lng), searchQuery: p.pincode || p.name || '' });
+        } else {
+          resolveLocation({ searchQuery: p.pincode || p.name || inp.value.trim() });
+        }
+      });
+      inp.addEventListener('input', () => { pickedPlace = null; });
+      const submitSearch = () => {
+        const q = inp.value.trim();
+        $(menuId)?.classList.add('hidden');
+        if (pickedPlace && (pickedPlace.name === q || pickedPlace.pincode === q) && hasValidCoordsClient(pickedPlace.lat, pickedPlace.lng)) {
+          if (closeOnPick) closeModal('locationModal');
+          resolveLocation({ lat: Number(pickedPlace.lat), lng: Number(pickedPlace.lng), searchQuery: pickedPlace.pincode || pickedPlace.name || q });
+          return;
+        }
+        if (q.length < 3) {
+          toast('Enter a 6-digit Indian pincode or landmark (min 3 characters).', 'info');
+          return;
+        }
+        if (closeOnPick) closeModal('locationModal');
+        resolveLocation({ searchQuery: q });
+      };
+      goBtn?.addEventListener('click', submitSearch);
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitSearch();
+        }
+      });
+    };
+    wireLocationSearch('heroLocInput', 'heroLocMenu', 'heroLocGoBtn', false);
+    wireLocationSearch('modalLocInput', 'modalLocMenu', 'modalLocGoBtn', true);
+
     $('liveStateRetryBtn').addEventListener('click', () => {
-      if (state.lastResolvePayload?.lat !== undefined) resolveLocation(state.lastResolvePayload);
-      else requestGpsLocation();
+      const p = state.lastResolvePayload;
+      if (p && (hasValidCoordsClient(p.lat, p.lng) || (p.searchQuery && String(p.searchQuery).trim().length >= 3))) {
+        resolveLocation(p);
+      } else if (hasValidCoordsClient(state.lastGeo?.lat, state.lastGeo?.lng)) {
+        resolveLocation({ lat: Number(state.lastGeo.lat), lng: Number(state.lastGeo.lng) });
+      } else {
+        requestGpsLocation();
+      }
     });
     $('liveStateAdminBtn').addEventListener('click', () => {
       switchView('admin');
@@ -3645,8 +4018,8 @@
       try {
         if (state.lastResolvePayload) {
           await resolveLocation(state.lastResolvePayload, true);
-        } else if (state.lastGeo?.lat != null && state.lastGeo?.lng != null) {
-          await resolveLocation({ lat: state.lastGeo.lat, lng: state.lastGeo.lng }, true);
+        } else if (hasValidCoordsClient(state.lastGeo?.lat, state.lastGeo?.lng)) {
+          await resolveLocation({ lat: Number(state.lastGeo.lat), lng: Number(state.lastGeo.lng) }, true);
         } else if (state.store?.storeId) {
           const data = await api(`/api/menu?storeId=${encodeURIComponent(state.store.storeId)}&refresh=1`);
           state.menu = data.menu;
@@ -3656,7 +4029,7 @@
           const cnt = (data.menu?.items || []).length;
           toast(cnt ? `Live menu & prices synced (${cnt} items).` : 'No live items returned yet.', cnt ? 'success' : 'error');
         } else {
-          detectCurrentLocation();
+          requestGpsLocation();
         }
       } catch (err) {
         toast(err.message || 'Could not refresh live prices right now.', 'error');
@@ -4644,16 +5017,32 @@
 
   // ---------- Boot ----------
   async function init() {
+    loadCartFromStorage();
     bindEvents();
+    updateCartBadge();
     try {
       const saved = JSON.parse(localStorage.getItem('sdo_last_loc') || 'null');
-      if (saved && saved.lat !== null && saved.lng !== null && Number.isFinite(Number(saved.lat)) && Number.isFinite(Number(saved.lng))) {
-        state.lastResolvePayload = { lat: Number(saved.lat), lng: Number(saved.lng) };
+      if (saved && hasValidCoordsClient(saved.lat, saved.lng)) {
+        state.lastResolvePayload = {
+          lat: Number(saved.lat),
+          lng: Number(saved.lng),
+          ...(saved.payload?.searchQuery ? { searchQuery: saved.payload.searchQuery } : {})
+        };
         showGeoReadout({
           name: saved.label || 'Last detected location',
           pincode: saved.pincode || '',
           lat: Number(saved.lat),
           lng: Number(saved.lng)
+        });
+      } else if (saved?.payload?.searchQuery && String(saved.payload.searchQuery).trim().length >= 3) {
+        const sq = String(saved.payload.searchQuery).trim();
+        state.lastResolvePayload = { searchQuery: sq };
+        state.lastQuery = sq;
+        showGeoReadout({
+          name: saved.label || sq,
+          pincode: saved.pincode || (/^\d{6}$/.test(sq) ? sq : ''),
+          lat: null,
+          lng: null
         });
       }
     } catch {
@@ -4665,8 +5054,9 @@
       const isAdmin = Boolean(state.user?.isAdmin);
       applyHealthBadge(h.activeSessions, h.proxyEnabled);
       if (h.activeSessions > 0) {
-        if (state.lastResolvePayload?.lat !== undefined) {
-          resolveLocation(state.lastResolvePayload, false);
+        const p = state.lastResolvePayload;
+        if (p && (hasValidCoordsClient(p.lat, p.lng) || (p.searchQuery && String(p.searchQuery).trim().length >= 3))) {
+          resolveLocation(p, false);
         }
       } else if (isAdmin && h.ephemeralDisk) {
         toast('Note: Render free disk resets saved OTP sessions on every deploy. Re-verify OTP or mount DATA_DIR.', 'info');
@@ -4675,9 +5065,22 @@
       setConnBadge('OFFLINE', false);
     }
 
-    setInterval(() => {
-      if (!document.hidden && state.store?.deliverable && state.store?.storeId) {
-        resolveLocation(state.lastResolvePayload || { searchQuery: state.store.storeId }, true);
+    setInterval(async () => {
+      if (document.hidden || !state.store?.deliverable) return;
+      if (state.lastResolvePayload) {
+        resolveLocation(state.lastResolvePayload, true);
+      } else if (state.store?.storeId) {
+        try {
+          const data = await api(`/api/menu?storeId=${encodeURIComponent(state.store.storeId)}&refresh=1`);
+          if (data.menu) {
+            state.menu = data.menu;
+            if (data.store) state.store = data.store;
+            reconcileCartWithLiveMenu(state.menu);
+            renderStoreAndMenu();
+          }
+        } catch {
+          // silent background refresh failure
+        }
       }
     }, 180_000);
   }

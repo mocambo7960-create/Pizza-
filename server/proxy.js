@@ -401,94 +401,111 @@ export async function proxiedFetch(url, options = {}, meta = {}) {
     throw err;
   }
 
-  const rlCheck = checkProxyRateLimit(userId, endpoint, Boolean(meta.highLoadBoost), Boolean(meta.skipUserLimit));
-  if (!rlCheck.allowed) {
-    const err = new Error(rlCheck.reason);
-    err.code = 'RATE_LIMITED';
-    err.status = 429;
-    throw err;
-  }
-
-  const { dispatcher, viaProxy } = getProxyDispatcher();
-  const started = Date.now();
-  const controller = new AbortController();
-  const timeoutMs = meta.timeoutMs || 15_000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  recordRouteStart(viaProxy);
-
-  try {
-    const res = await undiciFetch(targetUrl.toString(), {
-      ...options,
-      dispatcher,
-      signal: controller.signal
-    });
-    const buf = Buffer.from(await res.arrayBuffer());
-    const latencyMs = Date.now() - started;
-
-    const retryHeader = res.headers.get('retry-after');
-    let retryAfterMs = 0;
-    if (res.status === 429 && retryHeader) {
-      const secs = Number(retryHeader);
-      retryAfterMs = Number.isFinite(secs) ? secs * 1000 : Math.max(0, Date.parse(retryHeader) - Date.now()) || 0;
+  if (!meta.skipQuota) {
+    const rlCheck = checkProxyRateLimit(userId, endpoint, Boolean(meta.highLoadBoost), Boolean(meta.skipUserLimit));
+    if (!rlCheck.allowed) {
+      const err = new Error(rlCheck.reason);
+      err.code = 'RATE_LIMITED';
+      err.status = 429;
+      throw err;
     }
-
-    const isBlocked = res.status === 403 || res.status === 429 || res.status === 407;
-    recordRouteEnd(viaProxy, latencyMs, {
-      ok: res.ok,
-      bytes: buf.byteLength,
-      status: res.status,
-      retryAfterMs,
-      errorMsg: isBlocked ? `HTTP ${res.status}` : ''
-    });
-    store.addProxyLog({
-      userId,
-      endpoint,
-      status: res.status,
-      bytes: buf.byteLength,
-      latencyMs,
-      viaProxy,
-      blocked: isBlocked,
-      note: res.status === 407 ? 'Proxy authentication failed (HTTP 407)' : isBlocked ? `Upstream returned HTTP ${res.status}` : 'ok'
-    });
-    return {
-      ok: res.ok,
-      status: res.status,
-      headers: res.headers,
-      buffer: buf,
-      text: () => buf.toString('utf8'),
-      latencyMs,
-      viaProxy
-    };
-  } catch (err) {
-    const latencyMs = Date.now() - started;
-    const isTimeout = err.name === 'AbortError' || /abort|timeout/i.test(err.message || '');
-    const causeMsg = err.cause?.message ? ` (${err.cause.message})` : '';
-    const wrapped = new Error(
-      isTimeout
-        ? `Request timed out after ${Math.round(timeoutMs / 1000)}s${viaProxy ? ' via proxy' : ''}.`
-        : viaProxy
-        ? `Proxy connection failed: ${err.message}${causeMsg}`
-        : `Network error reaching Domino's: ${err.message}${causeMsg}`
-    );
-    wrapped.code = isTimeout ? 'TIMEOUT' : viaProxy ? 'PROXY_UNREACHABLE' : 'UPSTREAM_UNREACHABLE';
-    wrapped.status = isTimeout ? 504 : 502;
-    wrapped.viaProxy = viaProxy;
-    wrapped.latencyMs = latencyMs;
-    recordRouteEnd(viaProxy, latencyMs, { ok: false, bytes: 0, status: wrapped.status, errorMsg: wrapped.message });
-    store.addProxyLog({
-      userId,
-      endpoint,
-      status: wrapped.status,
-      bytes: 0,
-      latencyMs,
-      viaProxy,
-      blocked: true,
-      note: wrapped.message
-    });
-    throw wrapped;
-  } finally {
-    clearTimeout(timer);
   }
+
+  const configured = getProxyDispatcher();
+  const attemptFetch = async (dispatcher, viaProxy) => {
+    const started = Date.now();
+    const controller = new AbortController();
+    const timeoutMs = meta.timeoutMs || 15_000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    recordRouteStart(viaProxy);
+    try {
+      const res = await undiciFetch(targetUrl.toString(), {
+        ...options,
+        dispatcher,
+        signal: controller.signal
+      });
+      const buf = Buffer.from(await res.arrayBuffer());
+      const latencyMs = Date.now() - started;
+
+      const retryHeader = res.headers.get('retry-after');
+      let retryAfterMs = 0;
+      if (res.status === 429 && retryHeader) {
+        const secs = Number(retryHeader);
+        retryAfterMs = Number.isFinite(secs) ? secs * 1000 : Math.max(0, Date.parse(retryHeader) - Date.now()) || 0;
+      }
+
+      const isBlocked = res.status === 403 || res.status === 429 || res.status === 407;
+      recordRouteEnd(viaProxy, latencyMs, {
+        ok: res.ok,
+        bytes: buf.byteLength,
+        status: res.status,
+        retryAfterMs,
+        errorMsg: isBlocked ? `HTTP ${res.status}` : ''
+      });
+      store.addProxyLog({
+        userId,
+        endpoint,
+        status: res.status,
+        bytes: buf.byteLength,
+        latencyMs,
+        viaProxy,
+        blocked: isBlocked,
+        note: res.status === 407 ? 'Proxy authentication failed (HTTP 407)' : isBlocked ? `Upstream returned HTTP ${res.status}` : 'ok'
+      });
+      return {
+        ok: res.ok,
+        status: res.status,
+        headers: res.headers,
+        buffer: buf,
+        text: () => buf.toString('utf8'),
+        latencyMs,
+        viaProxy
+      };
+    } catch (err) {
+      const latencyMs = Date.now() - started;
+      const isTimeout = err.name === 'AbortError' || /abort|timeout/i.test(err.message || '');
+      const causeMsg = err.cause?.message ? ` (${err.cause.message})` : '';
+      const wrapped = new Error(
+        isTimeout
+          ? `Request timed out after ${Math.round(timeoutMs / 1000)}s${viaProxy ? ' via proxy' : ''}.`
+          : viaProxy
+          ? `Proxy connection failed: ${err.message}${causeMsg}`
+          : `Network error reaching Domino's: ${err.message}${causeMsg}`
+      );
+      wrapped.code = isTimeout ? 'TIMEOUT' : viaProxy ? 'PROXY_UNREACHABLE' : 'UPSTREAM_UNREACHABLE';
+      wrapped.status = isTimeout ? 504 : 502;
+      wrapped.viaProxy = viaProxy;
+      wrapped.latencyMs = latencyMs;
+      recordRouteEnd(viaProxy, latencyMs, { ok: false, bytes: 0, status: wrapped.status, errorMsg: wrapped.message });
+      store.addProxyLog({
+        userId,
+        endpoint,
+        status: wrapped.status,
+        bytes: 0,
+        latencyMs,
+        viaProxy,
+        blocked: true,
+        note: wrapped.message
+      });
+      throw wrapped;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (meta.directFirst && configured.viaProxy) {
+    try {
+      const directRes = await attemptFetch(directPool, false);
+      if (directRes.ok || (directRes.status !== 403 && directRes.status !== 429 && directRes.status < 500)) {
+        return directRes;
+      }
+    } catch {
+      // Fall back to configured proxy below
+    }
+    return await attemptFetch(configured.dispatcher, true);
+  }
+
+  return await attemptFetch(configured.dispatcher, configured.viaProxy);
 }
 
 const BUILTIN_IMG_DOMAINS = [
@@ -505,7 +522,11 @@ const BUILTIN_IMG_DOMAINS = [
   'jubilantfoodworks.com',
   'jfl.co.in',
   'akamaized.net',
-  'imgix.net'
+  'imgix.net',
+  'azureedge.net',
+  'edgesuite.net',
+  'fastly.net',
+  'jflfoodworks.com'
 ];
 
 export function isAllowedImageUrl(rawUrl) {

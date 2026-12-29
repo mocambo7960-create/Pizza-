@@ -84,6 +84,13 @@
               </button>
               <span class="geo-tag hidden" id="heroGeoReadout"></span>
             </div>
+            <div class="loc-search-row">
+              <div class="ac-wrap">
+                <input id="heroLocInput" type="search" placeholder="Or enter 6-digit pincode or landmark (e.g. 110001, Indiranagar)…" autocomplete="off" />
+                <div class="ac-menu hidden" id="heroLocMenu"></div>
+              </div>
+              <button class="btn btn-outline btn-sm" id="heroLocGoBtn" type="button">Check Area</button>
+            </div>
             <div class="gps-tip hidden" id="gpsErrorTip"></div>
           </div>
         </div>
@@ -1208,6 +1215,7 @@
             <span><b>2</b> Sent to Domino's store</span>
             <span><b>3</b> Live tracking &amp; rider</span>
           </div>
+          <div class="checkout-val-banner hidden mt-12" id="checkoutValidationBanner" role="status" aria-live="polite"></div>
           <button class="btn btn-primary btn-block mt-12" id="placeOrderSubmitBtn" type="button">Proceed to Order</button>
         </div>
       </div>
@@ -1266,6 +1274,13 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
           <span>Use My Current Location</span>
         </button>
+        <div class="loc-search-row full-w mt-12">
+          <div class="ac-wrap">
+            <input id="modalLocInput" type="search" placeholder="Or type 6-digit pincode / area name…" autocomplete="off" />
+            <div class="ac-menu hidden" id="modalLocMenu"></div>
+          </div>
+          <button class="btn btn-outline btn-sm" id="modalLocGoBtn" type="button">Go</button>
+        </div>
       </div>
     </div>
   </div>
