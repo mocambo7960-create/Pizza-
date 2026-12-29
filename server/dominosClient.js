@@ -290,14 +290,15 @@ export function getMcpDebugLog() {
   return mcpDebugLog;
 }
 
-export function buildSampleArgsFromSchema(schema) {
-  if (!schema?.properties || typeof schema.properties !== 'object') return {};
+export function buildSampleArgsFromSchema(schema, depth = 0) {
+  if (!schema?.properties || typeof schema.properties !== 'object' || depth > 2) return {};
   const out = {};
   for (const [key, prop] of Object.entries(schema.properties)) {
     if (key === 'sessionToken') continue;
     if (prop?.default !== undefined) { out[key] = prop.default; continue; }
     if (Array.isArray(prop?.enum) && prop.enum.length) { out[key] = prop.enum[0]; continue; }
-    if (prop?.type === 'number' || prop?.type === 'integer') out[key] = 0;
+    if (prop?.type === 'object' && prop?.properties) out[key] = buildSampleArgsFromSchema(prop, depth + 1);
+    else if (prop?.type === 'number' || prop?.type === 'integer') out[key] = 0;
     else if (prop?.type === 'boolean') out[key] = false;
     else if (prop?.type === 'array') out[key] = [];
     else out[key] = '';
@@ -309,6 +310,8 @@ export function getLiveToolsSpec() {
   if (liveToolsList.length) {
     return liveToolsList.map((t) => {
       const staticMatch = MCP_TOOLS_SPEC.find((s) => s.name === t.name);
+      const topProps = t.inputSchema?.properties || {};
+      const nestedReqProps = topProps.request?.properties || {};
       return {
         name: t.name,
         category: staticMatch?.category || 'Live MCP',
@@ -317,7 +320,7 @@ export function getLiveToolsSpec() {
           : t.annotations?.readOnlyHint
           ? 'read-only'
           : staticMatch?.safety || 'mutating',
-        requiresSession: Boolean(t.inputSchema?.properties?.sessionToken || staticMatch?.requiresSession),
+        requiresSession: Boolean(topProps.sessionToken || nestedReqProps.sessionToken || staticMatch?.requiresSession),
         description: t.description || staticMatch?.description || '',
         inputSchema: t.inputSchema || null,
         sampleArgs: staticMatch?.sampleArgs || buildSampleArgsFromSchema(t.inputSchema),
@@ -354,68 +357,120 @@ async function fetchAndCacheLiveTools(meta = {}) {
   }
 }
 
-export function adaptArgsToSchema(toolName, rawArgs = {}) {
-  const tool = liveToolsMap.get(toolName);
-  const props = tool?.inputSchema?.properties;
-  if (!props || typeof props !== 'object') return { ...rawArgs };
+const ALIAS_GROUPS = [
+  ['mobile', 'mobileNumber', 'phone', 'phoneNumber', 'mobile_number', 'contactNumber'],
+  ['otp', 'code', 'otpCode', 'verificationCode'],
+  ['latitude', 'lat'],
+  ['longitude', 'lng', 'lon', 'long'],
+  ['sessionToken', 'session_token', 'token', 'authToken'],
+  ['searchQuery', 'query', 'search', 'address', 'landmark', 'location'],
+  ['placeId', 'place_id'],
+  ['address_id', 'addressId']
+];
 
+function coerceValueForSpec(val, spec) {
+  let outVal = val;
+  if (Array.isArray(spec?.enum) && typeof outVal === 'string') {
+    const matchEnum = spec.enum.find((e) => String(e).toLowerCase() === outVal.toLowerCase());
+    if (matchEnum !== undefined) outVal = matchEnum;
+  }
+  if ((spec?.type === 'number' || spec?.type === 'integer') && typeof outVal === 'string' && outVal.trim() !== '' && !Number.isNaN(Number(outVal))) {
+    outVal = Number(outVal);
+  } else if (spec?.type === 'string' && typeof outVal === 'number') {
+    outVal = String(outVal);
+  }
+  return outVal;
+}
+
+function mapFlatArgsToObjectSchema(schema, sourceArgs = {}, allowExtras = false) {
+  const props = schema?.properties;
+  if (!props || typeof props !== 'object') return { ...sourceArgs };
   const propKeys = Object.keys(props);
   const findKey = (candidates) => candidates.find((c) => propKeys.includes(c));
   const out = {};
 
-  const aliasGroups = [
-    ['mobile', 'mobileNumber', 'phone', 'phoneNumber', 'mobile_number', 'contactNumber'],
-    ['otp', 'code', 'otpCode', 'verificationCode'],
-    ['latitude', 'lat'],
-    ['longitude', 'lng', 'lon', 'long'],
-    ['sessionToken', 'session_token', 'token', 'authToken'],
-    ['searchQuery', 'query', 'search', 'address', 'landmark', 'location'],
-    ['placeId', 'place_id']
-  ];
-
-  // Copy exact matches first
-  for (const [k, v] of Object.entries(rawArgs)) {
-    if (v === undefined) continue;
-    if (propKeys.includes(k)) {
-      let val = v;
-      const spec = props[k];
-      if (Array.isArray(spec?.enum) && typeof val === 'string') {
-        const matchEnum = spec.enum.find((e) => String(e).toLowerCase() === val.toLowerCase());
-        if (matchEnum !== undefined) val = matchEnum;
+  // Unwrap already-nested wrapper object if present at top level (e.g. caller passed { request: { action, mobile } })
+  const flatSource = { ...sourceArgs };
+  for (const wrapperKey of ['request', 'input', 'payload', 'req', 'body']) {
+    if (sourceArgs[wrapperKey] && typeof sourceArgs[wrapperKey] === 'object' && !Array.isArray(sourceArgs[wrapperKey])) {
+      // Only merge if wrapperKey is not itself a nested object property in target schema
+      if (!(props[wrapperKey]?.type === 'object' && props[wrapperKey]?.properties)) {
+        Object.assign(flatSource, sourceArgs[wrapperKey]);
+        delete flatSource[wrapperKey];
       }
-      if ((spec?.type === 'number' || spec?.type === 'integer') && typeof val === 'string' && val.trim() !== '' && !Number.isNaN(Number(val))) {
-        val = Number(val);
-      }
-      out[k] = val;
     }
   }
 
-  // Map aliases if target schema uses a different key name
-  for (const group of aliasGroups) {
-    const providedKey = group.find((k) => rawArgs[k] !== undefined);
+  // Exact key matches first
+  for (const [k, v] of Object.entries(flatSource)) {
+    if (v === undefined) continue;
+    if (propKeys.includes(k)) {
+      const spec = props[k];
+      if (spec?.type === 'object' && spec?.properties && typeof v === 'object' && v !== null && !Array.isArray(v)) {
+        out[k] = mapFlatArgsToObjectSchema(spec, v, spec.additionalProperties !== false);
+      } else {
+        out[k] = coerceValueForSpec(v, spec);
+      }
+    }
+  }
+
+  // Alias mapping
+  for (const group of ALIAS_GROUPS) {
+    const providedKey = group.find((k) => flatSource[k] !== undefined);
     if (!providedKey) continue;
     const schemaKey = findKey(group);
     if (schemaKey && out[schemaKey] === undefined) {
-      let val = rawArgs[providedKey];
-      const spec = props[schemaKey];
-      if ((spec?.type === 'number' || spec?.type === 'integer') && typeof val === 'string' && val.trim() !== '' && !Number.isNaN(Number(val))) {
-        val = Number(val);
-      } else if (spec?.type === 'string' && typeof val === 'number') {
-        val = String(val);
-      }
-      out[schemaKey] = val;
+      out[schemaKey] = coerceValueForSpec(flatSource[providedKey], props[schemaKey]);
     }
   }
 
-  // Preserve extra keys only if schema explicitly permits additionalProperties
-  if (tool.inputSchema.additionalProperties !== false) {
-    for (const [k, v] of Object.entries(rawArgs)) {
-      if (v === undefined || out[k] !== undefined) continue;
-      if (aliasGroups.some((g) => g.includes(k) && findKey(g))) continue;
+  // Handle Spring AI / DTO wrapper objects like Domino's { request: { action, mobile, otp } }
+  const wrapperCandidates = ['request', 'input', 'payload', 'req', 'body'];
+  for (const wKey of wrapperCandidates) {
+    const wSpec = props[wKey];
+    if (!wSpec || wSpec.type !== 'object' || !wSpec.properties) continue;
+    const existingObj =
+      flatSource[wKey] && typeof flatSource[wKey] === 'object' && !Array.isArray(flatSource[wKey])
+        ? flatSource[wKey]
+        : {};
+    // Collect any top-level fields that belong inside the wrapper (without duplicating ones already mapped at top level)
+    const innerCandidate = { ...existingObj };
+    for (const [k, v] of Object.entries(flatSource)) {
+      if (v === undefined || k === wKey) continue;
+      if (propKeys.includes(k) && k !== wKey) continue;
+      if (ALIAS_GROUPS.some((g) => g.includes(k) && findKey(g) && findKey(g) !== wKey)) continue;
+      if (innerCandidate[k] === undefined) innerCandidate[k] = v;
+    }
+    if (Object.keys(innerCandidate).length || (Array.isArray(schema.required) && schema.required.includes(wKey))) {
+      out[wKey] = mapFlatArgsToObjectSchema(wSpec, innerCandidate, wSpec.additionalProperties !== false);
+    }
+  }
+
+  // Keep unmapped extras only when permitted AND not consumed by a wrapper object
+  if (allowExtras && schema.additionalProperties !== false) {
+    const consumedByWrapper = new Set();
+    for (const wKey of wrapperCandidates) {
+      if (out[wKey] && typeof out[wKey] === 'object') {
+        for (const innerKey of Object.keys(out[wKey])) consumedByWrapper.add(innerKey);
+        const wProps = props[wKey]?.properties ? Object.keys(props[wKey].properties) : [];
+        for (const g of ALIAS_GROUPS) {
+          if (g.some((k) => wProps.includes(k))) g.forEach((k) => consumedByWrapper.add(k));
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(flatSource)) {
+      if (v === undefined || out[k] !== undefined || consumedByWrapper.has(k)) continue;
+      if (ALIAS_GROUPS.some((g) => g.includes(k) && findKey(g))) continue;
       out[k] = v;
     }
   }
   return out;
+}
+
+export function adaptArgsToSchema(toolName, rawArgs = {}, explicitSchema = null) {
+  const schema = explicitSchema || liveToolsMap.get(toolName)?.inputSchema;
+  if (!schema?.properties || typeof schema.properties !== 'object') return { ...rawArgs };
+  return mapFlatArgsToObjectSchema(schema, rawArgs, schema.additionalProperties !== false);
 }
 
 export function deepFindValue(obj, candidateKeys = [], maxDepth = 5) {
@@ -718,44 +773,32 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
 
 export async function sendOrVerifyOtpSmart({ action = 'SEND', phone, otp }, meta = {}) {
   const act = String(action || 'SEND').toUpperCase();
-  const base = act === 'VERIFY' ? { action: 'VERIFY', mobile: phone, otp } : { action: 'SEND', mobile: phone };
-  const candidates = [
-    { args: base, raw: false },
-    { args: { ...base, action: act.toLowerCase() }, raw: true },
-    { args: { ...base, mobileNumber: phone, phoneNumber: phone, phone }, raw: true },
-    { args: { ...base, mobile: `91${phone}` }, raw: true },
-    { args: { ...base, mobile: `+91${phone}` }, raw: true }
-  ];
+  const inner = act === 'VERIFY'
+    ? { action: 'VERIFY', mobile: String(phone), otp: String(otp) }
+    : { action: 'SEND', mobile: String(phone) };
 
-  // If live schema actually lists required keys, also prepend a schema-driven candidate
   await ensureMcpInitialized(meta);
   if (!liveToolsList.length) await fetchAndCacheLiveTools(meta);
-  const schema = liveToolsMap.get('manage-auth-otp')?.inputSchema;
-  if (schema?.properties && typeof schema.properties === 'object') {
-    const props = schema.properties;
-    const auto = {};
-    for (const [k, spec] of Object.entries(props)) {
-      if (/action|type|mode|step|operation/i.test(k)) {
-        if (Array.isArray(spec?.enum)) {
-          const m = spec.enum.find((e) => String(e).toUpperCase().includes(act));
-          auto[k] = m !== undefined ? m : act;
-        } else {
-          auto[k] = act;
-        }
-      } else if (/mobile|phone|contact|msisdn|number/i.test(k)) {
-        auto[k] = spec?.type === 'number' || spec?.type === 'integer' ? Number(phone) : String(phone);
-      } else if (act === 'VERIFY' && /otp|code|pin/i.test(k)) {
-        auto[k] = spec?.type === 'number' || spec?.type === 'integer' ? Number(otp) : String(otp);
-      }
-    }
-    if (Object.keys(auto).length >= 2) candidates.unshift({ args: auto, raw: true });
-  }
+
+  // Primary exact Domino's MCP shape confirmed from live tools/list: { request: { action, mobile, otp } }
+  const candidates = [
+    { args: { request: inner }, raw: false },
+    { args: { request: inner }, raw: true },
+    { args: inner, raw: false },
+    { args: { request: { ...inner, action: act.toLowerCase() } }, raw: true }
+  ];
 
   const attempts = [];
   let lastErr = null;
   for (const cand of candidates) {
     try {
       const resp = await callDominosTool('manage-auth-otp', cand.args, null, { ...meta, _rawArgs: cand.raw, _skipSchemaRefresh: true });
+      const errText = resp.data && typeof resp.data === 'object' ? (resp.data.error || '') : '';
+      if (errText && /mobile.*required|action.*required|invalid action|missing.*mobile|missing.*action/i.test(String(errText))) {
+        attempts.push({ argsSent: resp.argsSent, error: String(errText) });
+        lastErr = Object.assign(new Error(String(errText)), { status: 400, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent });
+        continue;
+      }
       return { ...resp, attempts, toolSchemaInfo: getToolDebugInfo('manage-auth-otp') };
     } catch (err) {
       lastErr = err;
@@ -763,8 +806,7 @@ export async function sendOrVerifyOtpSmart({ action = 'SEND', phone, otp }, meta
         argsSent: err.argsSent || maskSensitive(cand.args),
         error: err.message
       });
-      // ONLY continue retrying on harmless validation errors (no SMS was dispatched!)
-      const isValidationOnly = /mobile.*required|action.*required|invalid action|missing.*mobile|missing.*action/i.test(err.message || '');
+      const isValidationOnly = /mobile.*required|action.*required|invalid action|missing.*mobile|missing.*action|request.*required/i.test(err.message || '');
       if (!isValidationOnly) break;
     }
   }

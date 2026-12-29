@@ -974,6 +974,8 @@ app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) =>
     acc.otpPending = false;
     acc.lastRefreshedAt = new Date().toISOString();
     acc.lastError = '';
+    if (resp.data?.selectedAddress) acc.selectedAddress = resp.data.selectedAddress;
+    if (resp.data?.selectedStore) acc.selectedStore = resp.data.selectedStore;
     store.save();
     res.json({ ok: true, live: true, message: assessment.message, data: resp.data, argsSent: resp.argsSent, toolSchemaInfo: resp.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
