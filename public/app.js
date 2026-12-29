@@ -1100,10 +1100,11 @@
       addErr(ids.receiverName, 'Receiver name must be at least 2 characters.');
     }
 
-    if (mustHaveReceiver && !/^[6-9]\d{9}$/.test(vals.receiverPhone)) {
-      addErr(ids.receiverPhone, 'Enter a valid 10-digit Indian mobile (starts with 6–9).');
-    } else if (vals.receiverPhone && !/^[6-9]\d{9}$/.test(vals.receiverPhone)) {
-      addErr(ids.receiverPhone, 'Must be a valid 10-digit Indian mobile (starts with 6–9).');
+    const isValidMobile = (p) => /^[6-9]\d{9}$/.test(p) && !/^(\d)\1{9}$/.test(p);
+    if (mustHaveReceiver && !isValidMobile(vals.receiverPhone)) {
+      addErr(ids.receiverPhone, 'Enter a valid 10-digit Indian mobile (starts with 6–9, no repeated digits).');
+    } else if (vals.receiverPhone && !isValidMobile(vals.receiverPhone)) {
+      addErr(ids.receiverPhone, 'Must be a valid 10-digit Indian mobile (starts with 6–9, no repeated digits).');
     }
 
     if (errs.length) {
@@ -2013,12 +2014,25 @@
         ].filter(Boolean);
         statsEl.innerHTML = pills.join('');
       }
+      const routerEl = $('sessionRouterStats');
+      if (routerEl && data.sessionRouter) {
+        const sr = data.sessionRouter;
+        routerEl.innerHTML = [
+          `<span class="pool-pill active">Router: Round-Robin</span>`,
+          `<span class="pool-pill">${sr.busyLeases || 0} Busy Leases</span>`,
+          `<span class="pool-pill">${sr.cachedAreas || 0} Cached Areas</span>`,
+          `<span class="pool-pill">${sr.cacheHits || 0} Cache Hits</span>`,
+          `<span class="pool-pill">${sr.coalescedHits || 0} Coalesced</span>`,
+          sr.failovers ? `<span class="pool-pill warn">${sr.failovers} Failovers</span>` : '',
+          sr.lastAssignedLabel ? `<span class="pool-pill">Last: ${esc(sr.lastAssignedLabel)}</span>` : ''
+        ].filter(Boolean).join('');
+      }
       $('runnerAccountSelect').innerHTML =
         `<option value="">(No session)</option>` +
         accs.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} — ${esc(a.phone)}</option>`).join('');
       if (!accs.length) {
         $('adminAccountsBody').innerHTML =
-          '<tr><td colspan="7" class="muted">No real sessions saved yet. Send an OTP above to add one.</td></tr>';
+          '<tr><td colspan="7" class="muted">No real sessions saved yet. Send an OTP above or import JSON.</td></tr>';
         return;
       }
       $('adminAccountsBody').innerHTML = accs
@@ -2062,6 +2076,7 @@
                 <button class="btn btn-outline btn-sm" data-otp-send="${esc(a.id)}" type="button">Send OTP</button>
                 <button class="btn btn-outline btn-sm" data-otp-verify="${esc(a.id)}" data-otp-phone="${esc(a.phone)}" type="button">Verify</button>
                 <button class="btn btn-cobalt btn-sm" data-acc-detect="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'}>Auto-Detect</button>
+                <button class="btn btn-outline btn-sm" data-acc-export="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'} title="Copy portable session JSON backup">JSON</button>
                 <button class="btn btn-outline btn-sm" data-acc-refresh="${esc(a.id)}" type="button">Refresh</button>
                 <button class="btn btn-outline btn-sm" data-acc-close="${esc(a.id)}" type="button">Close</button>
                 <button class="btn btn-ghost btn-sm" data-acc-logout="${esc(a.id)}" type="button">Logout</button>
@@ -2071,6 +2086,21 @@
           </tr>`;
         })
         .join('');
+
+      $('adminAccountsBody')
+        .querySelectorAll('[data-acc-export]')
+        .forEach((b) =>
+          b.addEventListener('click', async () => {
+            try {
+              const r = await api(`/api/admin/accounts/${b.dataset.accExport}/export`);
+              const txt = JSON.stringify(r.account || r, null, 2);
+              await navigator.clipboard.writeText(txt);
+              toast(`Copied session JSON for ${r.account?.phone || 'account'}!`, 'success');
+            } catch (err) {
+              toast(err.message || 'Could not copy session JSON.', 'error');
+            }
+          })
+        );
 
       $('adminAccountsBody')
         .querySelectorAll('[data-acc-detect]')
@@ -2910,7 +2940,7 @@
     });
 
     // Live Indian phone sanitizers across customer & admin inputs
-    ['profPhone', 'profRecPhone', 'recPhone', 'otpPhoneInput', 'accPhone'].forEach((id) => {
+    ['profPhone', 'profRecPhone', 'recPhone', 'otpOnbPhone', 'accPhone'].forEach((id) => {
       $(id)?.addEventListener('input', () => {
         const cleaned = normIndianPhone($(id).value);
         if ($(id).value !== cleaned) $(id).value = cleaned;
@@ -3193,6 +3223,127 @@
     $('otpOnbCancelBtn').addEventListener('click', () => {
       clearOtpBoxes();
       $('otpOnbVerifyDrawer').classList.add('hidden');
+    });
+
+    // Session JSON Import / Export (Single & Bulk)
+    const parseJsonSessionsPreview = (rawText) => {
+      const parsed = JSON.parse(rawText || '');
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.accounts)
+        ? parsed.accounts
+        : parsed?.account && typeof parsed.account === 'object'
+        ? [parsed.account]
+        : parsed && typeof parsed === 'object'
+        ? [parsed]
+        : [];
+      if (!list.length) throw new Error('No session objects found in JSON.');
+      const valid = [];
+      const invalid = [];
+      list.forEach((item, idx) => {
+        const phone = normIndianPhone(item?.phone || item?.mobile || item?.mobileNumber || '');
+        const tok = String(item?.sessionToken || item?.session_token || item?.token || '').trim();
+        const okPhone = /^[6-9]\d{9}$/.test(phone) && !/^(\d)\1{9}$/.test(phone);
+        if (!okPhone) invalid.push(`Row ${idx + 1}: invalid mobile "${item?.phone || item?.mobile || ''}"`);
+        else if (!tok || tok.length < 8) invalid.push(`Row ${idx + 1} (${phone}): missing sessionToken`);
+        else valid.push({ phone, label: item.label || phone.slice(-4), category: item.category || 'fresh', hasCartId: Boolean(item.cartId || item.cart_id) });
+      });
+      return { total: list.length, valid, invalid };
+    };
+
+    $('toggleImportJsonBtn')?.addEventListener('click', () => {
+      $('sessionJsonImportPanel')?.classList.toggle('hidden');
+    });
+    $('closeImportJsonBtn')?.addEventListener('click', () => {
+      $('sessionJsonImportPanel')?.classList.add('hidden');
+    });
+    $('sessionImportFile')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const txt = await file.text();
+        $('sessionImportTextarea').value = txt;
+        toast(`Loaded ${file.name} — click Validate & Preview or Import.`, 'success');
+      } catch (err) {
+        toast(`Could not read file: ${err.message}`, 'error');
+      }
+    });
+    $('sessionImportPreviewBtn')?.addEventListener('click', () => {
+      const box = $('sessionImportResult');
+      if (!box) return;
+      box.classList.remove('hidden');
+      try {
+        const p = parseJsonSessionsPreview($('sessionImportTextarea').value.trim());
+        const lines = [
+          `Parsed ${p.total} entry/entries: ${p.valid.length} valid, ${p.invalid.length} invalid`,
+          ...p.valid.slice(0, 8).map((v) => `  ✓ ${v.phone} (${v.label} · ${v.category}${v.hasCartId ? ' · cartId' : ''})`),
+          ...p.invalid.slice(0, 8).map((m) => `  ✕ ${m}`)
+        ];
+        box.textContent = lines.join('\n');
+      } catch (err) {
+        box.textContent = `JSON error: ${err.message}`;
+      }
+    });
+    $('sessionImportSubmitBtn')?.addEventListener('click', async () => {
+      const txt = $('sessionImportTextarea').value.trim();
+      const box = $('sessionImportResult');
+      if (!txt) return toast('Paste JSON or choose a .json backup file first.', 'error');
+      try {
+        $('sessionImportSubmitBtn').disabled = true;
+        const r = await api('/api/admin/accounts/import', {
+          method: 'POST',
+          body: {
+            jsonText: txt,
+            autoDetect: Boolean($('sessionImportAutoDetect')?.checked)
+          }
+        });
+        if (box) {
+          box.classList.remove('hidden');
+          box.textContent = [
+            `Imported: ${r.imported} · Updated: ${r.updated} · Skipped: ${r.skipped}`,
+            ...(r.errors || []).slice(0, 10).map((e) => `  ✕ Row ${e.row}: ${e.error}`)
+          ].join('\n');
+        }
+        toast(`Sessions imported (${r.imported} new, ${r.updated} updated${r.skipped ? `, ${r.skipped} skipped` : ''}).`, r.ok ? 'success' : 'error');
+        loadAdminAccounts();
+        loadAdminOverview();
+      } catch (err) {
+        if (box) {
+          box.classList.remove('hidden');
+          box.textContent = `Import failed: ${err.message}`;
+        }
+        toast(err.message, 'error');
+      } finally {
+        $('sessionImportSubmitBtn').disabled = false;
+      }
+    });
+    $('copyAllSessionsBtn')?.addEventListener('click', async () => {
+      try {
+        const r = await api('/api/admin/accounts/export');
+        if (!r.count) return toast('No saved sessions to export yet.', 'info');
+        await navigator.clipboard.writeText(JSON.stringify(r, null, 2));
+        toast(`Copied ${r.count} session(s) JSON backup to clipboard!`, 'success');
+      } catch (err) {
+        toast(err.message || 'Could not export sessions.', 'error');
+      }
+    });
+    $('exportAllSessionsBtn')?.addEventListener('click', async () => {
+      try {
+        const r = await api('/api/admin/accounts/export');
+        if (!r.count) return toast('No saved sessions to export yet.', 'info');
+        const blob = new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `s-dominos-sessions-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast(`Downloaded ${r.count} session(s) JSON backup!`, 'success');
+      } catch (err) {
+        toast(err.message || 'Could not download backup.', 'error');
+      }
     });
 
     $('closeIdleSessionsBtn').addEventListener('click', async () => {

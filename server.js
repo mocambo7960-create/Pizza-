@@ -40,6 +40,7 @@ import {
   classifyAccountLive,
   assessOtpResponse,
   deepFindValue,
+  getSessionRouterStats,
   MCP_TOOLS_SPEC
 } from './server/dominosClient.js';
 import {
@@ -205,7 +206,8 @@ app.get('/api/health', (_req, res) => {
     firebaseConfigured: fs.existsSync(path.resolve(process.cwd(), 'firebase-applet-config.json')),
     rateLimit: getRateLimitSnapshot(),
     lastProbe: getLastProbeResult(),
-    autoSync: getAutoSyncStatus()
+    autoSync: getAutoSyncStatus(),
+    sessionRouter: getSessionRouterStats()
   });
 });
 
@@ -339,7 +341,10 @@ app.post('/api/location/resolve', async (req, res) => {
   const user = getAuthUser(req);
   try {
     const { searchQuery, lat, lng, placeId, forceRefresh } = req.body || {};
-    const resolved = await resolveStoreLive({ searchQuery, lat, lng, placeId }, user?.id || 'guest');
+    const resolved = await resolveStoreLive(
+      { searchQuery, lat, lng, placeId, forceRefresh: Boolean(forceRefresh) },
+      user?.id || 'guest'
+    );
 
     if (!resolved.store?.deliverable) {
       return res.json({
@@ -471,6 +476,10 @@ function normalizeSavedAddressInput(raw = {}) {
   return obj;
 }
 
+function isValidIndianMobile(digits) {
+  return /^[6-9]\d{9}$/.test(digits) && !/^(\d)\1{9}$/.test(digits);
+}
+
 function validateIndianAddress(norm, { requireReceiver = false } = {}) {
   if (!norm.houseNo || norm.houseNo.length < 2) {
     return { ok: false, field: 'houseNo', error: 'Enter your Flat / House / Floor No (at least 2 characters).' };
@@ -489,11 +498,11 @@ function validateIndianAddress(norm, { requireReceiver = false } = {}) {
   if (norm.receiverName && norm.receiverName.length < 2) {
     return { ok: false, field: 'receiverName', error: 'Receiver name must be at least 2 characters.' };
   }
-  if (mustHaveReceiver && !/^[6-9]\d{9}$/.test(norm.receiverPhone)) {
+  if (mustHaveReceiver && !isValidIndianMobile(norm.receiverPhone)) {
     return { ok: false, field: 'receiverPhone', error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' };
   }
-  if (norm.receiverPhone && !/^[6-9]\d{9}$/.test(norm.receiverPhone)) {
-    return { ok: false, field: 'receiverPhone', error: 'Receiver mobile must be a valid 10-digit Indian number (starts with 6–9).' };
+  if (norm.receiverPhone && !isValidIndianMobile(norm.receiverPhone)) {
+    return { ok: false, field: 'receiverPhone', error: 'Enter a valid 10-digit Indian mobile number (no repeated digits).' };
   }
   return { ok: true };
 }
@@ -550,8 +559,8 @@ app.put('/api/profile', requireAuth, (req, res) => {
   }
   if (savedReceiver && typeof savedReceiver === 'object') {
     const phone = normalizeIndianPhoneInput(savedReceiver.phone);
-    if (phone && !/^[6-9]\d{9}$/.test(phone)) {
-      return res.status(400).json({ field: 'phone', error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' });
+    if (phone && !isValidIndianMobile(phone)) {
+      return res.status(400).json({ field: 'phone', error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9, no repeated digits).' });
     }
     req.user.savedReceiver = {
       name: cleanText(savedReceiver.name || req.user.name || '', 80),
@@ -1051,8 +1060,194 @@ app.patch('/api/admin/orders/:id/tracking', requireAdmin, (req, res) => {
 });
 
 // Admin Domino's Sessions (STRICTLY REAL OTP & MCP CALLS — ZERO FAKE TOKENS)
+function serializeAccountForBackup(acc) {
+  return {
+    label: acc.label || '',
+    phone: acc.phone || '',
+    category: ['fresh', 'used', 'old'].includes(acc.category) ? acc.category : 'fresh',
+    categorySource: acc.categorySource || 'manual',
+    classification: acc.classification || null,
+    sessionToken: acc.sessionToken || '',
+    cartId: acc.cartId || '',
+    selectedStore: acc.selectedStore || null,
+    selectedAddress: acc.selectedAddress || null,
+    status: acc.sessionToken ? (acc.status || 'active') : (acc.status || 'needs_otp'),
+    dailyOrderCap: Math.max(1, Math.min(50, Number(acc.dailyOrderCap || 5))),
+    walletBalance: Number(acc.walletBalance || 0),
+    loyaltyPoints: Number(acc.loyaltyPoints || 0),
+    createdAt: acc.createdAt || new Date().toISOString()
+  };
+}
+
 app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
-  res.json({ accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)) });
+  res.json({
+    accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)),
+    sessionRouter: getSessionRouterStats()
+  });
+});
+
+app.get('/api/admin/accounts/export', requireAdmin, (req, res) => {
+  const idsRaw = String(req.query.ids || '').trim();
+  const idSet = idsRaw ? new Set(idsRaw.split(',').map((s) => s.trim()).filter(Boolean)) : null;
+  const rows = store.state.accounts
+    .filter((a) => !idSet || idSet.has(a.id))
+    .map(serializeAccountForBackup);
+  const payload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    count: rows.length,
+    accounts: rows
+  };
+  if (req.query.download === '1') {
+    const dateTag = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Disposition', `attachment; filename="s-dominos-sessions-${dateTag}.json"`);
+  }
+  res.json(payload);
+});
+
+app.get('/api/admin/accounts/:id/export', requireAdmin, (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc) return res.status(404).json({ error: 'Account not found.' });
+  res.json({
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    count: 1,
+    account: serializeAccountForBackup(acc)
+  });
+});
+
+app.post('/api/admin/accounts/import', requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  const autoDetect = Boolean(body.autoDetect);
+  let rawItems = [];
+  if (Array.isArray(body)) {
+    rawItems = body;
+  } else if (Array.isArray(body.accounts)) {
+    rawItems = body.accounts;
+  } else if (body.account && typeof body.account === 'object') {
+    rawItems = [body.account];
+  } else if (typeof body.jsonText === 'string') {
+    let parsed;
+    try {
+      parsed = JSON.parse(body.jsonText);
+    } catch (err) {
+      return res.status(400).json({ error: `Invalid JSON: ${err.message}` });
+    }
+    if (Array.isArray(parsed)) rawItems = parsed;
+    else if (Array.isArray(parsed?.accounts)) rawItems = parsed.accounts;
+    else if (parsed?.account && typeof parsed.account === 'object') rawItems = [parsed.account];
+    else if (parsed && typeof parsed === 'object') rawItems = [parsed];
+  } else if (body.sessionToken || body.phone || body.mobile) {
+    rawItems = [body];
+  }
+
+  if (!rawItems.length) {
+    return res.status(400).json({ error: 'No session objects found in JSON payload.' });
+  }
+  if (rawItems.length > 100) {
+    return res.status(400).json({ error: 'Import up to 100 sessions per batch.' });
+  }
+
+  let imported = 0;
+  let updated = 0;
+  const errors = [];
+  const toAutoDetect = [];
+
+  rawItems.forEach((raw, idx) => {
+    const rowNum = idx + 1;
+    if (!raw || typeof raw !== 'object') {
+      errors.push({ row: rowNum, error: 'Entry must be a JSON object.' });
+      return;
+    }
+    const phone = normalizeIndianMobile(raw.phone || raw.mobile || raw.mobileNumber || '');
+    const tok = String(raw.sessionToken || raw.session_token || raw.token || '').trim();
+    if (!isValidIndianMobile(phone)) {
+      errors.push({ row: rowNum, error: `Invalid 10-digit Indian mobile: "${raw.phone || raw.mobile || ''}"` });
+      return;
+    }
+    if (!tok || tok.length < 8) {
+      errors.push({ row: rowNum, phone, error: 'Missing or invalid sessionToken (min 8 characters).' });
+      return;
+    }
+    const category = ['fresh', 'used', 'old'].includes(String(raw.category || '').toLowerCase())
+      ? String(raw.category).toLowerCase()
+      : 'fresh';
+    const label = String(raw.label || `${category[0].toUpperCase() + category.slice(1)} ${phone.slice(-4)}`).trim().slice(0, 60);
+    const cap = Math.max(1, Math.min(50, Number(raw.dailyOrderCap || raw.dailyCap || 5)));
+    const cartId = String(raw.cartId || raw.cart_id || '').trim();
+    const status = ['active', 'cooldown', 'needs_otp', 'expired', 'logged_out'].includes(String(raw.status || '').toLowerCase())
+      ? String(raw.status).toLowerCase()
+      : 'active';
+
+    const existing = store.state.accounts.find((a) => normalizeIndianMobile(a.phone) === phone);
+    if (existing) {
+      existing.label = label;
+      existing.phone = phone;
+      existing.sessionToken = tok;
+      if (cartId) existing.cartId = cartId;
+      if (raw.selectedStore && typeof raw.selectedStore === 'object') existing.selectedStore = raw.selectedStore;
+      if (raw.selectedAddress && typeof raw.selectedAddress === 'object') existing.selectedAddress = raw.selectedAddress;
+      if (raw.category) existing.category = category;
+      if (raw.categorySource) existing.categorySource = raw.categorySource;
+      if (raw.classification && typeof raw.classification === 'object') existing.classification = raw.classification;
+      if (Number.isFinite(Number(raw.walletBalance))) existing.walletBalance = Number(raw.walletBalance);
+      if (Number.isFinite(Number(raw.loyaltyPoints))) existing.loyaltyPoints = Number(raw.loyaltyPoints);
+      existing.dailyOrderCap = cap;
+      existing.status = status === 'needs_otp' || status === 'logged_out' ? 'active' : status;
+      existing.lastRefreshedAt = new Date().toISOString();
+      existing.lastError = '';
+      existing.otpPending = false;
+      updated += 1;
+      if (autoDetect && existing.categorySource !== 'auto_detected') toAutoDetect.push(existing);
+    } else {
+      const acc = {
+        id: uid('acc'),
+        label,
+        phone,
+        category,
+        categorySource: raw.categorySource === 'auto_detected' ? 'auto_detected' : 'manual',
+        classification: raw.classification && typeof raw.classification === 'object' ? raw.classification : null,
+        sessionToken: tok,
+        cartId,
+        selectedStore: raw.selectedStore && typeof raw.selectedStore === 'object' ? raw.selectedStore : null,
+        selectedAddress: raw.selectedAddress && typeof raw.selectedAddress === 'object' ? raw.selectedAddress : null,
+        status: status === 'needs_otp' || status === 'logged_out' ? 'active' : status,
+        dailyOrderCap: cap,
+        ordersToday: 0,
+        lastUsedAt: null,
+        lastRefreshedAt: new Date().toISOString(),
+        walletBalance: Number.isFinite(Number(raw.walletBalance)) ? Number(raw.walletBalance) : 0,
+        loyaltyPoints: Number.isFinite(Number(raw.loyaltyPoints)) ? Number(raw.loyaltyPoints) : 0,
+        lastError: '',
+        otpPending: false,
+        runtimeOpen: false,
+        createdAt: raw.createdAt || new Date().toISOString()
+      };
+      store.state.accounts.unshift(acc);
+      imported += 1;
+      if (autoDetect && acc.categorySource !== 'auto_detected') toAutoDetect.push(acc);
+    }
+  });
+
+  if (imported || updated) store.save();
+
+  for (const acc of toAutoDetect.slice(0, 10)) {
+    try {
+      await classifyAccountLive(acc, { userId: 'admin_bypass' });
+    } catch {
+      // keep imported session active even if upstream classify fails
+    }
+  }
+
+  res.json({
+    ok: imported > 0 || updated > 0,
+    imported,
+    updated,
+    skipped: errors.length,
+    errors,
+    accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)),
+    sessionRouter: getSessionRouterStats()
+  });
 });
 
 app.post('/api/admin/accounts', requireAdmin, async (req, res) => {
@@ -1095,7 +1290,7 @@ app.post('/api/admin/accounts', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/accounts/otp-onboard', requireAdmin, async (req, res) => {
   const phone = normalizeIndianMobile(req.body?.phone);
-  if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' });
+  if (!isValidIndianMobile(phone)) return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' });
   const category = ['fresh', 'used', 'old'].includes(req.body?.category) ? req.body.category : 'fresh';
   const label = String(req.body?.label || `${category[0].toUpperCase() + category.slice(1)} ${phone.slice(-4)}`).slice(0, 60);
   const dailyOrderCap = Math.max(1, Math.min(50, Number(req.body?.dailyOrderCap || 5)));
@@ -1139,7 +1334,7 @@ app.post('/api/admin/accounts/:id/otp-send', requireAdmin, async (req, res) => {
   const acc = store.state.accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).json({ error: 'Account not found.' });
   const phone = normalizeIndianMobile(acc.phone);
-  if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Saved phone number must be a valid 10-digit Indian mobile (starts with 6–9).' });
+  if (!isValidIndianMobile(phone)) return res.status(400).json({ error: 'Saved phone number must be a valid 10-digit Indian mobile (starts with 6–9).' });
   try {
     const resp = await sendOrVerifyOtpSmart({ action: 'SEND', phone }, { userId: 'admin_bypass' });
     const assessment = assessOtpResponse(resp.data, 'SEND');

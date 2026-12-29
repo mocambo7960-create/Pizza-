@@ -651,23 +651,51 @@
                 <div>
                   <h3>Active Session Pool</h3>
                   <div class="pool-stats mt-8" id="sessionPoolStats"></div>
+                  <div class="pool-stats mt-8" id="sessionRouterStats"></div>
                 </div>
                 <div class="btn-row">
+                  <button class="btn btn-outline btn-sm" id="toggleImportJsonBtn" type="button">Import JSON</button>
+                  <button class="btn btn-outline btn-sm" id="copyAllSessionsBtn" type="button">Copy All JSON</button>
+                  <button class="btn btn-outline btn-sm" id="exportAllSessionsBtn" type="button">Download JSON</button>
                   <button class="btn btn-outline btn-sm" id="closeIdleSessionsBtn" type="button">Close Idle</button>
                   <button class="btn btn-cobalt btn-sm" id="checkAllSessionsBtn" type="button">Check All</button>
                 </div>
               </div>
+
+              <!-- Collapsible Session JSON Import / Backup Drawer (Single or Bulk) -->
+              <div class="addr-editor hidden mt-12" id="sessionJsonImportPanel">
+                <div class="row-between">
+                  <div>
+                    <strong>Import / Restore Sessions via JSON (Single or Bulk)</strong>
+                    <small class="muted" style="display:block">Paste one session object, an array <code>[...]</code>, or an exported <code>{ "accounts": [...] }</code> backup file. Existing phones update safely.</small>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" id="closeImportJsonBtn" type="button">Close</button>
+                </div>
+                <div class="inline-row mt-12" style="flex-wrap:wrap">
+                  <input id="sessionImportFile" type="file" accept=".json,application/json" style="max-width:280px" />
+                  <label class="check-line"><input id="sessionImportAutoDetect" type="checkbox" checked /> Auto-detect Fresh / Used / Old for new sessions</label>
+                </div>
+                <textarea id="sessionImportTextarea" class="mt-8" rows="5" spellcheck="false" placeholder='[{"phone":"9876543210","label":"Fresh 3210","sessionToken":"<token>","cartId":"<optional>","category":"fresh","dailyOrderCap":5}]'></textarea>
+                <div class="btn-row mt-8">
+                  <button class="btn btn-outline btn-sm" id="sessionImportPreviewBtn" type="button">Validate &amp; Preview</button>
+                  <button class="btn btn-primary btn-sm" id="sessionImportSubmitBtn" type="button">Import Sessions</button>
+                </div>
+                <div class="mono-box hidden mt-8" id="sessionImportResult"></div>
+              </div>
+
+              <p class="muted small mt-12"><strong>Multi-user menu routing:</strong> Live location checks lease the least-busy active account round-robin, coalesce concurrent users on the same ~110m GPS grid into 1 Domino's request, cache live menus for 3 min, and auto-failover if a token expires.</p>
+
               <div class="tbl-wrap mt-12">
                 <table class="tbl">
                   <thead><tr><th>Label</th><th>Phone</th><th>Cat</th><th>Token</th><th>Status</th><th>Today</th><th>Actions</th></tr></thead>
-                  <tbody id="adminAccountsBody"><tr><td colspan="7" class="muted">No real sessions saved yet. Send an OTP above to add one.</td></tr></tbody>
+                  <tbody id="adminAccountsBody"><tr><td colspan="7" class="muted">No real sessions saved yet. Send an OTP above or import JSON.</td></tr></tbody>
                 </table>
               </div>
               <details class="mt-12">
-                <summary class="sum-link">Or import an existing Domino's sessionToken manually</summary>
+                <summary class="sum-link">Or import a single Domino's sessionToken manually</summary>
                 <form id="adminAddAccountForm" class="grid-5 mt-12">
                   <input id="accLabel" type="text" placeholder="Label" />
-                  <input id="accPhone" type="text" placeholder="10-digit mobile" required />
+                  <input id="accPhone" type="tel" inputmode="numeric" maxlength="10" placeholder="10-digit mobile" required />
                   <select id="accCategory"><option value="fresh">Fresh</option><option value="used">Used</option><option value="old">Old</option></select>
                   <input id="accCap" type="number" value="5" min="1" max="50" />
                   <input id="accToken" type="text" placeholder="sessionToken" />
