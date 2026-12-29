@@ -200,6 +200,8 @@ class JsonStore {
       label: acc.label,
       phone: acc.phone,
       category: acc.category,
+      categorySource: acc.categorySource || 'manual',
+      classification: acc.classification || null,
       hasSession: Boolean(acc.sessionToken),
       sessionPreview: maskSecret(acc.sessionToken, 6),
       status: acc.status,

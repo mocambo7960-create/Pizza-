@@ -818,6 +818,140 @@ export async function sendOrVerifyOtpSmart({ action = 'SEND', phone, otp }, meta
   throw new Error('OTP call failed without response.');
 }
 
+function findArrayByKeys(obj, keys = [], maxDepth = 4) {
+  if (!obj || typeof obj !== 'object' || maxDepth < 0) return [];
+  for (const k of keys) {
+    if (Array.isArray(obj[k]) && obj[k].length) return obj[k];
+  }
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const inner = findArrayByKeys(val, keys, maxDepth - 1);
+      if (inner.length) return inner;
+    }
+  }
+  return [];
+}
+
+/**
+ * Pure helper to classify a Domino's account as 'fresh' | 'used' | 'old'
+ * strictly from REAL data returned by order history, saved addresses, and reorder items.
+ */
+export function extractAccountHistoryStats({ ordersPayload = null, addressesPayload = null, verifyData = null, balancePayload = null } = {}) {
+  const orderKeys = ['recentOrders', 'orders', 'orderHistory', 'pastOrders', 'reorderOrders'];
+  const addrKeys = ['addressResponse', 'savedAddresses', 'addresses', 'deliveryAddresses', 'addressList'];
+
+  const ordersFromTool = Array.isArray(ordersPayload) ? ordersPayload : findArrayByKeys(ordersPayload, orderKeys);
+  const ordersFromVerify = findArrayByKeys(verifyData, orderKeys);
+  const mergedOrders = ordersFromTool.length ? ordersFromTool : ordersFromVerify;
+
+  const addrsFromTool = Array.isArray(addressesPayload) ? addressesPayload : findArrayByKeys(addressesPayload, addrKeys);
+  const addrsFromVerify = findArrayByKeys(verifyData, addrKeys);
+  const mergedAddrs = addrsFromTool.length ? addrsFromTool : addrsFromVerify;
+
+  const hasSelectedAddr = Boolean(deepFindValue(verifyData, ['selectedAddress', 'selected_address']));
+  const ordersCount = mergedOrders.length;
+  const addressesCount = Math.max(mergedAddrs.length, hasSelectedAddr ? 1 : 0);
+
+  let reorderItemsCount = 0;
+  for (const ord of mergedOrders) {
+    const items = findArrayByKeys(ord, ['items', 'products', 'lineItems', 'orderItems', 'cartItems'], 2);
+    reorderItemsCount += items.length > 0 ? items.length : 1;
+  }
+
+  const walletVal = deepFindValue(balancePayload, ['walletBalance', 'piggybankBalance', 'balance']);
+  const loyaltyVal = deepFindValue(balancePayload, ['loyaltyPoints', 'points', 'availablePoints']);
+  const walletBalance = walletVal !== undefined && Number.isFinite(Number(walletVal)) ? Number(walletVal) : null;
+  const loyaltyPoints = loyaltyVal !== undefined && Number.isFinite(Number(loyaltyVal)) ? Number(loyaltyVal) : null;
+
+  let category = 'fresh';
+  let reason = '0 recent orders, 0 saved addresses, 0 reorder items';
+  if (ordersCount >= 3) {
+    category = 'old';
+    reason = `${ordersCount} recent orders found (${addressesCount} saved address(es), ${reorderItemsCount} reorder item(s))`;
+  } else if (ordersCount >= 1 || addressesCount >= 1 || reorderItemsCount >= 1) {
+    category = 'used';
+    reason = `${ordersCount} order(s), ${addressesCount} saved address(es), ${reorderItemsCount} reorder item(s)`;
+  }
+
+  return {
+    category,
+    ordersCount,
+    addressesCount,
+    reorderItemsCount,
+    hasOrders: ordersCount > 0,
+    hasSavedAddresses: addressesCount > 0,
+    walletBalance,
+    loyaltyPoints,
+    reason
+  };
+}
+
+/**
+ * Automatically checks Domino's order history (reorder), saved addresses, and wallet/loyalty balance
+ * as soon as an account session is saved/logged in, classifies it as fresh/used/old, and persists the result.
+ */
+export async function classifyAccountLive(account, { verifyData = null, userId = 'admin_bypass' } = {}) {
+  if (!account || !account.sessionToken) {
+    return { ok: false, error: 'Account has no active sessionToken to inspect.' };
+  }
+  const sourcesChecked = [];
+  const probeErrors = [];
+  let ordersPayload = null;
+  let addressesPayload = null;
+  let balancePayload = null;
+
+  if (verifyData && typeof verifyData === 'object') sourcesChecked.push('otp-verify-response');
+
+  const probes = [
+    ['get-recent-orders-for-reorder', (d) => { ordersPayload = d; }],
+    ['get-saved-addresses', (d) => { addressesPayload = d; }],
+    ['get-wallet-and-loyalty-balance', (d) => { balancePayload = d; }]
+  ];
+
+  for (const [toolName, assign] of probes) {
+    try {
+      const resp = await callDominosTool(toolName, {}, account, { userId });
+      assign(resp.data);
+      sourcesChecked.push(toolName);
+    } catch (err) {
+      probeErrors.push({ tool: toolName, error: err.message });
+    }
+  }
+
+  if (!sourcesChecked.length) {
+    account.classification = {
+      ...(account.classification || {}),
+      detectedAt: new Date().toISOString(),
+      status: 'failed',
+      sourcesChecked: [],
+      probeErrors,
+      reason: `Auto-detect could not reach Domino's tools: ${probeErrors.map((e) => e.error).join('; ').slice(0, 220)}`
+    };
+    store.save();
+    return { ok: false, classification: account.classification, category: account.category, categorySource: account.categorySource || 'manual' };
+  }
+
+  const stats = extractAccountHistoryStats({ ordersPayload, addressesPayload, verifyData, balancePayload });
+  account.category = stats.category;
+  account.categorySource = 'auto_detected';
+  if (stats.walletBalance !== null) account.walletBalance = stats.walletBalance;
+  if (stats.loyaltyPoints !== null) account.loyaltyPoints = stats.loyaltyPoints;
+  account.classification = {
+    detectedAt: new Date().toISOString(),
+    status: 'auto_detected',
+    ordersCount: stats.ordersCount,
+    addressesCount: stats.addressesCount,
+    reorderItemsCount: stats.reorderItemsCount,
+    hasOrders: stats.hasOrders,
+    hasSavedAddresses: stats.hasSavedAddresses,
+    reason: stats.reason,
+    sourcesChecked,
+    probeErrors
+  };
+  store.save();
+  return { ok: true, category: account.category, categorySource: account.categorySource, classification: account.classification };
+}
+
 function getAnyActiveSession() {
   return store.state.accounts.find((a) => a.status === 'active' && a.sessionToken) || null;
 }

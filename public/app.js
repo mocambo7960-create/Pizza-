@@ -1558,11 +1558,29 @@
         return;
       }
       $('adminAccountsBody').innerHTML = accs
-        .map(
-          (a) => `<tr>
+        .map((a) => {
+          const isAuto = a.categorySource === 'auto_detected';
+          const cls = a.classification || null;
+          const evLine = isAuto && cls
+            ? `${cls.ordersCount || 0} orders · ${cls.addressesCount || 0} addr${cls.reorderItemsCount ? ` · ${cls.reorderItemsCount} reorder` : ''}`
+            : cls?.status === 'failed'
+            ? 'Auto-detect failed'
+            : 'Manual';
+          const tip = cls?.reason
+            ? `${cls.reason}${cls.detectedAt ? ` (checked ${fmtTime(cls.detectedAt)})` : ''}`
+            : 'Will auto-detect after OTP verification or click Auto-Detect';
+          return `<tr>
             <td><strong>${esc(a.label)}</strong></td>
             <td><code>${esc(a.phone)}</code></td>
-            <td><span class="badge b-blue">${esc(a.category)}</span></td>
+            <td>
+              <div class="cat-cell" title="${esc(tip)}">
+                <div class="cat-badges">
+                  <span class="badge ${a.category === 'old' ? 'b-dark' : a.category === 'used' ? 'b-blue' : 'b-green'}">${esc(a.category)}</span>
+                  ${isAuto ? '<span class="badge b-auto">AUTO-DETECTED</span>' : ''}
+                </div>
+                <span class="cat-evidence">${esc(evLine)}</span>
+              </div>
+            </td>
             <td><code>${esc(a.sessionPreview || 'none')}</code></td>
             <td>${statusBadge(a.status)}</td>
             <td>${a.ordersToday}/${a.dailyOrderCap}</td>
@@ -1570,15 +1588,33 @@
               <div class="btn-row">
                 <button class="btn btn-outline btn-sm" data-otp-send="${esc(a.id)}" type="button">Send OTP</button>
                 <button class="btn btn-outline btn-sm" data-otp-verify="${esc(a.id)}" data-otp-phone="${esc(a.phone)}" type="button">Verify</button>
+                <button class="btn btn-cobalt btn-sm" data-acc-detect="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'}>Auto-Detect</button>
                 <button class="btn btn-outline btn-sm" data-acc-refresh="${esc(a.id)}" type="button">Refresh</button>
                 <button class="btn btn-outline btn-sm" data-acc-close="${esc(a.id)}" type="button">Close</button>
                 <button class="btn btn-ghost btn-sm" data-acc-logout="${esc(a.id)}" type="button">Logout</button>
                 <button class="btn btn-danger btn-sm" data-acc-del="${esc(a.id)}" type="button">&times;</button>
               </div>
             </td>
-          </tr>`
-        )
+          </tr>`;
+        })
         .join('');
+
+      $('adminAccountsBody')
+        .querySelectorAll('[data-acc-detect]')
+        .forEach((b) =>
+          b.addEventListener('click', async () => {
+            try {
+              b.disabled = true;
+              b.textContent = 'Checking…';
+              const r = await api(`/api/admin/accounts/${b.dataset.accDetect}/detect-category`, { method: 'POST' });
+              toast(`Auto-detected as ${String(r.category).toUpperCase()} (${r.classification?.reason || 'done'})`, 'success');
+              loadAdminAccounts();
+            } catch (err) {
+              toast(err.message, 'error');
+              loadAdminAccounts();
+            }
+          })
+        );
 
       $('adminAccountsBody')
         .querySelectorAll('[data-otp-send]')
@@ -2450,8 +2486,21 @@
       if (!/^\d{6}$/.test(otp)) return toast("Enter all 6 digits of the Domino's SMS OTP.", 'error');
       try {
         const r = await api(`/api/admin/accounts/${accId}/otp-verify`, { method: 'POST', body: { otp } });
-        toast('OTP verified & real session saved!', 'success');
-        showOtpRaw({ verified: true, argsSent: r.argsSent, toolSchemaInfo: r.toolSchemaInfo, response: r.data });
+        toast(
+          r.categorySource === 'auto_detected'
+            ? `Session saved & auto-detected as ${String(r.account?.category || '').toUpperCase()} (${r.classification?.reason || ''})`
+            : 'OTP verified & real session saved!',
+          'success'
+        );
+        showOtpRaw({
+          verified: true,
+          category: r.account?.category,
+          categorySource: r.categorySource,
+          classification: r.classification,
+          argsSent: r.argsSent,
+          toolSchemaInfo: r.toolSchemaInfo,
+          response: r.data
+        });
         clearOtpBoxes();
         $('otpOnbVerifyDrawer').classList.add('hidden');
         $('otpOnboardSendForm').reset();
@@ -2501,7 +2550,7 @@
     $('adminAddAccountForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
-        await api('/api/admin/accounts', {
+        const r = await api('/api/admin/accounts', {
           method: 'POST',
           body: {
             label: $('accLabel').value,
@@ -2512,7 +2561,12 @@
           }
         });
         e.target.reset();
-        toast('Session token saved to pool.', 'success');
+        toast(
+          r.account?.categorySource === 'auto_detected'
+            ? `Saved & auto-detected as ${String(r.account.category).toUpperCase()} (${r.classification?.reason || ''})`
+            : 'Session token saved to pool.',
+          'success'
+        );
         loadAdminAccounts();
         loadAdminOverview();
       } catch (err) {
@@ -2749,9 +2803,14 @@
       const otp = $('otpModalCode').value.replace(/\D/g, '');
       if (!/^\d{6}$/.test(otp)) return toast('Enter the exact 6-digit SMS OTP.', 'error');
       try {
-        await api(`/api/admin/accounts/${accId}/otp-verify`, { method: 'POST', body: { otp } });
+        const r = await api(`/api/admin/accounts/${accId}/otp-verify`, { method: 'POST', body: { otp } });
         closeModal('otpVerifyModal');
-        toast('OTP verified & session saved!', 'success');
+        toast(
+          r.categorySource === 'auto_detected'
+            ? `Session saved & auto-detected as ${String(r.account?.category || '').toUpperCase()} (${r.classification?.reason || ''})`
+            : 'OTP verified & session saved!',
+          'success'
+        );
         loadAdminAccounts();
         loadAdminOverview();
       } catch (err) {

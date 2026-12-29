@@ -37,6 +37,7 @@ import {
   getMcpDebugLog,
   getToolDebugInfo,
   sendOrVerifyOtpSmart,
+  classifyAccountLive,
   assessOtpResponse,
   deepFindValue,
   MCP_TOOLS_SPEC
@@ -861,20 +862,23 @@ app.get('/api/admin/accounts', requireAdmin, (_req, res) => {
   res.json({ accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)) });
 });
 
-app.post('/api/admin/accounts', requireAdmin, (req, res) => {
+app.post('/api/admin/accounts', requireAdmin, async (req, res) => {
   const { label, phone, category, sessionToken, dailyOrderCap } = req.body || {};
   if (!phone) return res.status(400).json({ error: 'Phone number is required.' });
+  const tok = String(sessionToken || '').trim();
   const acc = {
     id: uid('acc'),
     label: String(label || `Account ${phone.slice(-4)}`).slice(0, 60),
     phone: String(phone).trim().slice(0, 20),
     category: ['fresh', 'used', 'old'].includes(category) ? category : 'fresh',
-    sessionToken: String(sessionToken || '').trim(),
-    status: sessionToken ? 'active' : 'needs_otp',
+    categorySource: 'manual',
+    classification: null,
+    sessionToken: tok,
+    status: tok ? 'active' : 'needs_otp',
     dailyOrderCap: Math.max(1, Math.min(50, Number(dailyOrderCap || 5))),
     ordersToday: 0,
     lastUsedAt: null,
-    lastRefreshedAt: sessionToken ? new Date().toISOString() : null,
+    lastRefreshedAt: tok ? new Date().toISOString() : null,
     walletBalance: 0,
     loyaltyPoints: 0,
     lastError: '',
@@ -884,7 +888,16 @@ app.post('/api/admin/accounts', requireAdmin, (req, res) => {
   };
   store.state.accounts.unshift(acc);
   store.save();
-  res.json({ ok: true, account: store.sanitizeAccountForClient(acc) });
+  let classification = null;
+  if (tok) {
+    try {
+      const cls = await classifyAccountLive(acc, { userId: 'admin_bypass' });
+      classification = cls.classification || null;
+    } catch {
+      // keep saved session even if classification fails
+    }
+  }
+  res.json({ ok: true, account: store.sanitizeAccountForClient(acc), classification });
 });
 
 app.post('/api/admin/accounts/otp-onboard', requireAdmin, async (req, res) => {
@@ -977,12 +990,40 @@ app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) =>
     if (resp.data?.selectedAddress) acc.selectedAddress = resp.data.selectedAddress;
     if (resp.data?.selectedStore) acc.selectedStore = resp.data.selectedStore;
     store.save();
-    res.json({ ok: true, live: true, message: assessment.message, data: resp.data, argsSent: resp.argsSent, toolSchemaInfo: resp.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
+    let clsResult = null;
+    try {
+      clsResult = await classifyAccountLive(acc, { verifyData: resp.data, userId: 'admin_bypass' });
+    } catch {
+      // session stays saved and active even if follow-up classification fails
+    }
+    res.json({
+      ok: true,
+      live: true,
+      message: clsResult?.ok
+        ? `Session saved & auto-detected as ${String(acc.category).toUpperCase()} (${clsResult.classification?.reason || ''})`
+        : assessment.message,
+      data: resp.data,
+      argsSent: resp.argsSent,
+      toolSchemaInfo: resp.toolSchemaInfo || null,
+      classification: acc.classification || null,
+      categorySource: acc.categorySource || 'manual',
+      account: store.sanitizeAccountForClient(acc)
+    });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
     res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_VERIFY_FAILED', data: err.data || null, argsSent: err.argsSent || null, attempts: err.attempts || [], toolSchemaInfo: err.toolSchemaInfo || null });
   }
+});
+
+app.post('/api/admin/accounts/:id/detect-category', requireAdmin, async (req, res) => {
+  const acc = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!acc || !acc.sessionToken) return res.status(400).json({ error: 'Account has no active session token to inspect.' });
+  const result = await classifyAccountLive(acc, { userId: 'admin_bypass' });
+  res.status(result.ok ? 200 : 502).json({
+    ...result,
+    account: store.sanitizeAccountForClient(acc)
+  });
 });
 
 app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
@@ -994,6 +1035,7 @@ app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
     acc.status = 'active';
     acc.lastRefreshedAt = new Date().toISOString();
     store.save();
+    try { await classifyAccountLive(acc, { userId: 'admin_bypass' }); } catch {}
     res.json({ ok: true, live: true, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
