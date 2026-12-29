@@ -442,15 +442,14 @@ function normalizePincodeInput(raw) {
 }
 
 function formatAddressLine(a = {}) {
-  const head = [a.houseNo, a.floorTower, a.street].map((x) => cleanText(x)).filter(Boolean).join(', ');
+  const head = [a.houseNo, a.floorTower].map((x) => cleanText(x)).filter(Boolean).join(', ');
   const lm = cleanText(a.landmark);
   const lmPart = lm ? (/^(near|opp|opposite|behind|next to|beside)\b/i.test(lm) ? lm : `Near ${lm}`) : '';
-  const tail = [cleanText(a.city), normalizePincodeInput(a.pincode)].filter(Boolean).join(' - ');
-  return [head, lmPart, tail].filter(Boolean).join(', ');
+  return [head, lmPart].filter(Boolean).join(', ');
 }
 
 function normalizeSavedAddressInput(raw = {}) {
-  const addressType = ['Home', 'Work', 'Hostel', 'Other'].includes(raw.addressType) ? raw.addressType : 'Home';
+  const addressType = ['Home', 'Work', 'Other'].includes(raw.addressType) ? raw.addressType : 'Home';
   const obj = {
     label: cleanText(raw.label || addressType, 40) || addressType,
     houseNo: cleanText(raw.houseNo, 120),
@@ -474,16 +473,14 @@ function normalizeSavedAddressInput(raw = {}) {
 
 function validateIndianAddress(norm, { requireReceiver = false } = {}) {
   if (!norm.houseNo || norm.houseNo.length < 2) {
-    return { ok: false, field: 'houseNo', error: 'Enter a valid Flat / House No (at least 2 characters).' };
+    return { ok: false, field: 'houseNo', error: 'Enter your Flat / House / Floor No (at least 2 characters).' };
   }
   if (!norm.landmark || norm.landmark.length < 3) {
-    return { ok: false, field: 'landmark', error: 'Enter a clear Landmark (at least 3 characters) for the rider.' };
+    return { ok: false, field: 'landmark', error: 'Enter a clear Landmark / Area (at least 3 characters).' };
   }
-  if (!norm.city || norm.city.length < 2 || !/[a-zA-Z]/.test(norm.city)) {
-    return { ok: false, field: 'city', error: 'Enter a valid city name.' };
-  }
-  if (!/^[1-9]\d{5}$/.test(norm.pincode)) {
-    return { ok: false, field: 'pincode', error: 'Enter a valid 6-digit Indian pincode (starts with 1–9).' };
+  // Pincode & city are silently resolved from GPS/store — only validate pincode if non-empty
+  if (norm.pincode && !/^[1-9]\d{5}$/.test(norm.pincode)) {
+    return { ok: false, field: 'pincode', error: 'Resolved pincode is invalid.' };
   }
   const mustHaveReceiver = requireReceiver || norm.forSomeoneElse;
   if (mustHaveReceiver && (!norm.receiverName || norm.receiverName.length < 2)) {
@@ -497,14 +494,6 @@ function validateIndianAddress(norm, { requireReceiver = false } = {}) {
   }
   if (norm.receiverPhone && !/^[6-9]\d{9}$/.test(norm.receiverPhone)) {
     return { ok: false, field: 'receiverPhone', error: 'Receiver mobile must be a valid 10-digit Indian number (starts with 6–9).' };
-  }
-  if (norm.altPhone) {
-    if (!/^[6-9]\d{9}$/.test(norm.altPhone)) {
-      return { ok: false, field: 'altPhone', error: 'Alternate phone must be a valid 10-digit Indian number (starts with 6–9).' };
-    }
-    if (norm.altPhone === norm.receiverPhone) {
-      return { ok: false, field: 'altPhone', error: 'Alternate phone should be different from primary mobile.' };
-    }
   }
   return { ok: true };
 }

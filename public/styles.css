@@ -473,6 +473,7 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-w
 .req-star { color: var(--red); font-weight: 800; }
 .field-label { display: block; font-size: 12px; font-weight: 700; color: var(--ink-2); }
 .type-pills { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.type-pills-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .type-pill { border: 1px solid var(--line); background: #fff; color: var(--ink-2); border-radius: 9px; padding: 7px 10px; font-size: 12px; font-weight: 700; cursor: pointer; text-align: center; transition: all .14s var(--ease); }
 .type-pill:hover { border-color: var(--cobalt); color: var(--cobalt); }
 .type-pill.active { background: var(--ink); border-color: var(--ink); color: #fff; box-shadow: 0 2px 8px rgba(11, 18, 32, 0.16); }

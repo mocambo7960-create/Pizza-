@@ -586,11 +586,22 @@ export function extractStoreFromPayload(payload, geo = null) {
 
   // Extract store object whether flat or nested
   const storeObj =
-    raw.store || raw.storeDetails || raw.nearestStore || raw.deliveryStore || raw.data?.store || raw.data || raw;
+    raw.store ||
+    raw.selectedStore ||
+    raw.storeDetails ||
+    raw.nearestStore ||
+    raw.deliveryStore ||
+    raw.response?.store ||
+    raw.response?.selectedStore ||
+    raw.data?.store ||
+    raw.data?.selectedStore ||
+    raw.response ||
+    raw.data ||
+    raw;
 
-  let storeId = deepFindValue(storeObj, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId']);
+  let storeId = deepFindValue(storeObj, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
   if (!storeId && storeObj !== raw) {
-    storeId = deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId']);
+    storeId = deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
   }
   if (!storeId && storeObj?.id && (storeObj?.storeName || storeObj?.address || storeObj?.city || storeObj?.etaMinutes || storeObj?.isOpen !== undefined)) {
     storeId = storeObj.id;
@@ -604,9 +615,19 @@ export function extractStoreFromPayload(payload, geo = null) {
     ? raw.predictions
     : Array.isArray(raw.data?.predictions)
     ? raw.data.predictions
+    : Array.isArray(raw.response?.predictions)
+    ? raw.response.predictions
     : [];
 
-  const deliverableFlag = deepFindValue(storeObj, ['deliverable', 'isServiceable', 'serviceable', 'isDeliverable']);
+  const deliverableFlag = deepFindValue(storeObj, [
+    'deliverable',
+    'isServiceable',
+    'serviceable',
+    'isDeliverable',
+    'deliveryAvailable',
+    'isDeliveryAvailable',
+    'canDeliver'
+  ]);
   const deliverable =
     deliverableFlag === false
       ? false

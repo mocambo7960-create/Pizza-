@@ -363,90 +363,43 @@
             <div class="addr-editor-hd">
               <div>
                 <strong id="addrEditorTitle">Add New Address</strong>
-                <small class="muted" style="display:block">Required fields are marked with <span class="req-star">*</span></small>
+                <small class="muted" style="display:block">Only required delivery details — area resolves automatically.</small>
               </div>
-              <div class="btn-row">
-                <button class="btn btn-cobalt btn-sm" id="addrFillGpsBtn" type="button">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-                  Fill from GPS
-                </button>
-                <button class="btn btn-ghost btn-sm" id="addrCancelEditBtn" type="button">Cancel</button>
-              </div>
+              <button class="btn btn-ghost btn-sm" id="addrCancelEditBtn" type="button">Cancel</button>
             </div>
             <input type="hidden" id="editAddrId" />
-            <input type="hidden" id="profAddrLat" />
-            <input type="hidden" id="profAddrLng" />
-            <div class="gps-pin-chip hidden" id="profAddrGpsTag"></div>
 
             <div>
-              <span class="field-label">Address Type</span>
-              <div class="type-pills mt-8" id="profAddrTypePills" role="group" aria-label="Address type">
+              <span class="field-label">Save As</span>
+              <div class="type-pills type-pills-3 mt-8" id="profAddrTypePills" role="group" aria-label="Address type">
                 <button class="type-pill active" data-type-val="Home" type="button">Home</button>
                 <button class="type-pill" data-type-val="Work" type="button">Work</button>
-                <button class="type-pill" data-type-val="Hostel" type="button">Hostel</button>
                 <button class="type-pill" data-type-val="Other" type="button">Other</button>
               </div>
               <select id="profAddrType" class="hidden" aria-hidden="true">
                 <option value="Home">Home</option>
                 <option value="Work">Work</option>
-                <option value="Hostel">Hostel</option>
                 <option value="Other">Other</option>
               </select>
             </div>
 
-            <label>Address Label <span class="muted small">(optional)</span>
-              <input id="profAddrLabel" type="text" maxlength="40" placeholder="e.g. Parents Home, Tech Park, Room 204" />
-            </label>
-
-            <div class="two-col-gap">
-              <div class="field-wrap">
-                <label>Flat / House No <span class="req-star">*</span>
-                  <input id="profHouse" type="text" maxlength="120" placeholder="e.g. 12B / H.No 45" />
-                </label>
-                <span class="field-err" data-err-for="profHouse"></span>
-              </div>
-              <div class="field-wrap">
-                <label>Floor / Tower <span class="muted small">(optional)</span>
-                  <input id="profFloor" type="text" maxlength="80" placeholder="e.g. 3rd Floor, Tower A" />
-                </label>
-              </div>
-            </div>
-
             <div class="field-wrap">
-              <label>Area / Street / Locality <span class="muted small">(optional)</span>
-                <input id="profStreet" type="text" maxlength="140" placeholder="Sector, phase, road, or colony" />
+              <label>Flat / House / Floor No <span class="req-star">*</span>
+                <input id="profHouse" type="text" maxlength="120" placeholder="e.g. 12B, 3rd Floor" />
               </label>
+              <span class="field-err" data-err-for="profHouse"></span>
             </div>
 
             <div class="field-wrap">
-              <label>Landmark <span class="req-star">*</span>
-                <input id="profLandmark" type="text" maxlength="140" placeholder="e.g. Near City Park, Opp. Metro Gate 2" />
+              <label>Landmark / Area <span class="req-star">*</span>
+                <input id="profLandmark" type="text" maxlength="140" placeholder="e.g. Near City Park, Gate 2" />
               </label>
               <span class="field-err" data-err-for="profLandmark"></span>
             </div>
 
-            <div class="two-col-gap">
-              <div class="field-wrap">
-                <label>City <span class="req-star">*</span>
-                  <input id="profCity" type="text" maxlength="80" placeholder="e.g. Mohali" />
-                </label>
-                <span class="field-err" data-err-for="profCity"></span>
-              </div>
-              <div class="field-wrap">
-                <label>Pincode <span class="req-star">*</span>
-                  <input id="profPincode" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit e.g. 160012" />
-                </label>
-                <span class="field-err" data-err-for="profPincode"></span>
-              </div>
-            </div>
-
-            <label>Delivery Notes <span class="muted small">(optional)</span>
-              <input id="profInstructions" type="text" maxlength="200" placeholder="Ring bell, leave at gate, call before arriving" />
-            </label>
-
             <div class="receiver-box" id="profReceiverBox">
               <div class="row-between">
-                <label class="check-line"><input id="profForSomeoneElse" type="checkbox" /> This address is for someone else</label>
+                <label class="check-line"><input id="profForSomeoneElse" type="checkbox" /> For someone else</label>
                 <span class="badge b-amber hidden" id="profSomeoneElseBadge">Required</span>
               </div>
               <div class="two-col-gap mt-8">
@@ -470,10 +423,10 @@
 
             <div class="addr-preview-box" id="profAddrPreview">
               <small>Rider will see</small>
-              <p id="profAddrPreviewText" class="muted">Fill house no, landmark, city &amp; pincode to preview.</p>
+              <p id="profAddrPreviewText" class="muted">Enter house no and landmark to preview.</p>
             </div>
 
-            <label class="check-line"><input id="profAddrDefault" type="checkbox" checked /> Set as default delivery address</label>
+            <label class="check-line"><input id="profAddrDefault" type="checkbox" checked /> Set as default address</label>
             <button class="btn btn-primary" id="saveAddressBtn" type="submit">Save Address</button>
           </form>
         </div>
@@ -1039,86 +992,37 @@
           <p class="muted small mt-12">Adjust item quantities inline above — totals and 5% GST recalculate immediately.</p>
         </div>
         <div>
-          <div class="row-between">
-            <div>
-              <span class="step-kicker">STEP 2</span>
-              <h4 class="mt-8">Delivery Address</h4>
-            </div>
-            <button class="btn btn-cobalt btn-sm" id="checkoutFillGpsBtn" type="button">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-              Fill from GPS
-            </button>
-          </div>
-          <input type="hidden" id="addrLat" />
-          <input type="hidden" id="addrLng" />
-          <div class="gps-pin-chip hidden mt-8" id="checkoutAddrGpsTag"></div>
+          <span class="step-kicker">STEP 2</span>
+          <h4 class="mt-8">Delivery Address</h4>
+          <p class="muted small">Area and store resolve automatically from your detected location.</p>
           <div class="saved-addr-wrap hidden mt-8" id="checkoutSavedAddrWrap">
             <small class="muted"><strong>Saved addresses — tap to autofill</strong></small>
             <div class="saved-addr-picker mt-8" id="checkoutSavedAddrPicker"></div>
           </div>
 
           <div class="mt-8">
-            <span class="field-label">Address Type</span>
-            <div class="type-pills mt-8" id="checkoutAddrTypePills" role="group" aria-label="Delivery address type">
+            <span class="field-label">Save As</span>
+            <div class="type-pills type-pills-3 mt-8" id="checkoutAddrTypePills" role="group" aria-label="Delivery address type">
               <button class="type-pill active" data-type-val="Home" type="button">Home</button>
               <button class="type-pill" data-type-val="Work" type="button">Work</button>
-              <button class="type-pill" data-type-val="Hostel" type="button">Hostel</button>
               <button class="type-pill" data-type-val="Other" type="button">Other</button>
             </div>
-            <select id="addrType" class="hidden" aria-hidden="true"><option value="Home">Home</option><option value="Work">Work</option><option value="Hostel">Hostel</option><option value="Other">Other</option></select>
+            <select id="addrType" class="hidden" aria-hidden="true"><option value="Home">Home</option><option value="Work">Work</option><option value="Other">Other</option></select>
           </div>
 
-          <div class="two-col-gap mt-8">
-            <div class="field-wrap">
-              <label>Flat / House No <span class="req-star">*</span>
-                <input id="addrHouse" type="text" maxlength="120" placeholder="e.g. 12B / H.No 45" />
-              </label>
-              <span class="field-err" data-err-for="addrHouse"></span>
-            </div>
-            <div class="field-wrap">
-              <label>Floor / Tower <span class="muted small">(optional)</span>
-                <input id="addrFloor" type="text" maxlength="80" placeholder="e.g. 3rd Floor" />
-              </label>
-            </div>
-          </div>
           <div class="field-wrap mt-8">
-            <label>Area / Street / Locality <span class="muted small">(optional)</span>
-              <input id="addrStreet" type="text" maxlength="140" placeholder="Sector, phase, road, or colony" />
+            <label>Flat / House / Floor No <span class="req-star">*</span>
+              <input id="addrHouse" type="text" maxlength="120" placeholder="e.g. 12B, 3rd Floor" />
             </label>
+            <span class="field-err" data-err-for="addrHouse"></span>
           </div>
           <div class="field-wrap mt-8">
-            <label>Landmark <span class="req-star">*</span>
-              <input id="addrLandmark" type="text" maxlength="140" placeholder="e.g. Near City Park, Opp. Gate 2" />
+            <label>Landmark / Area <span class="req-star">*</span>
+              <input id="addrLandmark" type="text" maxlength="140" placeholder="e.g. Near City Park, Gate 2" />
             </label>
             <span class="field-err" data-err-for="addrLandmark"></span>
           </div>
-          <div class="two-col-gap mt-8">
-            <div class="field-wrap">
-              <label>City <span class="req-star">*</span>
-                <input id="addrCity" type="text" maxlength="80" placeholder="City" />
-              </label>
-              <span class="field-err" data-err-for="addrCity"></span>
-            </div>
-            <div class="field-wrap">
-              <label>Pincode <span class="req-star">*</span>
-                <input id="addrPincode" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit e.g. 160012" />
-              </label>
-              <span class="field-err" data-err-for="addrPincode"></span>
-            </div>
-          </div>
-          <div class="field-wrap mt-8">
-            <label>Delivery Notes <span class="muted small">(optional)</span>
-              <input id="addrInstructions" type="text" maxlength="200" placeholder="Ring bell, leave at gate, etc." />
-            </label>
-          </div>
-          <div class="mt-8" id="saveNewAddrRow">
-            <label class="check-line"><input id="saveNewAddrCheck" type="checkbox" /> Save this address to My Addresses</label>
-            <div class="hidden mt-8" id="saveNewAddrLabelWrap">
-              <label>Save As Label <span class="muted small">(optional)</span>
-                <input id="saveNewAddrLabel" type="text" maxlength="40" placeholder="e.g. Home, Friend's Hostel, Office" />
-              </label>
-            </div>
-          </div>
+          <label class="check-line mt-8" id="saveNewAddrRow"><input id="saveNewAddrCheck" type="checkbox" /> Save to My Addresses</label>
 
           <span class="step-kicker mt-16">STEP 3</span>
           <h4 class="mt-8">Receiver Details</h4>
@@ -1144,20 +1048,11 @@
                 <span class="field-err" data-err-for="recPhone"></span>
               </div>
             </div>
-            <div class="field-wrap mt-8">
-              <label>Alternate Mobile <span class="muted small">(optional)</span>
-                <span class="phone-input-group">
-                  <span class="cc-prefix">+91</span>
-                  <input id="recAltPhone" type="tel" inputmode="numeric" maxlength="10" placeholder="Backup 10-digit number" />
-                </span>
-              </label>
-              <span class="field-err" data-err-for="recAltPhone"></span>
-            </div>
           </div>
 
           <div class="addr-preview-box mt-12" id="checkoutAddrPreview">
             <small>Delivery Summary</small>
-            <p id="checkoutAddrPreviewText" class="muted">Complete address fields above to preview rider instructions.</p>
+            <p id="checkoutAddrPreviewText" class="muted">Enter house no and landmark to preview.</p>
           </div>
 
           <span class="step-kicker mt-16">STEP 4</span>

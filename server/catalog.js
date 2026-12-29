@@ -161,7 +161,7 @@ export function extractList(payload) {
     ]) {
       if (Array.isArray(payload[key]) && payload[key].length) return payload[key];
     }
-    for (const nestedKey of ['data', 'result', 'payload']) {
+    for (const nestedKey of ['data', 'result', 'response', 'body', 'output', 'payload', 'menu', 'catalog']) {
       if (payload[nestedKey] && typeof payload[nestedKey] === 'object') {
         const inner = extractList(payload[nestedKey]);
         if (inner.length) return inner;
@@ -217,10 +217,17 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
 
   const pushEntry = (raw, menuTypeDefault = 'MAIN', categoryDefault = 'Menu') => {
     if (!raw || typeof raw !== 'object') return;
-    // Skip pure category nodes with no price that wrap nested products
-    if (Array.isArray(raw.products) && raw.products.length && !raw.price && !raw.sellingPrice) {
-      for (const child of raw.products) pushEntry(child, menuTypeDefault, raw.name || raw.categoryName || categoryDefault);
-      return;
+    // Recursively unwrap category/subCategory container nodes that hold nested product arrays
+    const hasOwnPrice = Boolean(toNum(raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ?? raw.mrp ?? 0) > 0);
+    if (!hasOwnPrice) {
+      for (const childKey of ['products', 'curatedProducts', 'productsList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
+        if (Array.isArray(raw[childKey]) && raw[childKey].length) {
+          for (const child of raw[childKey]) {
+            pushEntry(child, menuTypeDefault, raw.name || raw.categoryName || raw.title || categoryDefault);
+          }
+          return;
+        }
+      }
     }
 
     const skuId = String(raw.skuId || raw.sku_id || raw.comboId || raw.combo_id || raw.itemId || raw.productId || raw.id || raw.productCode || raw.code || raw.name || '').trim();
