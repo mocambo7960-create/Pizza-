@@ -254,30 +254,71 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
       }
     }
 
-    // 3. Live cart initialization
+    if (!leg.resolvedStoreId) {
+      const foundStoreId =
+        storeResp.data?.storeId ||
+        storeResp.data?.selectedStore?.storeId ||
+        storeResp.data?.response?.selectedStore?.storeId ||
+        order.store?.storeId ||
+        '';
+      if (foundStoreId) leg.resolvedStoreId = String(foundStoreId);
+    }
+
+    // 3. Live cart initialization (exact Domino's India MCP schema!)
     pushLegLog(leg, 'BUILDING_CART', `Calling live initialize-shopping-cart`, 'Building your order');
     emitOrderUpdate(order, 'leg_update');
+    const resolvedLat = order.address?.lat ?? order.store?.lat ?? '';
+    const resolvedLng = order.address?.lng ?? order.store?.lng ?? '';
     const cartResp = await callDominosTool(
       'initialize-shopping-cart',
       {
-        items: leg.items.map((it) => ({
-          skuId: it.skuId,
-          quantity: it.quantity,
-          sizeId: it.sizeId || 2,
-          menuType: it.menuType || 'MAIN'
-        })),
-        promoCode: appliedPromo?.promo?.code || undefined,
+        storeId: String(leg.resolvedStoreId || order.store?.storeId || ''),
+        latitude: String(resolvedLat),
+        longitude: String(resolvedLng),
+        cartItems: {
+          cartItems: leg.items.map((it) => ({
+            skuId: String(it.variantSkuId || it.skuId),
+            sizeId: String(it.sizeId || 2),
+            menuType: ['MAIN', 'DYNAMIC_COMBO', 'LOYALTY'].includes(it.menuType) ? it.menuType : 'MAIN',
+            quantity: Math.max(1, Number(it.quantity || 1)),
+            toppings: (Array.isArray(it.toppings) ? it.toppings : []).map((t) => ({
+              skuId: String(t.skuId),
+              quantity: Math.max(1, Number(t.quantity || 1))
+            })),
+            childItems: (Array.isArray(it.childItems) ? it.childItems : []).map((ch) => ({
+              groupId: String(ch.groupId),
+              skuId: String(ch.skuId),
+              quantity: Math.max(1, Number(ch.quantity || 1))
+            }))
+          }))
+        },
+        ...(appliedPromo?.promo?.code ? { promoCode: appliedPromo.promo.code } : {}),
         applyDefaultPromo: !appliedPromo,
         useWallet: false
       },
       account,
       { userId: 'admin_bypass' }
     );
-    const liveTotal = Number(cartResp.data?.grandTotal ?? cartResp.data?.total ?? 0);
+    const cd = cartResp.data || {};
+    const liveTotal = Number(
+      cd.grandTotal ??
+        cd.payableAmount ??
+        cd.cartTotal ??
+        cd.netAmount ??
+        cd.total ??
+        cd.cart?.grandTotal ??
+        cd.cart?.total ??
+        cd.data?.grandTotal ??
+        0
+    );
     if (!Number.isFinite(liveTotal) || liveTotal <= 0) {
-      throw new Error('Domino\'s cart did not return a valid grandTotal.');
+      const inlineCartErr = cd.error || cd.message || 'Domino\'s cart did not return a valid grandTotal.';
+      throw new Error(String(inlineCartErr));
     }
     leg.liveCartGrandTotal = liveTotal;
+    if (cd.cartId || cd.cart?.cartId) {
+      leg.dominosCartId = String(cd.cartId || cd.cart.cartId);
+    }
 
     // 4. Live gift card apply (if configured & available)
     if (store.state.settings.bulkDefaults.autoApplyGiftCard) {

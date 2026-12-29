@@ -222,8 +222,17 @@
         <div class="cat-scroll" id="categoryPills"></div>
         <div class="filter-end">
           <button class="toggle-chip" id="vegOnlyBtn" type="button"><span class="veg-mini"></span>Veg Only</button>
+          <button class="toggle-chip" id="discountedOnlyBtn" type="button">Offers <span class="chip-count" id="discountedChipCount">0</span></button>
+          <button class="toggle-chip" id="regularOnlyBtn" type="button">Regular</button>
+          <select class="menu-sort" id="menuSortSelect" aria-label="Sort menu items">
+            <option value="default">Sort: Featured</option>
+            <option value="price_asc">Price: Low to High</option>
+            <option value="price_desc">Price: High to Low</option>
+            <option value="discount_desc">Biggest Discount</option>
+          </select>
           <input class="menu-search" id="menuSearchInput" type="search" placeholder="Filter menu..." />
         </div>
+        <div class="menu-price-meta hidden" id="menuPriceMeta"></div>
       </div>
       <div class="menu-grid" id="menuGrid"></div>
     </section>
@@ -992,16 +1001,65 @@
 
   <!-- ==================== MODALS ==================== -->
   <div class="modal-bg hidden" id="customizeModal">
-    <div class="modal">
-      <div class="modal-hd"><h3 id="custItemName">Customize</h3><button class="x-btn" data-close="customizeModal" type="button">&times;</button></div>
-      <div class="modal-bd">
-        <img class="cust-photo" id="custItemImg" alt="" />
-        <p class="muted mt-8" id="custItemDesc"></p>
-        <label class="mt-12">Size<select id="custSizeSelect"></select></label>
-        <label class="mt-12">Crust<select id="custCrustSelect"></select></label>
-        <label class="mt-12">Quantity<input id="custQtyInput" type="number" min="1" max="20" value="1" /></label>
+    <div class="modal modal-cust">
+      <div class="modal-hd">
+        <div class="cust-hd-title">
+          <span class="veg-dot inline" id="custVegDot" title="Veg"></span>
+          <h3 id="custItemName">Customize</h3>
+        </div>
+        <button class="x-btn" data-close="customizeModal" type="button">&times;</button>
       </div>
-      <div class="modal-ft"><strong id="custComputedPrice">₹0</strong><button class="btn btn-primary" id="custAddBtn" type="button">Add to Cart</button></div>
+      <div class="modal-bd">
+        <div class="cust-hero">
+          <img class="cust-photo" id="custItemImg" alt="" />
+          <span class="discount-badge hidden" id="custDiscountBadge"></span>
+        </div>
+        <div class="cust-price-head mt-12">
+          <strong id="custHeadPrice">₹0</strong>
+          <span class="mrp-strike hidden" id="custHeadMrp">₹0</span>
+          <span class="save-pill hidden" id="custHeadSave">Save ₹0</span>
+        </div>
+        <p class="muted small mt-8" id="custItemDesc"></p>
+
+        <div class="cust-section mt-16">
+          <div class="cust-sec-hd"><strong>Choose Size</strong><small class="muted">Live store pricing</small></div>
+          <div class="cust-option-grid mt-8" id="custSizeGrid"></div>
+          <select id="custSizeSelect" class="hidden" aria-hidden="true"></select>
+        </div>
+
+        <div class="cust-section mt-16" id="custCrustSection">
+          <div class="cust-sec-hd"><strong>Choose Crust</strong><small class="muted" id="custCrustHint">Included or upgrade</small></div>
+          <div class="cust-chip-grid mt-8" id="custCrustGrid"></div>
+          <select id="custCrustSelect" class="hidden" aria-hidden="true"></select>
+        </div>
+
+        <div class="cust-section mt-16 hidden" id="custToppingsWrap">
+          <div class="cust-sec-hd"><strong>Add Extra Toppings</strong><small class="muted">Optional</small></div>
+          <div class="cust-chip-grid mt-8" id="custToppingsGrid"></div>
+        </div>
+
+        <div class="cust-section mt-16 hidden" id="custComboWrap">
+          <div class="cust-sec-hd"><strong>Customize Combo Choices</strong><small class="muted">Select required items</small></div>
+          <div class="stack-col mt-8" id="custComboGroups"></div>
+        </div>
+
+        <div class="cust-breakdown mt-16" id="custBreakdownBox">
+          <div><span>Selected item</span><strong id="custBdBase">₹0</strong></div>
+          <div id="custBdMrpRow" class="hidden"><span>MRP</span><span class="mrp-strike" id="custBdMrp">₹0</span></div>
+          <div id="custBdCrustRow" class="hidden"><span>Crust upgrade</span><strong id="custBdCrust">+₹0</strong></div>
+          <div id="custBdToppingsRow" class="hidden"><span>Extra toppings</span><strong id="custBdToppings">+₹0</strong></div>
+          <div id="custBdSaveRow" class="hidden save-line"><span>You save</span><strong id="custBdSave">₹0</strong></div>
+        </div>
+      </div>
+      <div class="modal-ft cust-ft">
+        <div class="qty-stepper cust-qty-stepper" aria-label="Quantity">
+          <button type="button" id="custQtyDec" aria-label="Decrease quantity">&minus;</button>
+          <span id="custQtyDisplay">1</span>
+          <button type="button" id="custQtyInc" aria-label="Increase quantity">+</button>
+        </div>
+        <input id="custQtyInput" type="hidden" value="1" />
+        <button class="btn btn-primary cust-add-cta" id="custAddBtn" type="button">Add to Cart · <span id="custComputedPrice">₹0</span></button>
+      </div>
     </div>
   </div>
 
@@ -1091,11 +1149,18 @@
             <label class="pay-tile"><input type="radio" name="payMethod" value="wallet" /><div><strong>Pay from Wallet</strong><small class="muted" id="checkoutWalletLabel">Balance: ₹0.00</small></div></label>
           </div>
           <div class="bill-box mt-16">
+            <div id="billMrpRow" class="hidden"><span>MRP Total</span><span class="mrp-strike" id="billMrpTotal">₹0.00</span></div>
             <div><span>Subtotal</span><strong id="billSubtotal">₹0.00</strong></div>
+            <div id="billSavingsRow" class="hidden save-line"><span>Item Savings</span><strong id="billSavings">-₹0.00</strong></div>
             <div><span>GST (5%)</span><strong id="billTaxes">₹0.00</strong></div>
-            <div class="bill-grand"><span>Total</span><strong id="billTotal">₹0.00</strong></div>
+            <div class="bill-grand"><span>Total Payable</span><strong id="billTotal">₹0.00</strong></div>
           </div>
-          <button class="btn btn-primary btn-block mt-12" id="placeOrderSubmitBtn" type="button">Place Order</button>
+          <div class="order-flow-strip mt-12" aria-label="How your order proceeds">
+            <span><b>1</b> Pay securely</span>
+            <span><b>2</b> Sent to Domino's store</span>
+            <span><b>3</b> Live tracking &amp; rider</span>
+          </div>
+          <button class="btn btn-primary btn-block mt-12" id="placeOrderSubmitBtn" type="button">Proceed to Order</button>
         </div>
       </div>
     </div>

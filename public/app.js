@@ -12,10 +12,16 @@
     lastResolvePayload: null,
     selectedCategory: 'All',
     vegOnly: false,
+    priceFilter: 'all', // all | discounted | regular
+    sortBy: 'default', // default | price_asc | price_desc | discount_desc
     searchQuery: '',
     cart: [],
     bulkDraftLegs: null,
     customItem: null,
+    custSizeIdx: 0,
+    custCrustIdx: 0,
+    custToppings: new Set(),
+    custComboPicks: {},
     activeThreadId: null,
     adminActiveThreadId: null,
     mcpTools: [],
@@ -563,19 +569,35 @@
       }
       const sizes = live.sizes || [];
       const matchSize = sizes.find((s) => String(s.sizeId) === String(c.sizeId)) || sizes[0];
-      const crusts = live.crusts || [];
-      const matchCrust = crusts.find((cr) => getCrustName(cr) === c.crust);
-      const nextPrice = Number(matchSize?.price ?? live.basePrice ?? c.unitPrice) + getCrustPrice(matchCrust);
+      const crustPool = Array.isArray(matchSize?.crusts) && matchSize.crusts.length ? matchSize.crusts : live.crusts || [];
+      const matchCrust = crustPool.find((cr) => getCrustName(cr) === c.crust);
+      const allowedTop = new Map((live.toppings || []).map((t) => [String(t.skuId), t]));
+      const nextToppings = (Array.isArray(c.toppings) ? c.toppings : [])
+        .map((t) => {
+          const lt = allowedTop.get(String(t.skuId));
+          return lt ? { skuId: String(lt.skuId), name: lt.name, price: Number(lt.price || 0), quantity: Number(t.quantity || 1) } : null;
+        })
+        .filter(Boolean);
+      const toppingsExtra = nextToppings.reduce((s, t) => s + Number(t.price || 0) * Number(t.quantity || 1), 0);
+      const comboExtra = (Array.isArray(c.childItems) ? c.childItems : []).reduce((s, ch) => s + Number(ch.price || 0) * Number(ch.quantity || 1), 0);
+      const baseSell = Number(matchSize?.price ?? live.basePrice ?? c.unitPrice);
+      const baseMrp = Math.max(baseSell, Number(matchSize?.mrp ?? live.baseMrp ?? baseSell));
+      const extras = getCrustPrice(matchCrust) + toppingsExtra + comboExtra;
+      const nextPrice = baseSell + extras;
+      const nextMrp = baseMrp + extras;
       if (Math.abs(nextPrice - Number(c.unitPrice || 0)) > 0.001) {
         updatedCount += 1;
       }
       nextCart.push({
         ...c,
+        variantSkuId: (typeof matchCrust === 'object' && matchCrust?.skuId) || matchSize?.skuId || live.skuId,
         name: live.name || c.name,
         image: live.image || c.image,
         sizeId: matchSize ? matchSize.sizeId : c.sizeId,
         sizeName: matchSize?.name || c.sizeName,
-        unitPrice: nextPrice
+        toppings: nextToppings,
+        unitPrice: nextPrice,
+        unitMrp: nextMrp
       });
     }
 
@@ -725,18 +747,31 @@
       if (existing) {
         existing.quantity = Math.min(20, existing.quantity + 1);
       } else {
+        if ((item.comboGroups || []).length) {
+          openCustomizer(item.skuId);
+          return;
+        }
         const sz = (item.sizes || [])[0];
-        const cr = (item.crusts || [])[0];
+        const crustPool = Array.isArray(sz?.crusts) && sz.crusts.length ? sz.crusts : item.crusts || [];
+        const cr = crustPool[0];
+        const baseSell = Number(sz?.price ?? item.basePrice ?? 0);
+        const baseMrp = Math.max(baseSell, Number(sz?.mrp ?? item.baseMrp ?? baseSell));
+        const crExtra = getCrustPrice(cr);
         state.bulkDraftLegs = null;
         state.cart.push({
           skuId: item.skuId,
+          variantSkuId: (typeof cr === 'object' && cr?.skuId) || sz?.skuId || item.skuId,
           name: item.name,
           menuType: item.menuType,
           sizeId: sz?.sizeId || '',
           sizeName: sz?.name || 'Standard',
           crust: getCrustName(cr),
+          crustPrice: crExtra,
+          toppings: [],
+          childItems: [],
           quantity: 1,
-          unitPrice: Number(sz?.price ?? item.basePrice ?? 0) + getCrustPrice(cr),
+          unitPrice: baseSell + crExtra,
+          unitMrp: baseMrp + crExtra,
           image: item.image
         });
       }
@@ -829,13 +864,26 @@
       return;
     }
 
+    const allItems = m?.items || [];
+    const catCounts = new Map();
+    let discountedTotal = 0;
+    for (const it of allItems) {
+      catCounts.set(it.category, (catCounts.get(it.category) || 0) + 1);
+      if (it.hasDiscount || Number(it.baseMrp || 0) > Number(it.basePrice || 0)) discountedTotal += 1;
+    }
+    const regularTotal = Math.max(0, allItems.length - discountedTotal);
+    if ($('discountedChipCount')) $('discountedChipCount').textContent = String(discountedTotal);
+    if ($('discountedOnlyBtn')) $('discountedOnlyBtn').classList.toggle('active', state.priceFilter === 'discounted');
+    if ($('regularOnlyBtn')) $('regularOnlyBtn').classList.toggle('active', state.priceFilter === 'regular');
+    if ($('menuSortSelect')) $('menuSortSelect').value = state.sortBy || 'default';
+
     const cats = ['All', ...(m?.categories || [])];
     if (!cats.includes(state.selectedCategory)) state.selectedCategory = 'All';
     $('categoryPills').innerHTML = cats
-      .map(
-        (c) =>
-          `<button class="toggle-chip ${state.selectedCategory === c ? 'active' : ''}" data-cat="${esc(c)}" type="button">${esc(c)}</button>`
-      )
+      .map((c) => {
+        const cnt = c === 'All' ? allItems.length : catCounts.get(c) || 0;
+        return `<button class="toggle-chip ${state.selectedCategory === c ? 'active' : ''}" data-cat="${esc(c)}" type="button">${esc(c)} <span class="chip-count">${cnt}</span></button>`;
+      })
       .join('');
     $('categoryPills')
       .querySelectorAll('button')
@@ -847,17 +895,42 @@
       );
 
     const q = state.searchQuery.trim().toLowerCase();
-    const items = (m?.items || []).filter((it) => {
+    const isItemDiscounted = (it) => Boolean(it.hasDiscount || Number(it.baseMrp || it.mrp || 0) > Number(it.basePrice || 0));
+    const getItemDiscPct = (it) => {
+      if (it.discountPercent > 0) return Number(it.discountPercent);
+      const mrp = Number(it.baseMrp || it.mrp || 0);
+      const sell = Number(it.basePrice || 0);
+      return mrp > sell && sell > 0 ? Math.round(((mrp - sell) / mrp) * 100) : 0;
+    };
+
+    const items = allItems.filter((it) => {
       if (state.selectedCategory !== 'All' && it.category !== state.selectedCategory) return false;
       if (state.vegOnly && !it.isVeg) return false;
+      if (state.priceFilter === 'discounted' && !isItemDiscounted(it)) return false;
+      if (state.priceFilter === 'regular' && isItemDiscounted(it)) return false;
       if (q && !`${it.name} ${it.description} ${it.category}`.toLowerCase().includes(q)) return false;
       return true;
     });
 
+    if (state.sortBy === 'price_asc') items.sort((a, b) => Number(a.basePrice || 0) - Number(b.basePrice || 0));
+    else if (state.sortBy === 'price_desc') items.sort((a, b) => Number(b.basePrice || 0) - Number(a.basePrice || 0));
+    else if (state.sortBy === 'discount_desc') items.sort((a, b) => getItemDiscPct(b) - getItemDiscPct(a) || Number(a.basePrice || 0) - Number(b.basePrice || 0));
+
+    const metaEl = $('menuPriceMeta');
+    if (metaEl) {
+      if (allItems.length) {
+        metaEl.classList.remove('hidden');
+        const activeFilterTag = state.priceFilter === 'discounted' ? ' · Showing Offers only' : state.priceFilter === 'regular' ? ' · Showing Regular MRP only' : '';
+        metaEl.innerHTML = `<span>Showing <strong>${items.length}</strong> of <strong>${allItems.length}</strong> live items${activeFilterTag}</span><span><strong>${discountedTotal}</strong> discounted · <strong>${regularTotal}</strong> regular MRP</span>`;
+      } else {
+        metaEl.classList.add('hidden');
+      }
+    }
+
     if (!items.length) {
       $('menuGrid').innerHTML = `<div class="surface menu-grid-span"><p class="muted">${
-        (m?.items || []).length
-          ? 'No items match your filter at this store.'
+        allItems.length
+          ? 'No items match your filter at this store. Try switching category or clearing Offers/Regular filter.'
           : 'This store returned zero available items right now. Try refreshing prices in a moment.'
       }</p></div>`;
       return;
@@ -872,17 +945,39 @@
     $('menuGrid').innerHTML = items
       .map((it) => {
         const sizeCount = (it.sizes || []).length;
+        const hasCustom = sizeCount > 1 || (it.crusts || []).length > 1 || (it.toppings || []).length > 0 || (it.comboGroups || []).length > 0;
         const inCartQty = qtyBySku.get(String(it.skuId)) || 0;
+        const disc = isItemDiscounted(it);
+        const sellPrice = Number(it.basePrice || 0);
+        const mrpPrice = Math.max(sellPrice, Number(it.baseMrp || it.mrp || sellPrice));
+        const saveAmt = Math.max(0, Math.round((mrpPrice - sellPrice) * 100) / 100);
+        const discPct = getItemDiscPct(it);
+        const customHint = (it.comboGroups || []).length
+          ? 'Combo choices'
+          : (it.toppings || []).length
+          ? 'Customizable'
+          : sizeCount > 1
+          ? `${sizeCount} sizes`
+          : '';
+        const priceHtml = disc
+          ? `<div class="price-block">
+               <div class="price-row"><span class="price">${inr(sellPrice)}</span><span class="mrp-strike">MRP ${inr(mrpPrice)}</span></div>
+               ${saveAmt > 0 ? `<span class="save-pill">Save ${inr(saveAmt)}</span>` : ''}
+             </div>`
+          : `<div class="price-block">
+               <span class="price">${inr(sellPrice)}</span>
+               <span class="mrp-plain">MRP ${inr(sellPrice)}</span>
+             </div>`;
         const actionHtml = inCartQty
           ? `<div class="mc-actions">
-               ${sizeCount > 1 ? `<button class="btn btn-outline btn-sm" data-add-sku="${esc(it.skuId)}" type="button" title="Choose another size or crust">Options</button>` : ''}
+               ${hasCustom ? `<button class="btn btn-outline btn-sm" data-add-sku="${esc(it.skuId)}" type="button" title="Customize options">Options</button>` : ''}
                <div class="qty-stepper">
                  <button type="button" data-qty-dec="${esc(it.skuId)}" aria-label="Remove one">−</button>
                  <span>${inCartQty}</span>
                  <button type="button" data-qty-inc="${esc(it.skuId)}" aria-label="Add one">+</button>
                </div>
              </div>`
-          : `<button class="btn btn-primary btn-sm" data-add-sku="${esc(it.skuId)}" type="button">${sizeCount > 1 ? 'Customize' : '+ Add'}</button>`;
+          : `<button class="btn btn-primary btn-sm" data-add-sku="${esc(it.skuId)}" type="button">${hasCustom ? 'Customize' : '+ Add'}</button>`;
         const isCutout = /beverage|drink|coke|cola|sprite|fanta|thums|water|coffee|juice|cake|dip/i.test(`${it.category || ''} ${it.name || ''}`);
         const imgSrc = it.image || '';
         const imgHtml = imgSrc
@@ -891,17 +986,18 @@
           : `<div class="mc-img-fallback"><img src="/images/logo.jpg" alt="" /><span>${esc(it.name)}</span></div>`;
         return `
       <article class="menu-card">
-        <div class="mc-img${isCutout ? ' is-contain' : ''}">
+        <div class="mc-img mc-clickable${isCutout ? ' is-contain' : ''}" data-add-sku="${esc(it.skuId)}" role="button" tabindex="0" aria-label="Customize ${esc(it.name)}">
           ${imgHtml}
           <span class="veg-dot ${it.isVeg ? '' : 'nv'}" title="${it.isVeg ? 'Veg' : 'Non-Veg'}"></span>
           ${it.isBestseller ? '<span class="best-tag">Bestseller</span>' : ''}
-          ${sizeCount > 1 ? `<span class="size-pill">${sizeCount} sizes</span>` : ''}
+          ${disc && discPct > 0 ? `<span class="discount-badge">${discPct}% OFF</span>` : ''}
+          ${customHint ? `<span class="size-pill">${esc(customHint)}</span>` : ''}
         </div>
         <div class="mc-body">
-          <h3>${esc(it.name)}</h3>
+          <h3 class="mc-clickable" data-add-sku="${esc(it.skuId)}">${esc(it.name)}</h3>
           <p>${esc(it.description || '')}</p>
           <div class="mc-foot">
-            <span class="price">${inr(it.basePrice)}</span>
+            ${priceHtml}
             ${actionHtml}
           </div>
         </div>
@@ -920,67 +1016,253 @@
       .forEach((btn) => btn.addEventListener('click', () => changeSkuCartQty(btn.dataset.qtyInc, 1)));
   }
 
-  // ---------- Customizer & Cart ----------
+  // ---------- Interactive Customizer & Cart ----------
+  function getActiveCustomizerCrusts() {
+    const item = state.customItem;
+    if (!item) return [{ name: 'Standard', price: 0 }];
+    const sz = (item.sizes || [])[state.custSizeIdx] || (item.sizes || [])[0];
+    const pool = Array.isArray(sz?.crusts) && sz.crusts.length ? sz.crusts : item.crusts || [];
+    return pool.length ? pool : [{ name: 'Standard', price: 0 }];
+  }
+
+  function renderCustomizerControls() {
+    const item = state.customItem;
+    if (!item) return;
+    const sizes = item.sizes || [];
+    if (state.custSizeIdx >= sizes.length) state.custSizeIdx = 0;
+
+    // 1. Hidden selects kept in sync for compatibility
+    $('custSizeSelect').innerHTML = sizes
+      .map((s, idx) => `<option value="${esc(s.sizeId)}" data-price="${Number(s.price || 0)}" ${idx === state.custSizeIdx ? 'selected' : ''}>${esc(s.name)} — ${inr(s.price)}</option>`)
+      .join('');
+
+    // 2. Interactive Size Cards with real MRP & Discount
+    $('custSizeGrid').innerHTML = sizes
+      .map((s, idx) => {
+        const sp = Number(s.price || 0);
+        const smrp = Math.max(sp, Number(s.mrp || sp));
+        const disc = smrp > sp;
+        const pct = disc ? Math.round(((smrp - sp) / smrp) * 100) : 0;
+        return `<button type="button" class="cust-opt-card ${idx === state.custSizeIdx ? 'active' : ''}" data-sz-idx="${idx}">
+          <strong>${esc(s.name)}</strong>
+          <div class="cust-opt-prices"><span>${inr(sp)}</span>${disc ? `<span class="mrp-strike">${inr(smrp)}</span>` : ''}</div>
+          ${disc && pct > 0 ? `<span class="cust-opt-tag">${pct}% OFF</span>` : ''}
+        </button>`;
+      })
+      .join('');
+    $('custSizeGrid').querySelectorAll('[data-sz-idx]').forEach((b) =>
+      b.addEventListener('click', () => {
+        state.custSizeIdx = Number(b.dataset.szIdx);
+        state.custCrustIdx = 0;
+        renderCustomizerControls();
+      })
+    );
+
+    // 3. Interactive Crust Chips (dynamic per selected size!)
+    const crusts = getActiveCustomizerCrusts();
+    if (state.custCrustIdx >= crusts.length) state.custCrustIdx = 0;
+    $('custCrustSelect').innerHTML = crusts
+      .map((c, idx) => {
+        const nm = getCrustName(c);
+        const ex = getCrustPrice(c);
+        return `<option value="${esc(nm)}" data-extra="${ex}" ${idx === state.custCrustIdx ? 'selected' : ''}>${esc(nm)}</option>`;
+      })
+      .join('');
+    if ($('custCrustSection')) $('custCrustSection').classList.toggle('hidden', crusts.length <= 1 && getCrustName(crusts[0]) === 'Standard');
+    $('custCrustGrid').innerHTML = crusts
+      .map((c, idx) => {
+        const nm = getCrustName(c);
+        const ex = getCrustPrice(c);
+        return `<button type="button" class="cust-chip ${idx === state.custCrustIdx ? 'active' : ''}" data-cr-idx="${idx}">
+          <span>${esc(nm)}</span>
+          <small>${ex > 0 ? `+${inr(ex)}` : 'Included'}</small>
+        </button>`;
+      })
+      .join('');
+    $('custCrustGrid').querySelectorAll('[data-cr-idx]').forEach((b) =>
+      b.addEventListener('click', () => {
+        state.custCrustIdx = Number(b.dataset.crIdx);
+        renderCustomizerControls();
+      })
+    );
+
+    // 4. Optional Extra Toppings (only shown if Domino's live menu returns toppings[])
+    const toppings = item.toppings || [];
+    $('custToppingsWrap').classList.toggle('hidden', !toppings.length);
+    if (toppings.length) {
+      $('custToppingsGrid').innerHTML = toppings
+        .map((t) => {
+          const active = state.custToppings.has(String(t.skuId));
+          return `<button type="button" class="cust-chip ${active ? 'active' : ''}" data-top-sku="${esc(t.skuId)}">
+            <span class="veg-mini" style="${t.isVeg ? '' : 'border-color:#b91c1c;background:#fee2e2'}"></span>
+            <span>${esc(t.name)}</span>
+            <small>${Number(t.price || 0) > 0 ? `+${inr(t.price)}` : 'Free'}</small>
+          </button>`;
+        })
+        .join('');
+      $('custToppingsGrid').querySelectorAll('[data-top-sku]').forEach((b) =>
+        b.addEventListener('click', () => {
+          const sku = b.dataset.topSku;
+          if (state.custToppings.has(sku)) state.custToppings.delete(sku);
+          else state.custToppings.add(sku);
+          renderCustomizerControls();
+        })
+      );
+    }
+
+    // 5. Optional Combo Group Choices (only shown if Domino's live menu returns comboGroups[])
+    const groups = item.comboGroups || [];
+    $('custComboWrap').classList.toggle('hidden', !groups.length);
+    if (groups.length) {
+      $('custComboGroups').innerHTML = groups
+        .map((g) => {
+          const picked = state.custComboPicks[g.groupId] || '';
+          return `<div class="cust-combo-group">
+            <div class="cust-combo-group-hd"><span>${esc(g.name)}</span><small class="muted">${g.minSelect > 0 ? 'Required' : 'Optional'}</small></div>
+            <div class="cust-chip-grid">
+              ${(g.options || [])
+                .map(
+                  (o) => `<button type="button" class="cust-chip ${picked === o.skuId ? 'active' : ''}" data-cg-id="${esc(g.groupId)}" data-cg-sku="${esc(o.skuId)}">
+                    <span>${esc(o.name)}</span>
+                    ${Number(o.price || 0) > 0 ? `<small>+${inr(o.price)}</small>` : ''}
+                  </button>`
+                )
+                .join('')}
+            </div>
+          </div>`;
+        })
+        .join('');
+      $('custComboGroups').querySelectorAll('[data-cg-sku]').forEach((b) =>
+        b.addEventListener('click', () => {
+          state.custComboPicks[b.dataset.cgId] = b.dataset.cgSku;
+          renderCustomizerControls();
+        })
+      );
+    }
+
+    updateCustomizerPrice();
+  }
+
   function openCustomizer(skuId) {
-    const item = (state.menu?.items || []).find((i) => i.skuId === skuId);
+    const item = (state.menu?.items || []).find((i) => String(i.skuId) === String(skuId));
     if (!item) return;
     state.customItem = item;
+    state.custSizeIdx = 0;
+    state.custCrustIdx = 0;
+    state.custToppings = new Set();
+    state.custComboPicks = {};
+    for (const g of item.comboGroups || []) {
+      if (g.options?.[0]?.skuId) state.custComboPicks[g.groupId] = String(g.options[0].skuId);
+    }
     $('custItemName').textContent = item.name;
+    if ($('custVegDot')) {
+      $('custVegDot').className = `veg-dot inline ${item.isVeg ? '' : 'nv'}`;
+      $('custVegDot').title = item.isVeg ? 'Veg' : 'Non-Veg';
+    }
+    const isCutout = /beverage|drink|coke|cola|sprite|fanta|thums|water|coffee|juice|cake|dip/i.test(`${item.category || ''} ${item.name || ''}`);
+    $('custItemImg').className = `cust-photo${isCutout ? ' is-contain' : ''}`;
     $('custItemImg').src = item.image || '/images/logo.jpg';
     $('custItemImg').onerror = () => {
       $('custItemImg').onerror = null;
       $('custItemImg').src = '/images/logo.jpg';
     };
     $('custItemDesc').textContent = item.description || '';
-    $('custSizeSelect').innerHTML = (item.sizes || [])
-      .map((s) => `<option value="${esc(s.sizeId)}" data-price="${Number(s.price || 0)}">${esc(s.name)} — ${inr(s.price)}</option>`)
-      .join('');
-    const crusts = item.crusts?.length ? item.crusts : [{ name: 'Standard', price: 0 }];
-    $('custCrustSelect').innerHTML = crusts
-      .map((c) => {
-        const name = getCrustName(c);
-        const extra = getCrustPrice(c);
-        return `<option value="${esc(name)}" data-extra="${extra}">${esc(name)}${extra ? ` (+${inr(extra)})` : ''}</option>`;
-      })
-      .join('');
     $('custQtyInput').value = 1;
-    updateCustomizerPrice();
+    if ($('custQtyDisplay')) $('custQtyDisplay').textContent = '1';
+    renderCustomizerControls();
     openModal('customizeModal');
   }
 
+  function computeCustomizerNumbers() {
+    const item = state.customItem;
+    if (!item) return null;
+    const sz = (item.sizes || [])[state.custSizeIdx] || (item.sizes || [])[0];
+    const crusts = getActiveCustomizerCrusts();
+    const cr = crusts[state.custCrustIdx] || crusts[0];
+    const qty = Math.max(1, Math.min(20, Number($('custQtyInput').value || 1)));
+    const baseSell = Number(sz?.price ?? item.basePrice ?? 0);
+    const baseMrp = Math.max(baseSell, Number(sz?.mrp ?? item.baseMrp ?? baseSell));
+    const crustExtra = getCrustPrice(cr);
+    const selectedToppings = (item.toppings || [])
+      .filter((t) => state.custToppings.has(String(t.skuId)))
+      .map((t) => ({ skuId: String(t.skuId), name: t.name, price: Number(t.price || 0), quantity: 1 }));
+    const toppingsExtra = selectedToppings.reduce((s, t) => s + t.price, 0);
+    const selectedChildren = [];
+    let comboExtra = 0;
+    for (const g of item.comboGroups || []) {
+      const pickSku = state.custComboPicks[g.groupId];
+      const opt = (g.options || []).find((o) => String(o.skuId) === String(pickSku));
+      if (opt) {
+        comboExtra += Number(opt.price || 0);
+        selectedChildren.push({ groupId: String(g.groupId), skuId: String(opt.skuId), name: opt.name, quantity: 1, price: Number(opt.price || 0) });
+      }
+    }
+    const unitPrice = Math.round((baseSell + crustExtra + toppingsExtra + comboExtra) * 100) / 100;
+    const unitMrp = Math.round((baseMrp + crustExtra + toppingsExtra + comboExtra) * 100) / 100;
+    const unitSave = Math.max(0, Math.round((unitMrp - unitPrice) * 100) / 100);
+    const discPct = baseMrp > baseSell ? Math.round(((baseMrp - baseSell) / baseMrp) * 100) : 0;
+    return { item, sz, cr, qty, baseSell, baseMrp, crustExtra, selectedToppings, toppingsExtra, selectedChildren, comboExtra, unitPrice, unitMrp, unitSave, discPct };
+  }
+
   function updateCustomizerPrice() {
-    if (!state.customItem) return;
-    const szOpt = $('custSizeSelect').selectedOptions[0];
-    const crOpt = $('custCrustSelect').selectedOptions[0];
-    const qty = Math.max(1, Number($('custQtyInput').value || 1));
-    const unit = Number(szOpt?.dataset.price || 0) + Number(crOpt?.dataset.extra || 0);
-    $('custComputedPrice').textContent = inr(unit * qty);
+    const c = computeCustomizerNumbers();
+    if (!c) return;
+    const totalSell = Math.round(c.unitPrice * c.qty * 100) / 100;
+    const totalMrp = Math.round(c.unitMrp * c.qty * 100) / 100;
+    const totalSave = Math.max(0, Math.round((totalMrp - totalSell) * 100) / 100);
+
+    $('custHeadPrice').textContent = inr(c.unitPrice);
+    $('custHeadMrp').textContent = `MRP ${inr(c.unitMrp)}`;
+    $('custHeadMrp').classList.toggle('hidden', c.unitSave <= 0);
+    $('custHeadSave').textContent = `Save ${inr(c.unitSave)}`;
+    $('custHeadSave').classList.toggle('hidden', c.unitSave <= 0);
+    $('custDiscountBadge').textContent = `${c.discPct}% OFF`;
+    $('custDiscountBadge').classList.toggle('hidden', c.discPct <= 0);
+
+    $('custBdBase').textContent = inr(c.baseSell * c.qty);
+    $('custBdMrpRow').classList.toggle('hidden', c.unitSave <= 0);
+    $('custBdMrp').textContent = inr(c.baseMrp * c.qty);
+    $('custBdCrustRow').classList.toggle('hidden', c.crustExtra <= 0);
+    $('custBdCrust').textContent = `+${inr(c.crustExtra * c.qty)}`;
+    $('custBdToppingsRow').classList.toggle('hidden', c.toppingsExtra <= 0);
+    $('custBdToppings').textContent = `+${inr(c.toppingsExtra * c.qty)}`;
+    $('custBdSaveRow').classList.toggle('hidden', totalSave <= 0);
+    $('custBdSave').textContent = `-${inr(totalSave)}`;
+
+    $('custComputedPrice').textContent = inr(totalSell);
+    if ($('custQtyDisplay')) $('custQtyDisplay').textContent = String(c.qty);
   }
 
   function addCustomizedItemToCart() {
-    const item = state.customItem;
-    if (!item) return;
-    const szOpt = $('custSizeSelect').selectedOptions[0];
-    const crOpt = $('custCrustSelect').selectedOptions[0];
-    const qty = Math.max(1, Math.min(20, Number($('custQtyInput').value || 1)));
-    const unitPrice = Number(szOpt?.dataset.price || 0) + Number(crOpt?.dataset.extra || 0);
-
+    const c = computeCustomizerNumbers();
+    if (!c) return;
+    for (const g of c.item.comboGroups || []) {
+      if (g.minSelect > 0 && !c.selectedChildren.some((ch) => ch.groupId === String(g.groupId))) {
+        return toast(`Please select an option for "${g.name}".`, 'error');
+      }
+    }
+    const variantSkuId = String((typeof c.cr === 'object' && c.cr?.skuId) || c.sz?.skuId || c.item.skuId);
     state.bulkDraftLegs = null;
     state.cart.push({
-      skuId: item.skuId,
-      name: item.name,
-      menuType: item.menuType,
-      sizeId: szOpt?.value || '',
-      sizeName: (item.sizes || []).find((s) => String(s.sizeId) === String(szOpt?.value))?.name || 'Standard',
-      crust: $('custCrustSelect').value,
-      quantity: qty,
-      unitPrice,
-      image: item.image
+      skuId: c.item.skuId,
+      variantSkuId,
+      name: c.item.name,
+      menuType: c.item.menuType || 'MAIN',
+      sizeId: c.sz?.sizeId || '',
+      sizeName: c.sz?.name || 'Standard',
+      crust: getCrustName(c.cr),
+      crustPrice: c.crustExtra,
+      toppings: c.selectedToppings,
+      childItems: c.selectedChildren,
+      quantity: c.qty,
+      unitPrice: c.unitPrice,
+      unitMrp: c.unitMrp,
+      image: c.item.image
     });
     updateCartBadge();
     if (state.store?.deliverable) renderStoreAndMenu();
     closeModal('customizeModal');
-    toast(`Added ${qty}× ${item.name} to cart`, 'success');
+    toast(`Added ${c.qty}× ${c.item.name} to cart`, 'success');
   }
 
   function updateCartBadge() {
@@ -1430,9 +1712,14 @@
     renderCheckoutSavedAddresses();
 
     let sub = 0;
+    let mrpTotal = 0;
     if (isBulk) {
       sub = state.bulkDraftLegs.reduce(
-        (sum, leg) => sum + leg.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0),
+        (sum, leg) => sum + leg.items.reduce((s, i) => s + Number(i.unitPrice || 0) * i.quantity, 0),
+        0
+      );
+      mrpTotal = state.bulkDraftLegs.reduce(
+        (sum, leg) => sum + leg.items.reduce((s, i) => s + Math.max(Number(i.unitPrice || 0), Number(i.unitMrp || i.unitPrice || 0)) * i.quantity, 0),
         0
       );
       const sample = state.bulkDraftLegs[0].items[0];
@@ -1446,15 +1733,26 @@
           <p class="muted small mt-8">Your bundles will be tracked individually under Track once payment is confirmed.</p>
         </div>`;
     } else {
-      sub = state.cart.reduce((s, i) => s + i.unitPrice * i.quantity, 0);
+      sub = state.cart.reduce((s, i) => s + Number(i.unitPrice || 0) * i.quantity, 0);
+      mrpTotal = state.cart.reduce((s, i) => s + Math.max(Number(i.unitPrice || 0), Number(i.unitMrp || i.unitPrice || 0)) * i.quantity, 0);
       $('checkoutSlotsContainer').innerHTML = state.cart.length
         ? state.cart
-            .map(
-              (it, idx) => `
+            .map((it, idx) => {
+              const unitMrp = Math.max(Number(it.unitPrice || 0), Number(it.unitMrp || it.unitPrice || 0));
+              const lineSell = Number(it.unitPrice || 0) * it.quantity;
+              const lineMrp = unitMrp * it.quantity;
+              const topLine = (it.toppings || []).length
+                ? `<small class="muted" style="display:block">+ ${esc(it.toppings.map((t) => t.name).join(', '))}</small>`
+                : '';
+              const comboLine = (it.childItems || []).length
+                ? `<small class="muted" style="display:block">Combo: ${esc(it.childItems.map((ch) => ch.name).join(', '))}</small>`
+                : '';
+              return `
             <div class="slot-card cart-line-card">
               <div class="cart-line-info">
                 <strong>${esc(it.name)}</strong>
-                <small class="muted">${esc(it.sizeName)} · ${esc(it.crust)} (${inr(it.unitPrice)} ea)</small>
+                <small class="muted">${esc(it.sizeName)}${it.crust && it.crust !== 'Standard' ? ` · ${esc(it.crust)}` : ''} (${inr(it.unitPrice)} ea)</small>
+                ${topLine}${comboLine}
               </div>
               <div class="cart-line-right">
                 <div class="cart-line-stepper" aria-label="Change quantity">
@@ -1462,11 +1760,14 @@
                   <span>${it.quantity}</span>
                   <button data-cart-inc="${idx}" type="button" aria-label="Increase quantity">+</button>
                 </div>
-                <strong>${inr(it.unitPrice * it.quantity)}</strong>
+                <div class="price-block" style="align-items:flex-end">
+                  <strong>${inr(lineSell)}</strong>
+                  ${lineMrp > lineSell ? `<span class="mrp-strike">${inr(lineMrp)}</span>` : ''}
+                </div>
                 <button class="btn btn-ghost btn-sm" data-rm-cart="${idx}" type="button" aria-label="Remove item">&times;</button>
               </div>
-            </div>`
-            )
+            </div>`;
+            })
             .join('')
         : '<div class="slot-card"><p class="muted small">Your cart is empty. Add items from the Order tab.</p></div>';
 
@@ -1500,8 +1801,13 @@
       );
     }
 
+    const savings = Math.max(0, Math.round((mrpTotal - sub) * 100) / 100);
     const taxes = Math.round(sub * 0.05 * 100) / 100;
     const total = Math.round((sub + taxes) * 100) / 100;
+    if ($('billMrpRow')) $('billMrpRow').classList.toggle('hidden', savings <= 0);
+    if ($('billMrpTotal')) $('billMrpTotal').textContent = inr2(mrpTotal);
+    if ($('billSavingsRow')) $('billSavingsRow').classList.toggle('hidden', savings <= 0);
+    if ($('billSavings')) $('billSavings').textContent = `-${inr2(savings)}`;
     $('billSubtotal').textContent = inr2(sub);
     $('billTaxes').textContent = inr2(taxes);
     $('billTotal').textContent = inr2(total);
@@ -2865,6 +3171,18 @@
       $('vegOnlyBtn').classList.toggle('active', state.vegOnly);
       renderStoreAndMenu();
     });
+    $('discountedOnlyBtn')?.addEventListener('click', () => {
+      state.priceFilter = state.priceFilter === 'discounted' ? 'all' : 'discounted';
+      renderStoreAndMenu();
+    });
+    $('regularOnlyBtn')?.addEventListener('click', () => {
+      state.priceFilter = state.priceFilter === 'regular' ? 'all' : 'regular';
+      renderStoreAndMenu();
+    });
+    $('menuSortSelect')?.addEventListener('change', (e) => {
+      state.sortBy = e.target.value || 'default';
+      renderStoreAndMenu();
+    });
     $('menuSearchInput').addEventListener('input', (e) => {
       state.searchQuery = e.target.value;
       renderStoreAndMenu();
@@ -2873,6 +3191,16 @@
     $('custSizeSelect').addEventListener('change', updateCustomizerPrice);
     $('custCrustSelect').addEventListener('change', updateCustomizerPrice);
     $('custQtyInput').addEventListener('input', updateCustomizerPrice);
+    $('custQtyDec')?.addEventListener('click', () => {
+      const next = Math.max(1, Number($('custQtyInput').value || 1) - 1);
+      $('custQtyInput').value = String(next);
+      updateCustomizerPrice();
+    });
+    $('custQtyInc')?.addEventListener('click', () => {
+      const next = Math.min(20, Number($('custQtyInput').value || 1) + 1);
+      $('custQtyInput').value = String(next);
+      updateCustomizerPrice();
+    });
     $('custAddBtn').addEventListener('click', addCustomizedItemToCart);
 
     $('openCartBtn').addEventListener('click', () => {

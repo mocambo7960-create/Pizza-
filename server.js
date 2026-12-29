@@ -160,41 +160,88 @@ async function generateQrDataUrl(amount, note) {
 }
 
 function computeOrderTotals(rawItems, menuData) {
-  const menuMap = new Map((menuData?.items || []).map((i) => [i.skuId, i]));
+  const menuMap = new Map((menuData?.items || []).map((i) => [String(i.skuId), i]));
   const normalized = [];
   let subtotal = 0;
+  let subtotalMrp = 0;
 
   for (const line of rawItems) {
     const qty = Math.max(1, Math.min(20, Number(line.quantity || 1)));
-    const catalogItem = menuMap.get(line.skuId);
+    const catalogItem = menuMap.get(String(line.skuId));
     if (!catalogItem) {
       throw new Error(`Item "${line.name || line.skuId}" is not available in the live store menu.`);
     }
     const sizeObj = (catalogItem.sizes || []).find((s) => String(s.sizeId) === String(line.sizeId)) || catalogItem.sizes[0];
-    const crustObj = (catalogItem.crusts || []).find((c) => (typeof c === 'string' ? c : c.name) === line.crust) || catalogItem.crusts?.[0] || null;
+    const crustPool = Array.isArray(sizeObj?.crusts) && sizeObj.crusts.length ? sizeObj.crusts : catalogItem.crusts || [];
+    const crustObj = crustPool.find((c) => (typeof c === 'string' ? c : c.name) === line.crust) || crustPool[0] || null;
     const crustName = typeof crustObj === 'string' ? crustObj : crustObj?.name || '';
     const crustPrice = typeof crustObj === 'object' ? Number(crustObj?.price || 0) : 0;
-    const unitPrice = Math.round((Number(sizeObj.price) + crustPrice) * 100) / 100;
+
+    // Server-validated toppings (zero client-trusted prices)
+    const allowedToppings = new Map((catalogItem.toppings || []).map((t) => [String(t.skuId), t]));
+    const toppings = [];
+    let toppingsPrice = 0;
+    for (const rawTop of Array.isArray(line.toppings) ? line.toppings.slice(0, 12) : []) {
+      const catTop = allowedToppings.get(String(rawTop?.skuId || ''));
+      if (!catTop) continue;
+      const tQty = Math.max(1, Math.min(5, Number(rawTop?.quantity || 1)));
+      const tPrice = Number(catTop.price || 0);
+      toppingsPrice += tPrice * tQty;
+      toppings.push({ skuId: String(catTop.skuId), name: catTop.name, price: tPrice, quantity: tQty });
+    }
+
+    // Server-validated combo childItems
+    const groupMap = new Map((catalogItem.comboGroups || []).map((g) => [String(g.groupId), g]));
+    const childItems = [];
+    let comboExtraPrice = 0;
+    for (const rawCh of Array.isArray(line.childItems) ? line.childItems.slice(0, 16) : []) {
+      const grp = groupMap.get(String(rawCh?.groupId || ''));
+      if (!grp) continue;
+      const opt = (grp.options || []).find((o) => String(o.skuId) === String(rawCh?.skuId || ''));
+      if (!opt) continue;
+      const cQty = Math.max(1, Math.min(5, Number(rawCh?.quantity || 1)));
+      const cPrice = Number(opt.price || 0);
+      comboExtraPrice += cPrice * cQty;
+      childItems.push({ groupId: String(grp.groupId), skuId: String(opt.skuId), name: opt.name, quantity: cQty, price: cPrice });
+    }
+
+    const variantSkuId = String((typeof crustObj === 'object' && crustObj?.skuId) || sizeObj?.skuId || catalogItem.skuId);
+    const sizeMrp = Number(sizeObj?.mrp || sizeObj?.price || 0);
+    const extras = crustPrice + toppingsPrice + comboExtraPrice;
+    const unitPrice = Math.round((Number(sizeObj.price) + extras) * 100) / 100;
+    const unitMrp = Math.round((Math.max(sizeMrp, Number(sizeObj.price)) + extras) * 100) / 100;
     const lineTotal = Math.round(unitPrice * qty * 100) / 100;
+    const lineMrp = Math.round(unitMrp * qty * 100) / 100;
+    const lineSavings = Math.max(0, Math.round((lineMrp - lineTotal) * 100) / 100);
     subtotal += lineTotal;
+    subtotalMrp += lineMrp;
     normalized.push({
       skuId: catalogItem.skuId,
+      variantSkuId,
       name: catalogItem.name,
-      menuType: catalogItem.menuType,
+      menuType: catalogItem.menuType || 'MAIN',
       sizeId: sizeObj.sizeId,
       sizeName: sizeObj.name,
       crust: crustName,
+      crustPrice,
+      toppings,
+      childItems,
       quantity: qty,
       unitPrice,
+      unitMrp,
       lineTotal,
+      lineMrp,
+      lineSavings,
       image: catalogItem.image
     });
   }
 
   subtotal = Math.round(subtotal * 100) / 100;
+  subtotalMrp = Math.round(subtotalMrp * 100) / 100;
+  const totalSavings = Math.max(0, Math.round((subtotalMrp - subtotal) * 100) / 100);
   const taxes = Math.round(subtotal * 0.05 * 100) / 100;
   const payableTotal = Math.round((subtotal + taxes) * 100) / 100;
-  return { items: normalized, subtotal, taxes, payableTotal };
+  return { items: normalized, subtotal, subtotalMrp, totalSavings, taxes, payableTotal };
 }
 
 // ---------- Health & SSE ----------
@@ -733,12 +780,16 @@ app.post('/api/orders', requireAuth, async (req, res) => {
     const orderCode = `SDO-${Math.floor(10000 + Math.random() * 89999)}`;
     const builtLegs = [];
     let grandSubtotal = 0;
+    let grandMrp = 0;
+    let grandSavings = 0;
     let grandTaxes = 0;
     let grandTotal = 0;
 
     expandedLegs.forEach((rawLeg, i) => {
       const totals = computeOrderTotals(rawLeg.items || [], menuData);
       grandSubtotal += totals.subtotal;
+      grandMrp += totals.subtotalMrp;
+      grandSavings += totals.totalSavings;
       grandTaxes += totals.taxes;
       grandTotal += totals.payableTotal;
       builtLegs.push({
@@ -748,6 +799,8 @@ app.post('/api/orders', requireAuth, async (req, res) => {
         preferredCategory: ['fresh', 'used', 'old', 'any'].includes(rawLeg.preferredCategory) ? rawLeg.preferredCategory : 'any',
         items: totals.items,
         itemTotal: totals.subtotal,
+        itemMrpTotal: totals.subtotalMrp,
+        itemSavings: totals.totalSavings,
         taxes: totals.taxes,
         payableTotal: totals.payableTotal,
         status: paymentMethod === 'wallet' ? 'PAYMENT_CONFIRMED' : 'PENDING_PAYMENT',
@@ -772,6 +825,8 @@ app.post('/api/orders', requireAuth, async (req, res) => {
     });
 
     grandSubtotal = Math.round(grandSubtotal * 100) / 100;
+    grandMrp = Math.round(grandMrp * 100) / 100;
+    grandSavings = Math.round(grandSavings * 100) / 100;
     grandTaxes = Math.round(grandTaxes * 100) / 100;
     grandTotal = Math.round(grandTotal * 100) / 100;
 
@@ -819,6 +874,8 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       proofUrl: null,
       status: paymentStatus === 'confirmed' ? 'PAYMENT_CONFIRMED' : 'PENDING_PAYMENT',
       subtotal: grandSubtotal,
+      subtotalMrp: grandMrp,
+      totalSavings: grandSavings,
       taxes: grandTaxes,
       grandTotal,
       etaMinutes: menuData.store?.etaMinutes || null,

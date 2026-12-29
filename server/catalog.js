@@ -240,18 +240,168 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
 
   const NON_VEG_HINT_RE = /\b(non[-\s]*veg|chicken|pepperoni|keema|mutton|prawn|fish|salami|meat|egg|sausage|barbeque chicken|tikka chicken|bbq chicken)\b/i;
 
+  const firstPosNum = (...vals) => {
+    for (const v of vals) {
+      const n = toNum(v);
+      if (n > 0) return Math.round(n * 100) / 100;
+    }
+    return 0;
+  };
+
+  const resolvePricePair = (obj = {}, fallbackObj = null) => {
+    const selling = firstPosNum(
+      obj.finalPrice,
+      obj.offerPrice,
+      obj.discountedPrice,
+      obj.sellingPrice,
+      obj.price,
+      obj.displayPrice,
+      obj.netPrice,
+      obj.effectivePrice,
+      obj.comboPrice,
+      obj.pricing?.finalPrice,
+      obj.pricing?.offerPrice,
+      obj.pricing?.sellingPrice,
+      obj.pricing?.price,
+      obj.priceInfo?.offerPrice,
+      obj.priceInfo?.sellingPrice,
+      obj.priceInfo?.price,
+      obj.basePrice,
+      obj.minPrice,
+      obj.startingPrice,
+      obj.amount,
+      fallbackObj?.finalPrice,
+      fallbackObj?.offerPrice,
+      fallbackObj?.sellingPrice,
+      fallbackObj?.price,
+      fallbackObj?.basePrice
+    );
+    const explicitMrp = firstPosNum(
+      obj.mrp,
+      obj.originalPrice,
+      obj.listPrice,
+      obj.regularPrice,
+      obj.strikePrice,
+      obj.strikethroughPrice,
+      obj.actualPrice,
+      obj.pricing?.mrp,
+      obj.pricing?.originalPrice,
+      obj.pricing?.listPrice,
+      obj.priceInfo?.mrp,
+      obj.priceInfo?.originalPrice,
+      obj.basePrice,
+      fallbackObj?.mrp,
+      fallbackObj?.originalPrice,
+      fallbackObj?.listPrice
+    );
+    const mrp = explicitMrp > selling && selling > 0 ? explicitMrp : selling;
+    const hasDiscount = Boolean(selling > 0 && mrp > selling);
+    const discountAmount = hasDiscount ? Math.round((mrp - selling) * 100) / 100 : 0;
+    const discountPercent = hasDiscount ? Math.round(((mrp - selling) / mrp) * 100) : 0;
+    return { price: selling, mrp, hasDiscount, discountAmount, discountPercent };
+  };
+
+  const normalizeCrusts = (arr, rawObj = null) => {
+    const src = Array.isArray(arr) && arr.length ? arr : [];
+    if (src.length) {
+      return src
+        .map((c) => {
+          if (typeof c === 'string') return { name: c, price: 0, skuId: null };
+          const price = firstPosNum(c.price, c.surcharge, c.extraPrice, c.additionalPrice, c.finalPrice, 0);
+          return {
+            name: String(c.name || c.crustName || c.label || 'Standard').trim(),
+            price,
+            ...(c.skuId || c.sku_id ? { skuId: String(c.skuId || c.sku_id) } : {}),
+            ...(c.sizeId || c.size_id ? { sizeId: String(c.sizeId || c.size_id) } : {})
+          };
+        })
+        .filter((c) => c.name);
+    }
+    if (rawObj && (rawObj.defaultCrust || rawObj.crustName)) {
+      return [{ name: String(rawObj.defaultCrust?.name || rawObj.defaultCrust || rawObj.crustName).trim(), price: 0 }];
+    }
+    return [];
+  };
+
+  const normalizeToppings = (rawObj = {}) => {
+    const src =
+      (Array.isArray(rawObj.toppings) && rawObj.toppings.length && rawObj.toppings) ||
+      (Array.isArray(rawObj.extraToppings) && rawObj.extraToppings.length && rawObj.extraToppings) ||
+      (Array.isArray(rawObj.toppingOptions) && rawObj.toppingOptions.length && rawObj.toppingOptions) ||
+      (Array.isArray(rawObj.addons) && rawObj.addons.length && rawObj.addons) ||
+      (Array.isArray(rawObj.addOns) && rawObj.addOns.length && rawObj.addOns) ||
+      [];
+    const seenTop = new Set();
+    const out = [];
+    for (const t of src) {
+      if (!t || typeof t !== 'object') continue;
+      const tid = String(t.skuId || t.sku_id || t.toppingId || t.id || t.code || '').trim();
+      const tName = String(t.name || t.toppingName || t.title || t.label || tid).trim();
+      if (!tid || !tName || seenTop.has(tid)) continue;
+      seenTop.add(tid);
+      const pair = resolvePricePair(t);
+      const isVeg =
+        typeof t.isVeg === 'boolean'
+          ? t.isVeg
+          : typeof t.veg === 'boolean'
+          ? t.veg
+          : !NON_VEG_HINT_RE.test(`${t.type || ''} ${t.foodType || ''} ${tName}`);
+      out.push({
+        skuId: tid,
+        name: tName,
+        price: pair.price,
+        mrp: pair.mrp,
+        isVeg,
+        group: String(t.group || t.category || (isVeg ? 'Veg Toppings' : 'Non-Veg Toppings'))
+      });
+    }
+    return out;
+  };
+
+  const normalizeComboGroups = (rawObj = {}) => {
+    const src =
+      (Array.isArray(rawObj.comboGroups) && rawObj.comboGroups.length && rawObj.comboGroups) ||
+      (Array.isArray(rawObj.groups) && rawObj.groups.length && rawObj.groups) ||
+      (Array.isArray(rawObj.childGroups) && rawObj.childGroups.length && rawObj.childGroups) ||
+      [];
+    const out = [];
+    for (const g of src) {
+      if (!g || typeof g !== 'object') continue;
+      const gid = String(g.groupId || g.group_id || g.id || g.code || g.name || '').trim();
+      const rawOpts = Array.isArray(g.items) ? g.items : Array.isArray(g.products) ? g.products : Array.isArray(g.options) ? g.options : [];
+      if (!gid || !rawOpts.length) continue;
+      const options = rawOpts
+        .map((o) => {
+          if (!o || typeof o !== 'object') return null;
+          const oid = String(o.skuId || o.sku_id || o.productId || o.id || '').trim();
+          const oname = String(o.name || o.title || o.productName || oid).trim();
+          if (!oid || !oname) return null;
+          return {
+            skuId: oid,
+            name: oname,
+            price: firstPosNum(o.extraPrice, o.priceDelta, o.surcharge, o.price, 0),
+            isVeg: typeof o.isVeg === 'boolean' ? o.isVeg : !NON_VEG_HINT_RE.test(oname),
+            image: proxyImage(o.image || o.imageUrl || '')
+          };
+        })
+        .filter(Boolean);
+      if (!options.length) continue;
+      out.push({
+        groupId: gid,
+        name: String(g.name || g.title || g.label || gid).trim(),
+        minSelect: Math.max(0, Number(g.minSelect ?? g.min ?? 1) || 1),
+        maxSelect: Math.max(1, Number(g.maxSelect ?? g.max ?? 1) || 1),
+        options
+      });
+    }
+    return out;
+  };
+
   const pushEntry = (raw, menuTypeDefault = 'MAIN', categoryDefault = 'Menu') => {
     if (!raw || typeof raw !== 'object') return;
     // Recursively unwrap category/subCategory container nodes that hold nested product arrays
-    const hasOwnPrice = Boolean(
-      toNum(
-        raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ??
-        raw.mrp ?? raw.minPrice ?? raw.startingPrice ?? raw.comboPrice ?? raw.discountedPrice ??
-        raw.displayPrice ?? raw.netPrice ?? raw.effectivePrice ??
-        raw.pricing?.price ?? raw.pricing?.finalPrice ?? raw.pricing?.sellingPrice ??
-        raw.priceInfo?.price ?? raw.amount ?? 0
-      ) > 0
-    );
+    const rawPricePair = resolvePricePair(raw);
+    const hasOwnPrice = rawPricePair.price > 0;
     if (!hasOwnPrice) {
       for (const childKey of ['products', 'curatedProducts', 'productsList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
         if (Array.isArray(raw[childKey]) && raw[childKey].length) {
@@ -277,27 +427,42 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       ? raw.options
       : [];
     const sizes = rawSizes
-      .map((s, idx) => ({
-        sizeId: s.sizeId ?? s.size_id ?? s.id ?? idx + 1,
-        ...(s.skuId || s.sku_id ? { skuId: String(s.skuId || s.sku_id) } : {}),
-        name: String(s.name || s.sizeName || s.label || `Option ${idx + 1}`),
-        price: toNum(s.price ?? s.sellingPrice ?? s.finalPrice ?? s.offerPrice ?? s.discountedPrice ?? s.mrp ?? s.amount ?? raw.price ?? 0),
-        crusts: Array.isArray(s.crusts) ? s.crusts : null
-      }))
-      .filter((s) => s.price > 0);
+      .map((s, idx) => {
+        const sp = resolvePricePair(s, raw);
+        if (sp.price <= 0) return null;
+        const sizeLabel = String(s.name || s.sizeName || s.label || s.crustName || `Option ${idx + 1}`).trim();
+        const sizeCrusts = normalizeCrusts(s.crusts || s.crustOptions, s);
+        return {
+          sizeId: s.sizeId ?? s.size_id ?? s.id ?? idx + 1,
+          ...(s.skuId || s.sku_id ? { skuId: String(s.skuId || s.sku_id) } : {}),
+          name: sizeLabel,
+          ...(s.crustName ? { crustName: String(s.crustName) } : {}),
+          price: sp.price,
+          mrp: sp.mrp,
+          hasDiscount: sp.hasDiscount,
+          discountAmount: sp.discountAmount,
+          discountPercent: sp.discountPercent,
+          crusts: sizeCrusts.length ? sizeCrusts : null
+        };
+      })
+      .filter(Boolean);
 
-    const fallbackPrice = toNum(
-      raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ??
-      raw.mrp ?? raw.minPrice ?? raw.startingPrice ?? raw.comboPrice ?? raw.discountedPrice ??
-      raw.displayPrice ?? raw.netPrice ?? raw.effectivePrice ??
-      raw.pricing?.price ?? raw.pricing?.finalPrice ?? raw.pricing?.sellingPrice ??
-      raw.priceInfo?.price ?? raw.amount ?? 0
-    );
     const defaultSizeLabel = String(raw.sizeName || raw.size || raw.defaultSize?.name || raw.defaultSize || 'Standard').trim() || 'Standard';
     const finalSizes = sizes.length
       ? sizes
-      : fallbackPrice > 0
-      ? [{ sizeId: Number(raw.sizeId || raw.size_id || raw.defaultSize?.id || 2), name: defaultSizeLabel, price: fallbackPrice, crusts: null }]
+      : rawPricePair.price > 0
+      ? [
+          {
+            sizeId: Number(raw.sizeId || raw.size_id || raw.defaultSize?.id || 2),
+            name: defaultSizeLabel,
+            price: rawPricePair.price,
+            mrp: rawPricePair.mrp,
+            hasDiscount: rawPricePair.hasDiscount,
+            discountAmount: rawPricePair.discountAmount,
+            discountPercent: rawPricePair.discountPercent,
+            crusts: null
+          }
+        ]
       : [];
 
     // Do NOT count curated/numeric category navigation cards as "unavailable items"
@@ -374,16 +539,18 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
         ? false
         : true;
 
-    const rawCrusts = Array.isArray(raw.crusts) && raw.crusts.length
-      ? raw.crusts
-      : Array.isArray(raw.crustOptions) && raw.crustOptions.length
-      ? raw.crustOptions
-      : [];
-    const crusts = rawCrusts.length
-      ? rawCrusts.map((c) => (typeof c === 'string' ? { name: c, price: 0 } : { name: String(c.name || c.crustName || c.label), price: toNum(c.price || c.surcharge || 0) }))
-      : raw.defaultCrust || raw.crustName
-      ? [{ name: String(raw.defaultCrust?.name || raw.defaultCrust || raw.crustName), price: 0 }]
-      : [];
+    const crusts = normalizeCrusts(raw.crusts || raw.crustOptions, raw);
+    const toppings = normalizeToppings(raw);
+    const comboGroups = normalizeComboGroups(raw);
+
+    // Pick lowest-priced size for card display price + matching MRP (never mismatch MRP from a larger size!)
+    const lowestSize = [...finalSizes].sort((a, b) => a.price - b.price)[0];
+    const basePrice = lowestSize.price;
+    const baseMrp = lowestSize.mrp >= basePrice ? lowestSize.mrp : basePrice;
+    const hasDiscount = Boolean(baseMrp > basePrice || finalSizes.some((s) => s.hasDiscount));
+    const discountAmount = baseMrp > basePrice ? Math.round((baseMrp - basePrice) * 100) / 100 : 0;
+    const discountPercent = baseMrp > basePrice ? Math.round(((baseMrp - basePrice) / baseMrp) * 100) : 0;
+    const maxDiscountPercent = Math.max(discountPercent, ...finalSizes.map((s) => s.discountPercent || 0));
 
     items.push({
       skuId,
@@ -395,9 +562,18 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       description: String(raw.description || raw.shortDescription || raw.shortDesc || raw.desc || '').slice(0, 260),
       image: proxyImage(rawImg),
       rawImageUrl: rawImg || null,
-      basePrice: Math.min(...finalSizes.map((s) => s.price)),
+      basePrice,
+      baseMrp,
+      mrp: baseMrp,
+      hasDiscount,
+      isDiscounted: hasDiscount,
+      discountAmount,
+      discountPercent,
+      maxDiscountPercent,
       sizes: finalSizes,
       crusts,
+      toppings,
+      comboGroups,
       available: true,
       storeId: store?.storeId || '',
       source: 'live_mcp'
@@ -437,6 +613,8 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     return i === -1 ? 999 : i;
   };
   const categories = [...new Set(items.map((i) => i.category))].sort((a, b) => orderIdx(a) - orderIdx(b) || a.localeCompare(b));
+  const discountedCount = items.filter((i) => i.hasDiscount).length;
+  const nonDiscountedCount = items.length - discountedCount;
   return {
     source: 'live_mcp',
     store,
@@ -445,6 +623,8 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     items,
     removedUnavailable,
     categories,
-    notice: `Synced ${items.length} live available items (${removedUnavailable.length} unavailable removed) from Domino's India MCP.`
+    discountedCount,
+    nonDiscountedCount,
+    notice: `Synced ${items.length} live available items (${discountedCount} discounted, ${nonDiscountedCount} regular, ${removedUnavailable.length} unavailable removed) from Domino's India MCP.`
   };
 }
