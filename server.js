@@ -412,11 +412,53 @@ app.get('/api/menu', async (req, res) => {
 });
 
 // ---------- User Profile ----------
+function normalizeSavedAddressInput(raw = {}) {
+  return {
+    label: String(raw.label || raw.addressType || 'Home').trim().slice(0, 40),
+    houseNo: String(raw.houseNo || '').trim().slice(0, 120),
+    floorTower: String(raw.floorTower || '').trim().slice(0, 80),
+    street: String(raw.street || '').trim().slice(0, 140),
+    landmark: String(raw.landmark || '').trim().slice(0, 140),
+    city: String(raw.city || '').trim().slice(0, 80),
+    pincode: String(raw.pincode || '').trim().slice(0, 12),
+    addressType: ['Home', 'Work', 'Hostel', 'Other'].includes(raw.addressType) ? raw.addressType : 'Home',
+    instructions: String(raw.instructions || '').trim().slice(0, 200),
+    forSomeoneElse: Boolean(raw.forSomeoneElse),
+    receiverName: String(raw.receiverName || '').trim().slice(0, 80),
+    receiverPhone: String(raw.receiverPhone || '').trim().slice(0, 20),
+    lat: Number.isFinite(Number(raw.lat)) && raw.lat !== null && raw.lat !== '' ? Number(raw.lat) : null,
+    lng: Number.isFinite(Number(raw.lng)) && raw.lng !== null && raw.lng !== '' ? Number(raw.lng) : null
+  };
+}
+
+function ensureUserAddresses(user) {
+  if (!Array.isArray(user.addresses)) user.addresses = [];
+  if (!user.addresses.length && user.savedAddress && (user.savedAddress.houseNo || user.savedAddress.landmark)) {
+    user.addresses.push({
+      id: uid('addr'),
+      ...normalizeSavedAddressInput({
+        ...user.savedAddress,
+        receiverName: user.savedReceiver?.name || user.name || '',
+        receiverPhone: user.savedReceiver?.phone || ''
+      }),
+      isDefault: true,
+      createdAt: new Date().toISOString()
+    });
+  }
+  if (user.addresses.length && !user.addresses.some((a) => a.isDefault)) {
+    user.addresses[0].isDefault = true;
+  }
+  return user.addresses;
+}
+
 app.get('/api/profile', requireAuth, (req, res) => {
+  const addresses = ensureUserAddresses(req.user);
+  const def = addresses.find((a) => a.isDefault) || addresses[0] || req.user.savedAddress || null;
   res.json({
     user: { ...req.user, isAdmin: isUserAdmin(req.user) },
-    savedAddress: req.user.savedAddress || null,
-    savedReceiver: req.user.savedReceiver || null
+    savedAddress: def,
+    savedReceiver: req.user.savedReceiver || null,
+    addresses
   });
 });
 
@@ -424,16 +466,7 @@ app.put('/api/profile', requireAuth, (req, res) => {
   const { name, savedAddress, savedReceiver } = req.body || {};
   if (name) req.user.name = String(name).trim().slice(0, 80);
   if (savedAddress && typeof savedAddress === 'object') {
-    req.user.savedAddress = {
-      houseNo: String(savedAddress.houseNo || '').trim().slice(0, 120),
-      floorTower: String(savedAddress.floorTower || '').trim().slice(0, 80),
-      street: String(savedAddress.street || '').trim().slice(0, 140),
-      landmark: String(savedAddress.landmark || '').trim().slice(0, 140),
-      city: String(savedAddress.city || '').trim().slice(0, 80),
-      pincode: String(savedAddress.pincode || '').trim().slice(0, 12),
-      addressType: String(savedAddress.addressType || 'Home').slice(0, 24),
-      instructions: String(savedAddress.instructions || '').trim().slice(0, 200)
-    };
+    req.user.savedAddress = normalizeSavedAddressInput(savedAddress);
   }
   if (savedReceiver && typeof savedReceiver === 'object') {
     req.user.savedReceiver = {
@@ -442,7 +475,59 @@ app.put('/api/profile', requireAuth, (req, res) => {
     };
   }
   store.save();
-  res.json({ ok: true, user: { ...req.user, isAdmin: isUserAdmin(req.user) } });
+  res.json({ ok: true, user: { ...req.user, isAdmin: isUserAdmin(req.user) }, addresses: ensureUserAddresses(req.user) });
+});
+
+app.post('/api/profile/addresses', requireAuth, (req, res) => {
+  const addresses = ensureUserAddresses(req.user);
+  const norm = normalizeSavedAddressInput(req.body || {});
+  if (!norm.houseNo) return res.status(400).json({ error: 'Flat / House No is required.' });
+  if (!norm.landmark) return res.status(400).json({ error: 'Landmark is required.' });
+  if (!norm.city) return res.status(400).json({ error: 'City is required.' });
+  if (!/^\d{6}$/.test(norm.pincode)) return res.status(400).json({ error: 'Enter a valid 6-digit Indian pincode.' });
+  const makeDefault = Boolean(req.body?.isDefault) || addresses.length === 0;
+  if (makeDefault) addresses.forEach((a) => { a.isDefault = false; });
+  const addr = { id: uid('addr'), ...norm, isDefault: makeDefault, createdAt: new Date().toISOString() };
+  addresses.unshift(addr);
+  if (makeDefault) {
+    req.user.savedAddress = norm;
+    if (norm.receiverName || norm.receiverPhone) {
+      req.user.savedReceiver = { name: norm.receiverName || req.user.name, phone: norm.receiverPhone };
+    }
+  }
+  store.save();
+  res.json({ ok: true, address: addr, addresses });
+});
+
+app.put('/api/profile/addresses/:addrId', requireAuth, (req, res) => {
+  const addresses = ensureUserAddresses(req.user);
+  const idx = addresses.findIndex((a) => a.id === req.params.addrId);
+  if (idx === -1) return res.status(404).json({ error: 'Address not found.' });
+  const existing = addresses[idx];
+  const merged = normalizeSavedAddressInput({ ...existing, ...(req.body || {}) });
+  if (!merged.houseNo) return res.status(400).json({ error: 'Flat / House No is required.' });
+  if (!merged.landmark) return res.status(400).json({ error: 'Landmark is required.' });
+  if (!merged.city) return res.status(400).json({ error: 'City is required.' });
+  if (!/^\d{6}$/.test(merged.pincode)) return res.status(400).json({ error: 'Enter a valid 6-digit Indian pincode.' });
+  const isDefault = req.body?.isDefault !== undefined ? Boolean(req.body.isDefault) : existing.isDefault;
+  if (isDefault) addresses.forEach((a) => { a.isDefault = false; });
+  addresses[idx] = { ...existing, ...merged, isDefault, updatedAt: new Date().toISOString() };
+  if (!addresses.some((a) => a.isDefault)) addresses[0].isDefault = true;
+  const def = addresses.find((a) => a.isDefault);
+  if (def) req.user.savedAddress = def;
+  store.save();
+  res.json({ ok: true, address: addresses[idx], addresses });
+});
+
+app.delete('/api/profile/addresses/:addrId', requireAuth, (req, res) => {
+  const addresses = ensureUserAddresses(req.user);
+  const next = addresses.filter((a) => a.id !== req.params.addrId);
+  if (next.length === addresses.length) return res.status(404).json({ error: 'Address not found.' });
+  if (next.length && !next.some((a) => a.isDefault)) next[0].isDefault = true;
+  req.user.addresses = next;
+  req.user.savedAddress = next.find((a) => a.isDefault) || null;
+  store.save();
+  res.json({ ok: true, addresses: next });
 });
 
 // ---------- Wallet & Direct UPI QR ----------
@@ -1347,9 +1432,16 @@ app.post('/api/admin/connections/run-tool', requireAdmin, async (req, res) => {
   if (!toolName) return res.status(400).json({ error: 'toolName required.' });
   const account = accountId ? store.state.accounts.find((a) => a.id === accountId) : null;
   try {
-    res.json(await callDominosTool(toolName, args || {}, account, { userId: 'admin_bypass' }));
+    const resp = await callDominosTool(toolName, args || {}, account, { userId: 'admin_bypass' });
+    res.json({ ...resp, toolSchemaInfo: getToolDebugInfo(toolName) });
   } catch (err) {
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'TOOL_ERROR' });
+    res.status(err.status || 502).json({
+      error: err.message,
+      code: err.code || 'TOOL_ERROR',
+      argsSent: err.argsSent || null,
+      toolSchemaInfo: err.toolSchemaInfo || getToolDebugInfo(toolName),
+      data: err.data || null
+    });
   }
 });
 

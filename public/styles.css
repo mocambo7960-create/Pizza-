@@ -451,12 +451,69 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-w
 .toast.error { background: var(--red); }
 .toast.success { background: var(--emerald); }
 
+/* ---------- Profile Identity & My Addresses Book ---------- */
+.prof-identity-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; background: linear-gradient(135deg, #ffffff 0%, #f8fbff 100%); border-color: #dbeafe; }
+.prof-head { min-width: 0; }
+.prof-head > div { min-width: 0; }
+.prof-avatar { flex-shrink: 0; }
+.prof-name-form { justify-content: flex-end; flex-wrap: wrap; min-width: 0; gap: 8px; }
+.prof-name-form input { width: auto; flex: 1 1 170px; max-width: 220px; min-width: 140px; }
+.addr-list { display: flex; flex-direction: column; gap: 10px; }
+.addr-empty { padding: 18px 14px; text-align: center; background: var(--soft); border: 1px dashed var(--line); border-radius: 12px; }
+.addr-card { border: 1px solid var(--line); border-radius: 13px; padding: 13px 14px; background: #fff; display: flex; flex-direction: column; gap: 6px; transition: border-color .16s var(--ease), box-shadow .16s var(--ease); }
+.addr-card:hover { border-color: #cbd5e1; box-shadow: var(--sh-1); }
+.addr-card.default { border-color: var(--cobalt); background: linear-gradient(180deg, #f5f9ff 0%, #ffffff 100%); box-shadow: 0 0 0 2px rgba(0, 87, 168, 0.08); }
+.addr-card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.addr-card-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13.5px; color: var(--ink); }
+.addr-card-body { font-size: 12.5px; color: var(--ink-2); line-height: 1.45; }
+.addr-card-rec { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.addr-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-top: 6px; border-top: 1px solid #f1eee8; margin-top: 2px; }
+.addr-editor { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 13px; padding: 14px; animation: riseIn .18s var(--ease); }
+
+/* ---------- Checkout Saved Address Picker & Inline Steppers ---------- */
+.saved-addr-wrap { background: #f8fbff; border: 1px solid #dbeafe; border-radius: 11px; padding: 10px 11px; }
+.saved-addr-picker { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.saved-addr-chip { border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 8px 11px; text-align: left; cursor: pointer; min-width: 175px; max-width: 240px; flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; transition: all .15s var(--ease); }
+.saved-addr-chip:hover { border-color: var(--cobalt); }
+.saved-addr-chip.active { border-color: var(--cobalt); background: #eef5fc; box-shadow: 0 0 0 2px rgba(0, 87, 168, 0.14); }
+.saved-addr-chip strong { font-size: 12px; color: var(--ink); display: flex; align-items: center; gap: 5px; }
+.saved-addr-chip span { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cart-line-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.cart-line-info { min-width: 0; flex: 1; }
+.cart-line-info strong { display: block; font-size: 13px; color: var(--ink); }
+.cart-line-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.cart-line-stepper { display: inline-flex; align-items: center; border: 1.5px solid var(--red); background: #fff; border-radius: 8px; overflow: hidden; height: 28px; }
+.cart-line-stepper button { border: 0; background: transparent; color: var(--red); font-weight: 900; font-size: 14px; width: 25px; height: 100%; cursor: pointer; display: grid; place-items: center; transition: background .12s; }
+.cart-line-stepper button:hover { background: #fee2e2; }
+.cart-line-stepper span { min-width: 20px; text-align: center; font-weight: 800; font-size: 12px; color: var(--ink); font-variant-numeric: tabular-nums; }
+
+/* ---------- Web REST Adapters & MCP Tools Lab ---------- */
+.adapter-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.adapter-card { background: #faf8f4; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.adapter-card-hd { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink); }
+.adapter-method { font-family: var(--mono); font-size: 9.5px; font-weight: 800; letter-spacing: 0.04em; padding: 2px 6px; border-radius: 5px; background: #e6f0fc; color: var(--cobalt); }
+.adapter-method.post { background: #d1fae5; color: #065f46; }
+.mcp-cat-scroll { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }
+.mcp-cat-scroll::-webkit-scrollbar { display: none; }
+.mcp-cat-chip { border: 1px solid var(--line); background: #fff; color: var(--ink-2); padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: all .14s var(--ease); }
+.mcp-cat-chip:hover { border-color: var(--cobalt); color: var(--cobalt); }
+.mcp-cat-chip.active { background: var(--cobalt); border-color: var(--cobalt); color: #fff; }
+.mcp-meta-banner { background: #f8fbff; border: 1px solid #bfdbfe; border-radius: 11px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.mcp-meta-banner.destructive { background: #fef2f2; border-color: #fecaca; }
+.mcp-meta-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-meta-desc { font-size: 12px; color: var(--ink-2); line-height: 1.45; }
+.mcp-meta-req { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.mcp-toolbar { margin-top: 2px; }
+.acc-meta-line { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 3px; font-size: 10.5px; color: var(--muted); }
+.acc-meta-pill { background: var(--soft); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font-family: var(--mono); font-size: 10px; color: var(--ink-2); white-space: nowrap; }
+
 /* ---------- Responsive ---------- */
 @media (max-width: 1040px) {
   .desk-nav { display: none; }
   .mob-nav { display: flex; }
   .floating-cart { bottom: calc(70px + env(safe-area-inset-bottom, 0px)); }
-  .hero, .trust-strip, .two-pane-wallet, .two-col-eq, .support-layout, .admin-shell, .checkout-split, .setup-steps, .otp-form, .speed-duo { grid-template-columns: 1fr; }
+  .hero, .trust-strip, .two-pane-wallet, .two-col-eq, .support-layout, .admin-shell, .checkout-split, .setup-steps, .otp-form, .speed-duo, .prof-identity-card { grid-template-columns: 1fr; }
+  .prof-name-form { justify-content: flex-start; }
   .admin-side { position: static; }
   .aside-nav { flex-direction: row; overflow-x: auto; scrollbar-width: none; }
   .aside-nav::-webkit-scrollbar { display: none; }
@@ -492,4 +549,9 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-w
   .otp-boxes { justify-content: space-between; gap: 6px; }
   .otp-boxes .otp-box { flex: 1; width: 0 !important; min-width: 0; max-width: 48px; }
   .tbl-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .prof-name-form { flex-direction: column; align-items: stretch; width: 100%; min-width: 0; }
+  .prof-name-form input { width: 100% !important; max-width: none !important; min-width: 0; flex: 0 0 auto; }
+  .prof-name-form button { width: 100%; }
+  .cart-line-card { flex-direction: column; align-items: flex-start; }
+  .cart-line-right { width: 100%; justify-content: space-between; }
 }

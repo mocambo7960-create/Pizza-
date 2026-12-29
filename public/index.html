@@ -318,41 +318,90 @@
       <div class="orders-list" id="userOrdersList"></div>
     </section>
 
-    <!-- ==================== VIEW: PROFILE & BULK ORDER ==================== -->
+    <!-- ==================== VIEW: PROFILE, MY ADDRESSES & BULK ORDER ==================== -->
     <section class="view" id="viewProfile">
       <div class="view-head">
         <div>
-          <h2>My Profile</h2>
-          <p class="muted">Save your delivery address, receiver contact, or place an optional bulk party order.</p>
+          <h2>My Profile &amp; Addresses</h2>
+          <p class="muted">Manage your saved delivery addresses, receiver contacts, or place an optional bulk party order.</p>
         </div>
+        <button class="btn btn-primary btn-sm" id="addAddressToggleBtn" type="button">+ Add Address</button>
+      </div>
+
+      <!-- Compact Identity Card -->
+      <div class="surface prof-identity-card mb-16">
+        <div class="prof-head">
+          <span class="prof-avatar" id="profileAvatar">S</span>
+          <div>
+            <h3 id="profileDisplayName">Your Account</h3>
+            <small class="muted" id="profileEmailLabel">Sign in with Google to save addresses and receiver details.</small>
+          </div>
+        </div>
+        <form id="profileNameForm" class="inline-row prof-name-form">
+          <input id="profName" type="text" placeholder="Your full name" style="max-width:220px" />
+          <input id="profPhone" type="tel" placeholder="Default 10-digit phone" style="max-width:190px" />
+          <button class="btn btn-outline btn-sm" type="submit">Save Profile</button>
+        </form>
       </div>
 
       <div class="two-col-eq">
+        <!-- Left: My Addresses Book -->
         <div class="surface">
-          <div class="prof-head">
-            <span class="prof-avatar" id="profileAvatar">S</span>
+          <div class="row-between">
             <div>
-              <h3 id="profileDisplayName">Your Account</h3>
-              <small class="muted" id="profileEmailLabel">Sign in with Google to save details.</small>
+              <h3>My Addresses</h3>
+              <small class="muted">Click any saved address during checkout to fill all Domino's delivery fields instantly.</small>
             </div>
+            <span class="pill-tag" id="addressCountPill">0 saved</span>
           </div>
-          <form id="profileForm" class="stack-form mt-16">
-            <label>Full Name<input id="profName" type="text" placeholder="Your name" /></label>
+
+          <div class="addr-list mt-12" id="profileAddressesList">
+            <div class="addr-empty muted small">Sign in with Google to view and save your delivery addresses.</div>
+          </div>
+
+          <form id="addressEditorForm" class="stack-form addr-editor hidden mt-16">
+            <div class="row-between">
+              <strong id="addrEditorTitle">Add New Address</strong>
+              <div class="btn-row">
+                <button class="btn btn-cobalt btn-sm" id="addrFillGpsBtn" type="button">Fill from Current GPS</button>
+                <button class="btn btn-ghost btn-sm" id="addrCancelEditBtn" type="button">Cancel</button>
+              </div>
+            </div>
+            <input type="hidden" id="editAddrId" />
             <div class="two-col-gap">
-              <label>Flat / House No<input id="profHouse" type="text" placeholder="e.g. 12B" /></label>
+              <label>Label<input id="profAddrLabel" type="text" placeholder="e.g. Home, Office, Hostel" /></label>
+              <label>Address Type
+                <select id="profAddrType">
+                  <option value="Home">Home</option>
+                  <option value="Work">Work</option>
+                  <option value="Hostel">Hostel</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+            </div>
+            <div class="two-col-gap">
+              <label>Flat / House No *<input id="profHouse" type="text" placeholder="e.g. 12B" required /></label>
               <label>Floor / Tower<input id="profFloor" type="text" placeholder="e.g. 3rd Floor" /></label>
             </div>
             <label>Area / Street<input id="profStreet" type="text" placeholder="Street or locality" /></label>
-            <label>Landmark<input id="profLandmark" type="text" placeholder="Nearby landmark" /></label>
+            <label>Landmark *<input id="profLandmark" type="text" placeholder="Nearby landmark" required /></label>
             <div class="two-col-gap">
-              <label>City<input id="profCity" type="text" placeholder="City" /></label>
-              <label>Pincode<input id="profPincode" type="text" placeholder="6-digit pincode" /></label>
+              <label>City *<input id="profCity" type="text" placeholder="City" required /></label>
+              <label>Pincode (6 digits) *<input id="profPincode" type="text" maxlength="6" placeholder="160012" required /></label>
             </div>
-            <label>Receiver Phone<input id="profPhone" type="text" placeholder="10-digit mobile number" /></label>
-            <button class="btn btn-primary" type="submit">Save Profile &amp; Address</button>
+            <label>Delivery Notes<input id="profInstructions" type="text" placeholder="Ring bell, leave at gate, etc." /></label>
+            <hr class="sep" style="margin:6px 0" />
+            <label class="check-line"><input id="profForSomeoneElse" type="checkbox" /> This address is for someone else</label>
+            <div class="two-col-gap">
+              <label>Receiver Name<input id="profRecName" type="text" placeholder="Receiver full name" /></label>
+              <label>Receiver Mobile<input id="profRecPhone" type="tel" placeholder="10-digit mobile" /></label>
+            </div>
+            <label class="check-line"><input id="profAddrDefault" type="checkbox" checked /> Set as default delivery address</label>
+            <button class="btn btn-primary" id="saveAddressBtn" type="submit">Save Address</button>
           </form>
         </div>
 
+        <!-- Right: Bulk Order Option -->
         <div class="surface">
           <div class="row-between">
             <div>
@@ -374,7 +423,7 @@
                 <input id="bulkQtyInput" type="number" min="2" max="25" value="10" />
               </label>
             </div>
-            <div class="estimate-panel" id="bulkEstimateBox">Select your delivery location on the Order tab to load live bulk pricing.</div>
+            <div class="estimate-panel" id="bulkEstimateBox">Detect your current location on the Order tab to load live bulk pricing.</div>
             <button class="btn btn-cobalt" id="openBulkCheckoutBtn" type="button">Proceed to Bulk Checkout</button>
           </div>
         </div>
@@ -650,11 +699,29 @@
                     <label>Support msgs/min<input id="cfgSupMsgs" type="number" /></label>
                   </div>
                   <hr class="sep" />
-                  <h4>Web REST Adapters</h4>
-                  <label>Gift Card Balance URL<input id="cfgGcBalUrl" type="text" /></label>
-                  <label>Gift Card Apply URL<input id="cfgGcApplyUrl" type="text" placeholder="Paste endpoint from sanitized HAR" /></label>
-                  <label>Web Logout URL<input id="cfgLogoutUrl" type="text" placeholder="Optional logout endpoint" /></label>
-                  <div class="btn-row">
+                  <div class="row-between">
+                    <h4>Web REST Adapters</h4>
+                    <span class="pill-tag">Optional HAR</span>
+                  </div>
+                  <p class="muted small">Attach Domino's web REST endpoints for actions outside the MCP schema. Leave blank to keep MCP-only mode.</p>
+                  <div class="adapter-grid mt-8">
+                    <div class="adapter-card">
+                      <div class="adapter-card-hd"><span class="adapter-method get">POST/GET</span><strong>Gift Card Balance</strong></div>
+                      <input id="cfgGcBalUrl" type="text" placeholder="https://pizzaonline.dominos.co.in/..." />
+                      <small class="muted">Checks voucher balance before checkout</small>
+                    </div>
+                    <div class="adapter-card">
+                      <div class="adapter-card-hd"><span class="adapter-method post">POST</span><strong>Gift Card Apply</strong></div>
+                      <input id="cfgGcApplyUrl" type="text" placeholder="Paste endpoint from sanitized HAR" />
+                      <small class="muted">Applies vault voucher to active cart</small>
+                    </div>
+                    <div class="adapter-card">
+                      <div class="adapter-card-hd"><span class="adapter-method post">POST</span><strong>Web Logout</strong></div>
+                      <input id="cfgLogoutUrl" type="text" placeholder="Optional logout endpoint" />
+                      <small class="muted">Invalidates upstream token on Logout</small>
+                    </div>
+                  </div>
+                  <div class="btn-row mt-8">
                     <button class="btn btn-primary" type="submit">Save Settings</button>
                     <button class="btn btn-cobalt" id="probeMcpBtn" type="button">Test Live MCP</button>
                   </div>
@@ -665,17 +732,37 @@
               <div class="stack-col">
                 <div class="surface">
                   <div class="row-between">
-                    <h3>Official 16 Domino's MCP Tools</h3>
+                    <div>
+                      <h3 id="mcpCardTitle">Live Domino's MCP Tools (Auto-Synced)</h3>
+                      <small class="muted">Schemas sync directly from Domino's <code>tools/list</code> including nested <code>request</code> DTO wrappers.</small>
+                    </div>
                     <span class="pill-tag" id="liveSchemaPill">Static spec</span>
                   </div>
                   <div class="stack-form mt-12">
+                    <div class="mcp-cat-scroll" id="mcpCatFilters" role="tablist" aria-label="Filter MCP tools by category"></div>
+                    <input id="mcpToolSearch" type="search" placeholder="Search tools (e.g. otp, store, cart, reorder)..." />
                     <div class="two-col-gap">
-                      <select id="runnerToolSelect"></select>
-                      <select id="runnerAccountSelect"></select>
+                      <label>MCP Tool<select id="runnerToolSelect"></select></label>
+                      <label>Session Context<select id="runnerAccountSelect"></select></label>
                     </div>
-                    <pre class="console-out hidden" id="runnerSchemaBox"></pre>
-                    <textarea id="runnerArgsInput" rows="3" spellcheck="false">{}</textarea>
-                    <button class="btn btn-dark btn-sm" id="runMcpToolBtn" type="button">Run Tool</button>
+                    <div class="mcp-meta-banner hidden" id="runnerMetaBanner"></div>
+                    <details id="runnerSchemaDetails">
+                      <summary class="sum-link">View live JSON inputSchema</summary>
+                      <pre class="console-out mt-8 hidden" id="runnerSchemaBox"></pre>
+                    </details>
+                    <div class="row-between mcp-toolbar">
+                      <small class="muted"><strong>Arguments JSON</strong></small>
+                      <div class="btn-row">
+                        <button class="btn btn-outline btn-sm" id="runnerResetArgsBtn" type="button">Reset Sample</button>
+                        <button class="btn btn-outline btn-sm" id="runnerFormatBtn" type="button">Format JSON</button>
+                      </div>
+                    </div>
+                    <textarea id="runnerArgsInput" rows="5" spellcheck="false">{}</textarea>
+                    <div class="btn-row">
+                      <button class="btn btn-dark btn-sm" id="runMcpToolBtn" type="button">Run Tool</button>
+                      <button class="btn btn-outline btn-sm" id="runnerCopyOutBtn" type="button">Copy Output</button>
+                      <button class="btn btn-ghost btn-sm" id="runnerClearOutBtn" type="button">Clear</button>
+                    </div>
                     <pre class="console-out" id="runnerOutput">Ready...</pre>
                   </div>
                 </div>
@@ -864,11 +951,23 @@
       <div class="modal-hd"><h3 id="checkoutModalTitle">Your Order</h3><button class="x-btn" data-close="checkoutModal" type="button">&times;</button></div>
       <div class="modal-bd checkout-split">
         <div>
-          <div class="row-between"><h4 id="checkoutItemsHeading">Items</h4><button class="btn btn-ghost btn-sm hidden" id="clearBulkDraftBtn" type="button">Use Cart</button></div>
+          <div class="row-between">
+            <div>
+              <span class="step-kicker">STEP 1</span>
+              <h4 id="checkoutItemsHeading" class="mt-8">Review Items</h4>
+            </div>
+            <button class="btn btn-ghost btn-sm hidden" id="clearBulkDraftBtn" type="button">Use Cart</button>
+          </div>
           <div class="stack-col mt-12" id="checkoutSlotsContainer"></div>
+          <p class="muted small mt-12">Adjust item quantities inline above — totals and 5% GST recalculate immediately.</p>
         </div>
         <div>
-          <h4>Delivery Address</h4>
+          <span class="step-kicker">STEP 2</span>
+          <h4 class="mt-8">Delivery Address</h4>
+          <div class="saved-addr-wrap hidden mt-8" id="checkoutSavedAddrWrap">
+            <small class="muted"><strong>Saved addresses — tap to autofill</strong></small>
+            <div class="saved-addr-picker mt-8" id="checkoutSavedAddrPicker"></div>
+          </div>
           <div class="two-col-gap mt-8">
             <input id="addrHouse" type="text" placeholder="Flat / House No *" />
             <input id="addrFloor" type="text" placeholder="Floor / Tower" />
@@ -877,20 +976,25 @@
           <input id="addrLandmark" type="text" class="mt-8" placeholder="Landmark *" />
           <div class="two-col-gap mt-8">
             <input id="addrCity" type="text" placeholder="City *" />
-            <input id="addrPincode" type="text" placeholder="Pincode *" />
+            <input id="addrPincode" type="text" maxlength="6" placeholder="Pincode (6 digits) *" />
           </div>
           <div class="two-col-gap mt-8">
             <select id="addrType"><option value="Home">Home</option><option value="Work">Work</option><option value="Hostel">Hostel</option><option value="Other">Other</option></select>
             <input id="addrInstructions" type="text" placeholder="Delivery notes" />
           </div>
-          <h4 class="mt-16">Receiver</h4>
+          <label class="check-line mt-8" id="saveNewAddrRow"><input id="saveNewAddrCheck" type="checkbox" /> Save this address to My Addresses</label>
+
+          <span class="step-kicker mt-16">STEP 3</span>
+          <h4 class="mt-8">Receiver Details</h4>
           <label class="check-line mt-8"><input id="recSomeoneElse" type="checkbox" /> Ordering for someone else</label>
           <div class="two-col-gap mt-8">
             <input id="recName" type="text" placeholder="Receiver Name *" />
             <input id="recPhone" type="text" placeholder="10-digit Mobile *" />
           </div>
           <input id="recAltPhone" type="text" class="mt-8" placeholder="Alternate phone (optional)" />
-          <h4 class="mt-16">Payment</h4>
+
+          <span class="step-kicker mt-16">STEP 4</span>
+          <h4 class="mt-8">Payment</h4>
           <div class="pay-stack mt-8">
             <label class="pay-tile"><input type="radio" name="payMethod" value="qr_direct" checked /><div><strong>Pay via UPI QR</strong><small class="muted">Processed right after confirmation</small></div></label>
             <label class="pay-tile"><input type="radio" name="payMethod" value="wallet" /><div><strong>Pay from Wallet</strong><small class="muted" id="checkoutWalletLabel">Balance: ₹0.00</small></div></label>

@@ -19,6 +19,10 @@
     activeThreadId: null,
     adminActiveThreadId: null,
     mcpTools: [],
+    mcpCatFilter: 'All',
+    mcpSearch: '',
+    addresses: [],
+    selectedCheckoutAddrId: '',
     sse: null,
     walletBalance: 0,
     upiId: '',
@@ -927,32 +931,221 @@
     }
   }
 
-  // ---------- Profile & Bulk Order Option ----------
+  // ---------- Profile, My Addresses Book & Bulk Order Option ----------
+  function resetAddressEditor() {
+    if (!$('addressEditorForm')) return;
+    $('addressEditorForm').reset();
+    $('editAddrId').value = '';
+    $('addrEditorTitle').textContent = 'Add New Address';
+    $('saveAddressBtn').textContent = 'Save Address';
+    $('profAddrDefault').checked = (state.addresses || []).length === 0;
+    $('profCity').value = state.store?.city || '';
+    $('profPincode').value = state.store?.pincode || '';
+    $('addressEditorForm').classList.add('hidden');
+  }
+
+  function openAddressEditor(addr = null) {
+    if (!state.user) return openModal('authModal');
+    const form = $('addressEditorForm');
+    if (!form) return;
+    if (addr) {
+      $('editAddrId').value = addr.id || '';
+      $('addrEditorTitle').textContent = `Edit ${addr.label || addr.addressType || 'Address'}`;
+      $('saveAddressBtn').textContent = 'Update Address';
+      $('profAddrLabel').value = addr.label || '';
+      $('profAddrType').value = addr.addressType || 'Home';
+      $('profHouse').value = addr.houseNo || '';
+      $('profFloor').value = addr.floorTower || '';
+      $('profStreet').value = addr.street || '';
+      $('profLandmark').value = addr.landmark || '';
+      $('profCity').value = addr.city || '';
+      $('profPincode').value = addr.pincode || '';
+      $('profInstructions').value = addr.instructions || '';
+      $('profForSomeoneElse').checked = Boolean(addr.forSomeoneElse);
+      $('profRecName').value = addr.receiverName || '';
+      $('profRecPhone').value = addr.receiverPhone || '';
+      $('profAddrDefault').checked = Boolean(addr.isDefault);
+    } else {
+      resetAddressEditor();
+      $('profRecName').value = state.user?.name || '';
+      $('profRecPhone').value = $('profPhone')?.value?.trim() || '';
+    }
+    form.classList.remove('hidden');
+    form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function applyAddressToCheckout(addr, markActive = true) {
+    if (!addr) return;
+    if (markActive) state.selectedCheckoutAddrId = addr.id || '';
+    if ($('addrHouse')) $('addrHouse').value = addr.houseNo || '';
+    if ($('addrFloor')) $('addrFloor').value = addr.floorTower || '';
+    if ($('addrStreet')) $('addrStreet').value = addr.street || '';
+    if ($('addrLandmark')) $('addrLandmark').value = addr.landmark || '';
+    if ($('addrCity')) $('addrCity').value = addr.city || state.store?.city || '';
+    if ($('addrPincode')) $('addrPincode').value = addr.pincode || state.store?.pincode || '';
+    if ($('addrType')) $('addrType').value = addr.addressType || 'Home';
+    if ($('addrInstructions')) $('addrInstructions').value = addr.instructions || '';
+    if ($('recSomeoneElse')) $('recSomeoneElse').checked = Boolean(addr.forSomeoneElse);
+    if (addr.receiverName && $('recName')) $('recName').value = addr.receiverName;
+    else if (state.user?.name && $('recName') && !$('recName').value) $('recName').value = state.user.name;
+    if (addr.receiverPhone && $('recPhone')) $('recPhone').value = addr.receiverPhone;
+    if ($('saveNewAddrCheck')) $('saveNewAddrCheck').checked = false;
+    renderCheckoutSavedAddresses();
+  }
+
+  function renderProfileAddresses() {
+    const listEl = $('profileAddressesList');
+    const countPill = $('addressCountPill');
+    const addrs = state.addresses || [];
+    if (countPill) countPill.textContent = `${addrs.length} saved`;
+    if (!listEl) return;
+
+    if (!state.user) {
+      listEl.innerHTML = '<div class="addr-empty muted small">Sign in with Google to view and save your delivery addresses.</div>';
+      return;
+    }
+    if (!addrs.length) {
+      listEl.innerHTML = '<div class="addr-empty muted small">No saved addresses yet. Click <strong>+ Add Address</strong> above (or fill from Current GPS) to save one for 1-tap checkout.</div>';
+      return;
+    }
+
+    listEl.innerHTML = addrs
+      .map((a) => {
+        const line1 = [a.houseNo, a.floorTower, a.street].filter(Boolean).join(', ');
+        const line2 = [`Near ${a.landmark}`, [a.city, a.pincode].filter(Boolean).join(' - ')].filter(Boolean).join(' · ');
+        const recLine = a.receiverName || a.receiverPhone
+          ? `${a.forSomeoneElse ? 'For someone else: ' : 'Receiver: '}${[a.receiverName, a.receiverPhone].filter(Boolean).join(' · ')}`
+          : '';
+        return `
+        <div class="addr-card ${a.isDefault ? 'default' : ''}">
+          <div class="addr-card-hd">
+            <div class="addr-card-title">
+              <strong>${esc(a.label || a.addressType || 'Address')}</strong>
+              <span class="badge ${a.addressType === 'Work' ? 'b-blue' : a.addressType === 'Hostel' ? 'b-amber' : 'b-dark'}">${esc(a.addressType || 'Home')}</span>
+              ${a.isDefault ? '<span class="badge b-green">Default</span>' : ''}
+            </div>
+          </div>
+          <div class="addr-card-body">${esc(line1)}<br/>${esc(line2)}${a.instructions ? `<br/><span class="muted small">Note: ${esc(a.instructions)}</span>` : ''}</div>
+          ${recLine ? `<div class="addr-card-rec">${esc(recLine)}</div>` : ''}
+          <div class="addr-actions">
+            <button class="btn btn-cobalt btn-sm" data-addr-use="${esc(a.id)}" type="button">Use for Checkout</button>
+            ${a.isDefault ? '' : `<button class="btn btn-outline btn-sm" data-addr-default="${esc(a.id)}" type="button">Set Default</button>`}
+            <button class="btn btn-outline btn-sm" data-addr-edit="${esc(a.id)}" type="button">Edit</button>
+            <button class="btn btn-danger btn-sm" data-addr-del="${esc(a.id)}" type="button">Delete</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-addr-use]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const addr = state.addresses.find((x) => x.id === b.dataset.addrUse);
+        if (!addr) return;
+        applyAddressToCheckout(addr, true);
+        toast(`Selected "${addr.label || addr.addressType}" for checkout.`, 'success');
+        if (state.cart.length || state.bulkDraftLegs?.length) {
+          renderCheckoutModal();
+          openModal('checkoutModal');
+        }
+      })
+    );
+    listEl.querySelectorAll('[data-addr-default]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        try {
+          const r = await api(`/api/profile/addresses/${b.dataset.addrDefault}`, { method: 'PUT', body: { isDefault: true } });
+          state.addresses = r.addresses || [];
+          renderProfileAddresses();
+          renderCheckoutSavedAddresses();
+          toast('Default delivery address updated.', 'success');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      })
+    );
+    listEl.querySelectorAll('[data-addr-edit]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const addr = state.addresses.find((x) => x.id === b.dataset.addrEdit);
+        if (addr) openAddressEditor(addr);
+      })
+    );
+    listEl.querySelectorAll('[data-addr-del]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        try {
+          const r = await api(`/api/profile/addresses/${b.dataset.addrDel}`, { method: 'DELETE' });
+          state.addresses = r.addresses || [];
+          if (state.selectedCheckoutAddrId === b.dataset.addrDel) state.selectedCheckoutAddrId = '';
+          renderProfileAddresses();
+          renderCheckoutSavedAddresses();
+          toast('Address deleted.', 'success');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      })
+    );
+  }
+
+  function renderCheckoutSavedAddresses() {
+    const wrap = $('checkoutSavedAddrWrap');
+    const picker = $('checkoutSavedAddrPicker');
+    if (!wrap || !picker) return;
+    const addrs = state.addresses || [];
+    if (!state.user || !addrs.length) {
+      wrap.classList.add('hidden');
+      picker.innerHTML = '';
+      return;
+    }
+    wrap.classList.remove('hidden');
+    picker.innerHTML = addrs
+      .map((a) => {
+        const isActive = state.selectedCheckoutAddrId === a.id;
+        const summary = [a.houseNo, a.street || a.landmark, a.pincode].filter(Boolean).join(', ');
+        return `
+        <button class="saved-addr-chip ${isActive ? 'active' : ''}" data-pick-addr="${esc(a.id)}" type="button">
+          <strong>${esc(a.label || a.addressType || 'Address')}${a.isDefault ? ' <span class="badge b-green">Default</span>' : ''}</strong>
+          <span>${esc(summary)}</span>
+        </button>`;
+      })
+      .join('');
+    picker.querySelectorAll('[data-pick-addr]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const addr = state.addresses.find((x) => x.id === b.dataset.pickAddr);
+        if (addr) {
+          applyAddressToCheckout(addr, true);
+          toast(`Filled "${addr.label || addr.addressType}"`, 'success');
+        }
+      })
+    );
+  }
+
   async function loadProfile() {
     populateProfileBulkSelector();
-    if (!state.user) return;
+    if (!state.user) {
+      state.addresses = [];
+      if ($('profileDisplayName')) $('profileDisplayName').textContent = 'Your Account';
+      if ($('profileAvatar')) $('profileAvatar').textContent = 'S';
+      renderProfileAddresses();
+      renderCheckoutSavedAddresses();
+      return;
+    }
     try {
       const data = await api('/api/profile');
+      if ($('profileDisplayName')) $('profileDisplayName').textContent = data.user.name || 'Your Account';
+      if ($('profileAvatar')) $('profileAvatar').textContent = String(data.user.name || data.user.email || 'S').charAt(0).toUpperCase();
       $('profileEmailLabel').textContent = `Signed in as ${data.user.email}`;
       $('profName').value = data.user.name || '';
-      const a = data.savedAddress || {};
-      $('profHouse').value = a.houseNo || '';
-      $('profFloor').value = a.floorTower || '';
-      $('profStreet').value = a.street || '';
-      $('profLandmark').value = a.landmark || '';
-      $('profCity').value = a.city || state.store?.city || '';
-      $('profPincode').value = a.pincode || state.store?.pincode || '';
       $('profPhone').value = data.savedReceiver?.phone || '';
+      state.addresses = Array.isArray(data.addresses) ? data.addresses : [];
+      renderProfileAddresses();
+      renderCheckoutSavedAddresses();
 
-      if (a.houseNo && !$('addrHouse').value) $('addrHouse').value = a.houseNo;
-      if (a.floorTower && !$('addrFloor').value) $('addrFloor').value = a.floorTower;
-      if (a.street && !$('addrStreet').value) $('addrStreet').value = a.street;
-      if (a.landmark && !$('addrLandmark').value) $('addrLandmark').value = a.landmark;
-      if (a.city && !$('addrCity').value) $('addrCity').value = a.city;
-      if (a.pincode && !$('addrPincode').value) $('addrPincode').value = a.pincode;
-      if (data.savedReceiver?.phone && !$('recPhone').value) $('recPhone').value = data.savedReceiver.phone;
+      const defAddr = state.addresses.find((x) => x.isDefault) || state.addresses[0] || data.savedAddress || null;
+      if (defAddr && !$('addrHouse').value) {
+        applyAddressToCheckout(defAddr, Boolean(defAddr.id));
+      } else if (data.savedReceiver?.phone && !$('recPhone').value) {
+        $('recPhone').value = data.savedReceiver.phone;
+      }
     } catch {
-      // ignore
+      renderProfileAddresses();
     }
   }
 
@@ -1022,8 +1215,11 @@
     $('checkoutModalTitle').textContent = isBulk
       ? `Bulk Order Checkout (${state.bulkDraftLegs.length} Bundles)`
       : 'Your Order';
-    $('checkoutItemsHeading').textContent = isBulk ? `Bulk Bundles (${state.bulkDraftLegs.length})` : 'Items';
+    $('checkoutItemsHeading').textContent = isBulk ? `Bulk Bundles (${state.bulkDraftLegs.length})` : 'Review Items';
     $('clearBulkDraftBtn').classList.toggle('hidden', !isBulk);
+    if ($('saveNewAddrRow')) $('saveNewAddrRow').classList.toggle('hidden', !state.user);
+
+    renderCheckoutSavedAddresses();
 
     let sub = 0;
     if (isBulk) {
@@ -1047,28 +1243,53 @@
         ? state.cart
             .map(
               (it, idx) => `
-            <div class="slot-card">
-              <div class="row-between">
-                <span><strong>${it.quantity}× ${esc(it.name)}</strong><br/><small class="muted">${esc(it.sizeName)} · ${esc(it.crust)}</small></span>
-                <span class="inline-row">
-                  <strong>${inr(it.unitPrice * it.quantity)}</strong>
-                  <button class="btn btn-ghost btn-sm" data-rm-cart="${idx}" type="button">&times;</button>
-                </span>
+            <div class="slot-card cart-line-card">
+              <div class="cart-line-info">
+                <strong>${esc(it.name)}</strong>
+                <small class="muted">${esc(it.sizeName)} · ${esc(it.crust)} (${inr(it.unitPrice)} ea)</small>
+              </div>
+              <div class="cart-line-right">
+                <div class="cart-line-stepper" aria-label="Change quantity">
+                  <button data-cart-dec="${idx}" type="button" aria-label="Decrease quantity">&minus;</button>
+                  <span>${it.quantity}</span>
+                  <button data-cart-inc="${idx}" type="button" aria-label="Increase quantity">+</button>
+                </div>
+                <strong>${inr(it.unitPrice * it.quantity)}</strong>
+                <button class="btn btn-ghost btn-sm" data-rm-cart="${idx}" type="button" aria-label="Remove item">&times;</button>
               </div>
             </div>`
             )
             .join('')
         : '<div class="slot-card"><p class="muted small">Your cart is empty. Add items from the Order tab.</p></div>';
-      $('checkoutSlotsContainer')
-        .querySelectorAll('[data-rm-cart]')
-        .forEach((b) =>
-          b.addEventListener('click', () => {
-            state.cart.splice(Number(b.dataset.rmCart), 1);
-            updateCartBadge();
-            if (state.store?.deliverable) renderStoreAndMenu();
-            renderCheckoutModal();
-          })
-        );
+
+      const syncCartViews = () => {
+        updateCartBadge();
+        if (state.store?.deliverable) renderStoreAndMenu();
+        renderCheckoutModal();
+      };
+      $('checkoutSlotsContainer').querySelectorAll('[data-cart-dec]').forEach((b) =>
+        b.addEventListener('click', () => {
+          const i = Number(b.dataset.cartDec);
+          if (!state.cart[i]) return;
+          if (state.cart[i].quantity > 1) state.cart[i].quantity -= 1;
+          else state.cart.splice(i, 1);
+          syncCartViews();
+        })
+      );
+      $('checkoutSlotsContainer').querySelectorAll('[data-cart-inc]').forEach((b) =>
+        b.addEventListener('click', () => {
+          const i = Number(b.dataset.cartInc);
+          if (!state.cart[i]) return;
+          state.cart[i].quantity = Math.min(20, state.cart[i].quantity + 1);
+          syncCartViews();
+        })
+      );
+      $('checkoutSlotsContainer').querySelectorAll('[data-rm-cart]').forEach((b) =>
+        b.addEventListener('click', () => {
+          state.cart.splice(Number(b.dataset.rmCart), 1);
+          syncCartViews();
+        })
+      );
     }
 
     const taxes = Math.round(sub * 0.05 * 100) / 100;
@@ -1078,6 +1299,8 @@
     $('billTotal').textContent = inr2(total);
     $('checkoutWalletLabel').textContent = `Balance: ${inr2(state.walletBalance)}`;
     if (state.user && !$('recName').value) $('recName').value = state.user.name;
+    if (state.store?.city && !$('addrCity').value) $('addrCity').value = state.store.city;
+    if (state.store?.pincode && !$('addrPincode').value) $('addrPincode').value = state.store.pincode;
   }
 
   async function submitOrder() {
@@ -1118,6 +1341,7 @@
     if (!/^\+?\d[\d\s-]{7,14}$/.test(receiver.phone)) { $('recPhone').focus(); return toast('Enter a valid receiver mobile number.', 'error'); }
 
     const payMethod = document.querySelector('input[name="payMethod"]:checked')?.value || 'qr_direct';
+    const shouldSaveAddr = Boolean($('saveNewAddrCheck')?.checked);
     const payload = {
       storeId: state.store?.storeId,
       orderKind: isBulk ? 'bulk' : 'single',
@@ -1130,6 +1354,26 @@
     try {
       $('placeOrderSubmitBtn').disabled = true;
       const data = await api('/api/orders', { method: 'POST', body: payload });
+      if (shouldSaveAddr) {
+        api('/api/profile/addresses', {
+          method: 'POST',
+          body: {
+            ...addr,
+            label: addr.addressType || 'Saved Address',
+            receiverName: receiver.name,
+            receiverPhone: receiver.phone,
+            forSomeoneElse: receiver.forSomeoneElse,
+            isDefault: state.addresses.length === 0
+          }
+        })
+          .then((saved) => {
+            state.addresses = saved.addresses || state.addresses;
+            if (saved.address?.id) state.selectedCheckoutAddrId = saved.address.id;
+            renderProfileAddresses();
+            renderCheckoutSavedAddresses();
+          })
+          .catch(() => {});
+      }
       state.walletBalance = Number(data.walletBalance || 0);
       renderAuthUI();
       if (isBulk) state.bulkDraftLegs = null;
@@ -1590,6 +1834,12 @@
           const tip = cls?.reason
             ? `${cls.reason}${cls.detectedAt ? ` (checked ${fmtTime(cls.detectedAt)})` : ''}`
             : 'Will auto-detect after OTP verification or click Auto-Detect';
+          const metaPills = [
+            a.cartIdPreview ? `<span class="acc-meta-pill" title="Captured Domino's cartId">cart:${esc(a.cartIdPreview)}</span>` : '',
+            a.selectedStoreName ? `<span class="acc-meta-pill" title="Bound delivery store">${esc(a.selectedStoreName)}</span>` : '',
+            Number(a.walletBalance) > 0 ? `<span class="acc-meta-pill" title="Domino's Wallet">₹${Number(a.walletBalance).toFixed(0)}</span>` : '',
+            Number(a.loyaltyPoints) > 0 ? `<span class="acc-meta-pill" title="Domino's Loyalty Points">${Number(a.loyaltyPoints)} pts</span>` : ''
+          ].filter(Boolean).join('');
           return `<tr>
             <td><strong>${esc(a.label)}</strong></td>
             <td><code>${esc(a.phone)}</code></td>
@@ -1602,7 +1852,10 @@
                 <span class="cat-evidence">${esc(evLine)}</span>
               </div>
             </td>
-            <td><code>${esc(a.sessionPreview || 'none')}</code></td>
+            <td>
+              <code>${esc(a.sessionPreview || 'none')}</code>
+              ${metaPills ? `<div class="acc-meta-line">${metaPills}</div>` : ''}
+            </td>
             <td>${statusBadge(a.status)}</td>
             <td>${a.ordersToday}/${a.dailyOrderCap}</td>
             <td>
@@ -1886,6 +2139,103 @@
     }
   }
 
+  function getFilteredMcpTools() {
+    const cat = state.mcpCatFilter || 'All';
+    const q = (state.mcpSearch || '').trim().toLowerCase();
+    return (state.mcpTools || []).filter((t) => {
+      if (cat !== 'All' && String(t.category || 'Live MCP') !== cat) return false;
+      if (q) {
+        const hay = `${t.name} ${t.category || ''} ${t.description || ''} ${t.safety || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderMcpCategories() {
+    const el = $('mcpCatFilters');
+    if (!el) return;
+    const cats = ['All', ...new Set((state.mcpTools || []).map((t) => String(t.category || 'Live MCP')))];
+    if (!cats.includes(state.mcpCatFilter)) state.mcpCatFilter = 'All';
+    el.innerHTML = cats
+      .map((c) => {
+        const count = c === 'All' ? state.mcpTools.length : state.mcpTools.filter((t) => String(t.category || 'Live MCP') === c).length;
+        return `<button class="mcp-cat-chip ${state.mcpCatFilter === c ? 'active' : ''}" data-mcp-cat="${esc(c)}" type="button">${esc(c)} (${count})</button>`;
+      })
+      .join('');
+    el.querySelectorAll('[data-mcp-cat]').forEach((b) =>
+      b.addEventListener('click', () => {
+        state.mcpCatFilter = b.dataset.mcpCat;
+        renderMcpCategories();
+        renderMcpToolList(false);
+      })
+    );
+  }
+
+  function renderRunnerMeta(toolObj) {
+    const banner = $('runnerMetaBanner');
+    const schemaBox = $('runnerSchemaBox');
+    if (banner) {
+      if (!toolObj) {
+        banner.classList.add('hidden');
+        banner.innerHTML = '';
+      } else {
+        const safetyClass = toolObj.safety === 'destructive' ? 'b-red' : toolObj.safety === 'read-only' ? 'b-green' : 'b-amber';
+        const topReq = Array.isArray(toolObj.inputSchema?.required) ? toolObj.inputSchema.required : [];
+        const nestedReq = Array.isArray(toolObj.inputSchema?.properties?.request?.required)
+          ? toolObj.inputSchema.properties.request.required.map((k) => `request.${k}`)
+          : [];
+        const allReq = [...topReq, ...nestedReq];
+        const dtoHint = toolObj.inputSchema?.properties?.request ? 'DTO wrapper: request.{...}' : '';
+        banner.className = `mcp-meta-banner${toolObj.safety === 'destructive' ? ' destructive' : ''}`;
+        banner.innerHTML = `
+          <div class="mcp-meta-top">
+            <span class="badge ${safetyClass}">${esc(toolObj.safety || 'mutating')}</span>
+            <span class="badge b-blue">${esc(toolObj.category || 'Live MCP')}</span>
+            ${toolObj.requiresSession ? '<span class="badge b-dark">Session Required</span>' : '<span class="badge b-green">No Session Needed</span>'}
+            ${toolObj.fromLiveServer ? '<span class="badge b-auto">Live Schema</span>' : ''}
+          </div>
+          ${toolObj.description ? `<div class="mcp-meta-desc">${esc(toolObj.description)}</div>` : ''}
+          ${(allReq.length || dtoHint) ? `<div class="mcp-meta-req">${allReq.length ? `Required: ${esc(allReq.join(', '))}` : ''}${allReq.length && dtoHint ? ' · ' : ''}${esc(dtoHint)}</div>` : ''}
+        `;
+      }
+    }
+    if (schemaBox) {
+      if (toolObj?.inputSchema) {
+        schemaBox.textContent = JSON.stringify(toolObj.inputSchema, null, 2);
+        schemaBox.classList.remove('hidden');
+      } else {
+        schemaBox.textContent = '';
+        schemaBox.classList.add('hidden');
+      }
+    }
+  }
+
+  function renderMcpToolList(preserveArgs = true) {
+    const sel = $('runnerToolSelect');
+    if (!sel) return;
+    const prevTool = sel.value;
+    const prevArgs = $('runnerArgsInput')?.value || '{}';
+    const filtered = getFilteredMcpTools();
+    if (!filtered.length) {
+      sel.innerHTML = '<option value="">No tools match filter</option>';
+      renderRunnerMeta(null);
+      return;
+    }
+    sel.innerHTML = filtered
+      .map((t) => `<option value="${esc(t.name)}">${esc(t.name)} [${esc(t.safety)}]</option>`)
+      .join('');
+    if (prevTool && filtered.some((t) => t.name === prevTool)) {
+      sel.value = prevTool;
+      if (preserveArgs && $('runnerArgsInput')) $('runnerArgsInput').value = prevArgs;
+    } else {
+      sel.value = filtered[0].name;
+      if ($('runnerArgsInput')) $('runnerArgsInput').value = JSON.stringify(filtered[0].sampleArgs || {}, null, 2);
+    }
+    const activeToolObj = state.mcpTools.find((t) => t.name === sel.value);
+    renderRunnerMeta(activeToolObj || null);
+  }
+
   async function loadAdminConnections() {
     try {
       const data = await api('/api/admin/connections');
@@ -1918,31 +2268,16 @@
       $('cfgGcApplyUrl').value = s.webAdapters.giftCardApplyUrl || '';
       $('cfgLogoutUrl').value = s.webAdapters.logoutUrl || '';
 
-      const prevTool = $('runnerToolSelect').value;
-      const prevArgs = $('runnerArgsInput').value;
       state.mcpTools = data.mcpTools || [];
+      if ($('mcpCardTitle')) {
+        $('mcpCardTitle').textContent = `Live Domino's MCP Tools (${state.mcpTools.length})`;
+      }
       if ($('liveSchemaPill')) {
         $('liveSchemaPill').className = data.liveSchemaLoaded ? 'pill-tag cobalt' : 'pill-tag';
-        $('liveSchemaPill').textContent = data.liveSchemaLoaded ? `Live schema (${state.mcpTools.length})` : 'Static spec (click Test Live MCP)';
+        $('liveSchemaPill').textContent = data.liveSchemaLoaded ? `${state.mcpTools.length} live schemas` : 'Static spec (click Test Live MCP)';
       }
-      $('runnerToolSelect').innerHTML = state.mcpTools
-        .map((t) => `<option value="${esc(t.name)}">${esc(t.name)} [${esc(t.safety)}]</option>`)
-        .join('');
-      if (prevTool && state.mcpTools.some((t) => t.name === prevTool)) {
-        $('runnerToolSelect').value = prevTool;
-        $('runnerArgsInput').value = prevArgs;
-      } else if (state.mcpTools[0]) {
-        $('runnerArgsInput').value = JSON.stringify(state.mcpTools[0].sampleArgs || {}, null, 2);
-      }
-      const activeToolObj = state.mcpTools.find((t) => t.name === $('runnerToolSelect').value);
-      if ($('runnerSchemaBox')) {
-        if (activeToolObj?.inputSchema) {
-          $('runnerSchemaBox').textContent = JSON.stringify(activeToolObj.inputSchema, null, 2);
-          $('runnerSchemaBox').classList.remove('hidden');
-        } else {
-          $('runnerSchemaBox').classList.add('hidden');
-        }
-      }
+      renderMcpCategories();
+      renderMcpToolList(true);
       if (data.lastProbe) {
         $('probeResultBox').textContent = `[${data.lastProbe.mode}] ${data.lastProbe.message} (${data.lastProbe.latencyMs}ms)`;
       }
@@ -2315,29 +2650,102 @@
     // Track
     $('refreshOrdersBtn').addEventListener('click', loadUserOrders);
 
-    // Profile & Bulk Option
-    $('profileForm').addEventListener('submit', async (e) => {
+    // Profile, My Addresses Book & Bulk Option
+    $('profileNameForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!state.user) return openModal('authModal');
       try {
-        await api('/api/profile', {
+        const name = $('profName').value.trim();
+        const phone = $('profPhone').value.trim();
+        const r = await api('/api/profile', {
           method: 'PUT',
-          body: {
-            name: $('profName').value.trim(),
-            savedAddress: {
-              houseNo: $('profHouse').value.trim(),
-              floorTower: $('profFloor').value.trim(),
-              street: $('profStreet').value.trim(),
-              landmark: $('profLandmark').value.trim(),
-              city: $('profCity').value.trim(),
-              pincode: $('profPincode').value.trim()
-            },
-            savedReceiver: { name: $('profName').value.trim(), phone: $('profPhone').value.trim() }
-          }
+          body: { name, savedReceiver: { name, phone } }
         });
-        toast('Profile & address saved!', 'success');
+        if (r.user) {
+          state.user = r.user;
+          if ($('profileDisplayName')) $('profileDisplayName').textContent = r.user.name || 'Your Account';
+          if ($('profileAvatar')) $('profileAvatar').textContent = String(r.user.name || r.user.email || 'S').charAt(0).toUpperCase();
+          renderAuthUI();
+        }
+        toast('Profile saved!', 'success');
       } catch (err) {
         toast(err.message, 'error');
+      }
+    });
+    $('addAddressToggleBtn').addEventListener('click', () => openAddressEditor(null));
+    $('addrCancelEditBtn').addEventListener('click', () => resetAddressEditor());
+    $('addrFillGpsBtn').addEventListener('click', () => {
+      if (!navigator.geolocation) return toast('GPS geolocation is not supported by this browser.', 'error');
+      const btn = $('addrFillGpsBtn');
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Locating…';
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          try {
+            const { latitude, longitude } = pos.coords;
+            const r = await api(`/api/location/reverse?lat=${encodeURIComponent(latitude)}&lng=${encodeURIComponent(longitude)}`);
+            const p = r.place || {};
+            if (p.road || p.suburb) $('profStreet').value = [p.road, p.suburb].filter(Boolean).join(', ');
+            if (p.city) $('profCity').value = p.city;
+            if (p.pincode) $('profPincode').value = p.pincode;
+            if (!$('profLandmark').value && p.name) $('profLandmark').value = p.name;
+            toast(`Filled area from GPS (${p.city || 'detected'}${p.pincode ? ` ${p.pincode}` : ''})`, 'success');
+          } catch (err) {
+            toast(err.message || 'Could not resolve GPS address.', 'error');
+          } finally {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        },
+        (err) => {
+          btn.disabled = false;
+          btn.textContent = orig;
+          toast(err.message || 'Location permission denied.', 'error');
+        },
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
+      );
+    });
+    $('addressEditorForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.user) return openModal('authModal');
+      const editId = $('editAddrId').value.trim();
+      const body = {
+        label: $('profAddrLabel').value.trim() || $('profAddrType').value,
+        addressType: $('profAddrType').value,
+        houseNo: $('profHouse').value.trim(),
+        floorTower: $('profFloor').value.trim(),
+        street: $('profStreet').value.trim(),
+        landmark: $('profLandmark').value.trim(),
+        city: $('profCity').value.trim(),
+        pincode: $('profPincode').value.trim(),
+        instructions: $('profInstructions').value.trim(),
+        forSomeoneElse: $('profForSomeoneElse').checked,
+        receiverName: $('profRecName').value.trim(),
+        receiverPhone: $('profRecPhone').value.trim(),
+        isDefault: $('profAddrDefault').checked
+      };
+      if (!body.houseNo) { $('profHouse').focus(); return toast('Flat / House No is required.', 'error'); }
+      if (!body.landmark) { $('profLandmark').focus(); return toast('Landmark is required.', 'error'); }
+      if (!body.city) { $('profCity').focus(); return toast('City is required.', 'error'); }
+      if (!/^\d{6}$/.test(body.pincode)) { $('profPincode').focus(); return toast('Enter a valid 6-digit Indian pincode.', 'error'); }
+      try {
+        $('saveAddressBtn').disabled = true;
+        const r = editId
+          ? await api(`/api/profile/addresses/${editId}`, { method: 'PUT', body })
+          : await api('/api/profile/addresses', { method: 'POST', body });
+        state.addresses = r.addresses || [];
+        if (r.address?.isDefault || !state.selectedCheckoutAddrId) {
+          applyAddressToCheckout(r.address || state.addresses[0], true);
+        }
+        resetAddressEditor();
+        renderProfileAddresses();
+        renderCheckoutSavedAddresses();
+        toast(editId ? 'Address updated!' : 'Address saved to My Addresses!', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        $('saveAddressBtn').disabled = false;
       }
     });
     $('bulkItemSelect').addEventListener('change', updateProfileBulkSizes);
@@ -2741,33 +3149,69 @@
       }
     });
 
+    $('mcpToolSearch')?.addEventListener('input', () => {
+      state.mcpSearch = $('mcpToolSearch').value || '';
+      renderMcpToolList(false);
+    });
     $('runnerToolSelect').addEventListener('change', () => {
       const t = state.mcpTools.find((x) => x.name === $('runnerToolSelect').value);
       if (t) $('runnerArgsInput').value = JSON.stringify(t.sampleArgs || {}, null, 2);
-      if ($('runnerSchemaBox')) {
-        if (t?.inputSchema) {
-          $('runnerSchemaBox').textContent = JSON.stringify(t.inputSchema, null, 2);
-          $('runnerSchemaBox').classList.remove('hidden');
-        } else {
-          $('runnerSchemaBox').classList.add('hidden');
-        }
+      renderRunnerMeta(t || null);
+    });
+    $('runnerResetArgsBtn')?.addEventListener('click', () => {
+      const t = state.mcpTools.find((x) => x.name === $('runnerToolSelect').value);
+      if (!t) return;
+      $('runnerArgsInput').value = JSON.stringify(t.sampleArgs || {}, null, 2);
+      toast(`Reset sample args for ${t.name}`, 'success');
+    });
+    $('runnerFormatBtn')?.addEventListener('click', () => {
+      try {
+        const parsed = JSON.parse($('runnerArgsInput').value || '{}');
+        $('runnerArgsInput').value = JSON.stringify(parsed, null, 2);
+      } catch (err) {
+        toast(`Invalid JSON: ${err.message}`, 'error');
       }
     });
+    $('runnerCopyOutBtn')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText($('runnerOutput').textContent || '');
+        toast('Output copied to clipboard.', 'success');
+      } catch {
+        toast('Select and copy manually from the console.', 'info');
+      }
+    });
+    $('runnerClearOutBtn')?.addEventListener('click', () => {
+      $('runnerOutput').textContent = 'Ready...';
+    });
     $('runMcpToolBtn').addEventListener('click', async () => {
+      const toolName = $('runnerToolSelect').value;
+      if (!toolName) return toast('Select an MCP tool first.', 'error');
+      const toolObj = state.mcpTools.find((x) => x.name === toolName);
+      if (toolObj?.safety === 'destructive') {
+        const ok = window.confirm(`"${toolName}" is marked DESTRUCTIVE and may place or modify a real Domino's order. Continue?`);
+        if (!ok) return;
+      }
       try {
         const args = JSON.parse($('runnerArgsInput').value || '{}');
-        $('runnerOutput').textContent = 'Executing...';
+        $('runMcpToolBtn').disabled = true;
+        $('runnerOutput').textContent = `Executing ${toolName}...`;
         const resp = await api('/api/admin/connections/run-tool', {
           method: 'POST',
           body: {
-            toolName: $('runnerToolSelect').value,
+            toolName,
             args,
             accountId: $('runnerAccountSelect').value || null
           }
         });
         $('runnerOutput').textContent = JSON.stringify(resp, null, 2);
       } catch (err) {
-        $('runnerOutput').textContent = `ERROR: ${err.message}`;
+        if (err.data) {
+          $('runnerOutput').textContent = JSON.stringify(err.data, null, 2);
+        } else {
+          $('runnerOutput').textContent = `ERROR: ${err.message}`;
+        }
+      } finally {
+        $('runMcpToolBtn').disabled = false;
       }
     });
 
