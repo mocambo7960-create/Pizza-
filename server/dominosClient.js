@@ -1167,14 +1167,32 @@ async function obtainCartIdForSession(session, meta = {}) {
     return { cartId: String(session.cartId), probeLog: [{ tool: 'cached', ok: true, cartIdFound: true }] };
   }
 
-  // First check any live Domino's MCP tool containing "cart" that is read-only / non-destructive
-  const dynamicCartTools = liveToolsList
+  const probeMeta = { ...meta, _skipSchemaRefresh: true, skipUserLimit: true };
+  const buildInitArgs = (toolName) => {
+    const schema = liveToolsMap.get(toolName)?.inputSchema;
+    const rawProps = schema?.properties || {};
+    const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
+    const targetProps = wrapperKey ? rawProps[wrapperKey].properties : rawProps;
+    const args = {};
+    const lat = meta.geo?.lat ?? deepFindValue(session.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session.selectedAddress, ['latitude', 'lat'], 4);
+    const lng = meta.geo?.lng ?? deepFindValue(session.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session.selectedAddress, ['longitude', 'lng', 'lon'], 4);
+    const sid = meta.storeId || deepFindValue(session.selectedStore, ['storeId', 'storeCode', 'store_id'], 4);
+    if (lat !== undefined && lat !== null && String(lat).trim() !== '' && targetProps.latitude) args.latitude = String(lat);
+    if (lng !== undefined && lng !== null && String(lng).trim() !== '' && targetProps.longitude) args.longitude = String(lng);
+    if (sid && targetProps.storeId) args.storeId = String(sid);
+    return args;
+  };
+
+  // Order matters: check existing cart first, then initialize a brand-new real cart, then read-only fallbacks
+  const dynamicOtherCartTools = liveToolsList
     .map((t) => t.name)
-    .filter((name) => /cart/i.test(name) && name !== 'place-order' && name !== 'initialize-shopping-cart' && name !== 'get-applicable-promos');
+    .filter((name) => /cart/i.test(name) && name !== 'place-order' && name !== 'get-existing-cart' && name !== 'initialize-shopping-cart' && name !== 'get-applicable-promos');
 
   const candidates = [
     ...new Set([
-      ...dynamicCartTools,
+      'get-existing-cart',
+      'initialize-shopping-cart',
+      ...dynamicOtherCartTools,
       'get-saved-addresses',
       'get-recent-orders-for-reorder',
       'get-wallet-and-loyalty-balance',
@@ -1185,18 +1203,37 @@ async function obtainCartIdForSession(session, meta = {}) {
 
   for (const helperTool of candidates) {
     if (liveToolsList.length && !liveToolsMap.has(helperTool)) continue;
+    const helperArgs = helperTool === 'initialize-shopping-cart' ? buildInitArgs(helperTool) : {};
     try {
-      const resp = await callDominosTool(helperTool, {}, session, { ...meta, _skipSchemaRefresh: true });
+      const resp = await callDominosTool(helperTool, helperArgs, session, probeMeta);
       const cid = extractCartIdFromPayload(resp.data);
       const keys = resp.data && typeof resp.data === 'object' ? Object.keys(resp.data).slice(0, 12) : [];
+      const inlineMsg =
+        resp.data && typeof resp.data === 'object'
+          ? String(resp.data.error || resp.data.message || '').slice(0, 160)
+          : '';
       if (cid) {
         session.cartId = cid;
         store.saveSoon();
       }
-      probeLog.push({ tool: helperTool, ok: true, keys, cartIdFound: Boolean(session.cartId) });
+      const entry = {
+        tool: helperTool,
+        ok: true,
+        keys,
+        cartIdFound: Boolean(session.cartId),
+        ...(inlineMsg && !cid ? { message: inlineMsg } : {})
+      };
+      if (helperTool === 'initialize-shopping-cart' && !cid) {
+        entry.initSchema = liveToolsMap.get('initialize-shopping-cart')?.inputSchema || null;
+      }
+      probeLog.push(entry);
       if (session.cartId) return { cartId: String(session.cartId), probeLog };
     } catch (err) {
-      probeLog.push({ tool: helperTool, ok: false, error: String(err.message || '').slice(0, 160) });
+      const entry = { tool: helperTool, ok: false, error: String(err.message || '').slice(0, 160) };
+      if (helperTool === 'initialize-shopping-cart') {
+        entry.initSchema = liveToolsMap.get('initialize-shopping-cart')?.inputSchema || null;
+      }
+      probeLog.push(entry);
     }
   }
   return { cartId: String(session.cartId || ''), probeLog };
@@ -1292,7 +1329,7 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
         let resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true });
         let inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || resp.data.message || '') : '';
         if (/cartid.*required/i.test(inlineErr) && session) {
-          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true });
+          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo });
           cartProbeLog = discovered.probeLog;
           if (discovered.cartId) {
             resp = await callDominosTool(
@@ -1338,7 +1375,7 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
         return out;
       } catch (err) {
         if (/cartid.*required/i.test(err.message || '') && session && !err._retriedCartId && err.code !== 'CART_ID_REQUIRED') {
-          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true });
+          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo });
           cartProbeLog = discovered.probeLog;
           if (discovered.cartId) {
             try {
