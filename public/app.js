@@ -208,7 +208,8 @@
     const isAdmin = Boolean(state.user?.isAdmin);
     if (state.user) {
       const first = String(state.user.name || 'User').split(' ')[0];
-      $('authBtn').textContent = `${first} · Sign out`;
+      const shortFirst = first.length > 10 ? `${first.slice(0, 9)}…` : first;
+      $('authBtn').textContent = `${shortFirst} · Out`;
       state.walletBalance = Number(state.user.walletBalance || 0);
       $('profileAvatar').textContent = (first[0] || 'S').toUpperCase();
       $('profileDisplayName').textContent = state.user.name || 'Your Account';

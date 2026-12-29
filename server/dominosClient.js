@@ -322,7 +322,11 @@ export function hasLiveToolsSchema() {
 async function fetchAndCacheLiveTools(meta = {}) {
   try {
     const toolsResp = await mcpJsonRpc('tools/list', {}, meta);
-    const liveTools = Array.isArray(toolsResp.result?.tools) ? toolsResp.result.tools : [];
+    const liveTools = Array.isArray(toolsResp.result?.tools)
+      ? toolsResp.result.tools
+      : Array.isArray(toolsResp.tools)
+      ? toolsResp.tools
+      : [];
     if (liveTools.length) {
       liveToolsList = liveTools;
       liveToolsMap = new Map(liveTools.map((t) => [t.name, t]));
@@ -343,7 +347,7 @@ export function adaptArgsToSchema(toolName, rawArgs = {}) {
   const out = {};
 
   const aliasGroups = [
-    ['mobileNumber', 'mobile', 'phone', 'phoneNumber', 'mobile_number', 'contactNumber'],
+    ['mobile', 'mobileNumber', 'phone', 'phoneNumber', 'mobile_number', 'contactNumber'],
     ['otp', 'code', 'otpCode', 'verificationCode'],
     ['latitude', 'lat'],
     ['longitude', 'lng', 'lon', 'long'],
@@ -647,6 +651,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
     assertToolNotError(result, toolName);
     return { ok: true, data: unwrapped, argsSent: maskSensitive(finalArgs), latencyMs, viaProxy, source: 'live_mcp' };
   } catch (err) {
+    err.argsSent = err.argsSent || maskSensitive(finalArgs);
     recordMcpDebug({
       tool: toolName,
       ok: false,

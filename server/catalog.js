@@ -8,7 +8,7 @@ export const MCP_TOOLS_SPEC = [
     safety: 'mutating',
     requiresSession: false,
     description: 'Send or verify mobile OTP for Domino\'s India login. action=SEND or action=VERIFY returns sessionToken, saved addresses, and recent orders.',
-    sampleArgs: { action: 'SEND', mobileNumber: '98XXXXXXXX' }
+    sampleArgs: { action: 'SEND', mobile: '98XXXXXXXX' }
   },
   {
     name: 'refresh-auth-token',
