@@ -330,6 +330,7 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
 
   for (const c of extractList(rawCombos)) pushEntry(c, 'DYNAMIC_COMBO', 'Combos');
   for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', p.categoryName || p.category || 'Menu');
+  for (const b of extractList(rawBestsellers)) pushEntry(b, 'MAIN', 'Bestsellers');
 
   const categories = [...new Set(items.map((i) => i.category))];
   return {

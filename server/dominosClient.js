@@ -565,7 +565,19 @@ export function assessOtpResponse(data, action = 'SEND') {
   };
 }
 
-export function extractStoreFromPayload(payload, geo = null) {
+function hasMenuActionsPayload(raw) {
+  const lists = [raw?.actions, raw?.data?.actions, raw?.response?.actions];
+  for (const arr of lists) {
+    if (!Array.isArray(arr) || !arr.length) continue;
+    const hit = arr.some((a) =>
+      /\b(menu|bestseller|reorder|combos?)\b/i.test(`${a?.label || ''} ${a?.message || ''} ${a?.title || ''} ${a?.text || ''}`)
+    );
+    if (hit) return true;
+  }
+  return false;
+}
+
+export function extractStoreFromPayload(payload, geo = null, session = null) {
   const raw = payload || {};
   const text = extractReadableText(raw);
 
@@ -580,11 +592,11 @@ export function extractStoreFromPayload(payload, geo = null) {
   if (authText) {
     return { kind: 'session_required', message: text || "Domino's MCP requires an OTP-verified session token to look up stores." };
   }
-  if (explicitErr && !deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code'])) {
+  if (explicitErr && !deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code'], 7)) {
     return { kind: 'error', message: text || 'Domino\'s store lookup returned an error.' };
   }
 
-  // Extract store object whether flat or nested
+  // Extract store object whether flat or nested (falling back to session.selectedStore if Domino's kept it server-side)
   const storeObj =
     raw.store ||
     raw.selectedStore ||
@@ -597,11 +609,15 @@ export function extractStoreFromPayload(payload, geo = null) {
     raw.data?.selectedStore ||
     raw.response ||
     raw.data ||
+    session?.selectedStore ||
     raw;
 
   let storeId = deepFindValue(storeObj, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
   if (!storeId && storeObj !== raw) {
     storeId = deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
+  }
+  if (!storeId && session?.selectedStore) {
+    storeId = deepFindValue(session.selectedStore, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 5);
   }
   if (!storeId && storeObj?.id && (storeObj?.storeName || storeObj?.address || storeObj?.city || storeObj?.etaMinutes || storeObj?.isOpen !== undefined)) {
     storeId = storeObj.id;
@@ -628,21 +644,36 @@ export function extractStoreFromPayload(payload, geo = null) {
     'isDeliveryAvailable',
     'canDeliver'
   ]);
-  const deliverable =
-    deliverableFlag === false
-      ? false
-      : deliverableFlag === true && Boolean(storeId)
-      ? true
-      : Boolean(storeId);
+  const explicitUndeliverable =
+    deliverableFlag === false ||
+    /\b(not\s*serviceable|unserviceable|doesn'?t\s*deliver|does\s*not\s*deliver|outside\s*(?:our\s*)?delivery|no\s*(?:nearby\s*)?store\s*found|cannot\s*deliver|delivery\s*(?:is\s*)?not\s*available)\b/i.test(text);
+  const actionsReady = hasMenuActionsPayload(raw);
+
+  // Domino's India MCP returns { actions: [Bestsellers, Menu, Reorder] } once delivery store is resolved server-side!
+  const deliverable = explicitUndeliverable
+    ? false
+    : Boolean(storeId) || deliverableFlag === true || actionsReady;
+
+  const cleanStoreId = storeId ? String(storeId) : '';
+  const cacheKey =
+    cleanStoreId ||
+    (geo?.pincode ? `pin_${String(geo.pincode).replace(/\D/g, '').slice(0, 6)}` : session?.id ? `sess_${session.id}` : 'live_store');
+  const resolvedName = String(
+    deepFindValue(storeObj, ['storeName', 'outletName', 'branchName', 'name']) ||
+      (session?.selectedStore && deepFindValue(session.selectedStore, ['storeName', 'outletName', 'branchName', 'name'])) ||
+      (deliverable
+        ? cleanStoreId
+          ? `Domino's Store ${cleanStoreId}`
+          : `Domino's Delivery${geo?.city || geo?.name ? ` (${geo.city || geo.name})` : ''}`
+        : 'No nearby store')
+  );
 
   return {
     kind: 'store',
     store: {
-      storeId: storeId ? String(storeId) : '',
-      name: String(
-        deepFindValue(storeObj, ['storeName', 'outletName', 'branchName', 'name']) ||
-        (deliverable ? `Domino's Store ${storeId}` : 'No nearby store')
-      ),
+      storeId: cleanStoreId,
+      cacheKey,
+      name: resolvedName,
       city: String(deepFindValue(storeObj, ['city', 'storeCity']) || geo?.city || ''),
       pincode: String(deepFindValue(storeObj, ['pincode', 'postalCode', 'zip']) || geo?.pincode || ''),
       address: String(deepFindValue(storeObj, ['address', 'storeAddress', 'formattedAddress']) || geo?.displayName || ''),
@@ -650,6 +681,7 @@ export function extractStoreFromPayload(payload, geo = null) {
       lng: geo?.lng !== null && geo?.lng !== undefined ? Number(geo.lng) : (Number(deepFindValue(storeObj, ['longitude', 'lng', 'lon'])) || null),
       isOpen: deepFindValue(storeObj, ['isOpen', 'open']) !== false,
       deliverable,
+      actionsReady,
       etaMinutes: Number(deepFindValue(storeObj, ['etaMinutes', 'deliveryEta', 'eta'])) || null,
       predictions,
       source: 'live_mcp',
@@ -1190,7 +1222,7 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId }, userI
       }
     }
 
-    const parsed = extractStoreFromPayload(resp.data, geo);
+    const parsed = extractStoreFromPayload(resp.data, geo, session);
     if (parsed.kind === 'session_required') {
       const err = new Error(parsed.message);
       err.code = 'SESSION_REQUIRED';
@@ -1227,7 +1259,7 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId }, userI
             session,
             { userId, highLoadBoost: true, _forceCartId: true }
           );
-          const parsedRetry = extractStoreFromPayload(retry.data, geo);
+          const parsedRetry = extractStoreFromPayload(retry.data, geo, session);
           if (parsedRetry.kind === 'store') return { source: 'live_mcp', geo, store: parsedRetry.store };
           if (parsedRetry.kind === 'error') {
             const e2 = new Error(parsedRetry.message);
@@ -1268,12 +1300,12 @@ export function normalizeIndianMobile(raw) {
 }
 
 export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, userId = 'guest' } = {}) {
-  const key = storeInfo?.storeId;
-  if (!key) throw new Error('Valid live Domino\'s storeId is required to sync menu.');
+  const key = storeInfo?.storeId || storeInfo?.cacheKey || (storeInfo?.pincode ? `pin_${String(storeInfo.pincode).replace(/\D/g, '').slice(0, 6)}` : 'live_store');
+  if (!storeInfo) throw new Error('Valid live Domino\'s store info is required to sync menu.');
 
   const cached = store.state.menuCache[key];
   const ttlMs = (store.state.settings.menuTtlSeconds || 180) * 1000;
-  if (!forceRefresh && cached && Date.now() - Date.parse(cached.syncedAt) < ttlMs) {
+  if (!forceRefresh && cached && cached.items?.length && Date.now() - Date.parse(cached.syncedAt) < ttlMs) {
     return { ...cached, fromCache: true };
   }
 
@@ -1287,9 +1319,24 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     const prevPrices = new Map((cached?.items || []).map((i) => [i.skuId, i.basePrice]));
     const allProducts = [];
     const attempts = [];
+    const sampleKeys = {};
     let menuError = null;
     let page = 1;
     const maxPages = 8;
+
+    const enrichStoreFromPayload = (data) => {
+      if (!data || typeof data !== 'object') return;
+      if (!storeInfo.storeId) {
+        const sid = deepFindValue(data, ['storeId', 'storeCode', 'store_id', 'store_code'], 4);
+        if (sid && (typeof sid === 'string' || typeof sid === 'number')) {
+          storeInfo.storeId = String(sid);
+        }
+      }
+      if (!storeInfo.name || storeInfo.name.startsWith("Domino's Delivery") || storeInfo.name.startsWith("Domino's Store")) {
+        const sName = deepFindValue(data, ['storeName', 'outletName', 'branchName'], 4);
+        if (sName && typeof sName === 'string') storeInfo.name = sName;
+      }
+    };
 
     const callMenuToolSafe = async (toolName, toolArgs) => {
       try {
@@ -1301,12 +1348,15 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
             return await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
           }
         }
+        enrichStoreFromPayload(res.data);
         return res;
       } catch (err) {
         if (/cartid.*required/i.test(err.message || '') && session) {
           const discovered = await obtainCartIdForSession(session, { userId });
           if (discovered.cartId) {
-            return await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
+            const retry = await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
+            enrichStoreFromPayload(retry.data);
+            return retry;
           }
         }
         throw err;
@@ -1314,9 +1364,35 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     };
     const callBrowseSafe = (browseArgs) => callMenuToolSafe('browse-menu', browseArgs);
 
+    const fetchCategoriesInParallel = async (cats) => {
+      const ids = [];
+      for (const cat of (cats || []).slice(0, 16)) {
+        const cid = cat?.curatedCategoryId || cat?.categoryId || cat?.id;
+        if (cid && !ids.includes(cid)) ids.push(cid);
+      }
+      let cursor = 0;
+      const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
+        while (cursor < ids.length) {
+          const cid = ids[cursor++];
+          try {
+            const cRes = await callBrowseSafe({ curatedCategoryId: cid });
+            const cList = extractList(cRes.data);
+            if (cList.length) allProducts.push(...cList);
+            attempts.push({ args: { curatedCategoryId: cid }, ok: true, count: cList.length });
+          } catch (catErr) {
+            attempts.push({ args: { curatedCategoryId: cid }, ok: false, error: catErr.message });
+          }
+        }
+      });
+      await Promise.all(workers);
+    };
+
     while (page <= maxPages) {
       try {
         const res = await callBrowseSafe({ showAll: true, page });
+        if (page === 1 && res.data && typeof res.data === 'object') {
+          sampleKeys.browsePage1 = Object.keys(res.data).slice(0, 15);
+        }
         const list = extractList(res.data);
         attempts.push({ args: { showAll: true, page }, ok: true, count: list.length });
         if (!list.length) {
@@ -1326,17 +1402,17 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
             ? res.data.curatedCategories
             : Array.isArray(res.data?.data?.categories)
             ? res.data.data.categories
+            : Array.isArray(res.data?.response?.categories)
+            ? res.data.response.categories
             : [];
           if (page === 1 && cats.length) {
-            for (const cat of cats.slice(0, 10)) {
-              const cid = cat.curatedCategoryId || cat.categoryId || cat.id;
-              if (!cid) continue;
-              try {
-                const cRes = await callBrowseSafe({ curatedCategoryId: cid });
-                allProducts.push(...extractList(cRes.data));
-              } catch {}
-            }
+            await fetchCategoriesInParallel(cats);
           }
+          break;
+        }
+        const looksLikeCategories = page === 1 && list.every((x) => x && (x.curatedCategoryId || x.categoryId) && !x.price && !x.sellingPrice && !x.basePrice);
+        if (looksLikeCategories) {
+          await fetchCategoriesInParallel(list);
           break;
         }
         allProducts.push(...list);
@@ -1349,23 +1425,27 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       }
     }
 
-    // If primary showAll browse-menu yielded zero items, probe alternate valid browse-menu shapes once
+    // If primary showAll browse-menu yielded zero items, probe alternate valid browse-menu shapes
     if (!allProducts.length) {
-      for (const fallbackArgs of [{ action: 'CURATED_CATEGORIES' }, { storeId: storeInfo.storeId }, {}]) {
+      const fallbacks = [
+        { action: 'CURATED_CATEGORIES' },
+        { action: 'CURATED_PRODUCTS' },
+        { action: 'SUB_CATEGORIES' },
+        ...(storeInfo.storeId ? [{ storeId: storeInfo.storeId }] : []),
+        {}
+      ];
+      for (const fallbackArgs of fallbacks) {
         try {
           const fbRes = await callBrowseSafe(fallbackArgs);
+          if (fbRes.data && typeof fbRes.data === 'object') {
+            sampleKeys[fallbackArgs.action || 'fallback'] = Object.keys(fbRes.data).slice(0, 15);
+          }
           const fbList = extractList(fbRes.data);
           attempts.push({ args: fallbackArgs, ok: true, count: fbList.length });
           if (fbList.length) {
-            const firstCats = fbList.filter((x) => x && (x.curatedCategoryId || x.categoryId) && !x.price && !x.sellingPrice);
+            const firstCats = fbList.filter((x) => x && (x.curatedCategoryId || x.categoryId) && !x.price && !x.sellingPrice && !x.basePrice);
             if (firstCats.length) {
-              for (const cat of firstCats.slice(0, 10)) {
-                const cid = cat.curatedCategoryId || cat.categoryId;
-                try {
-                  const cRes = await callBrowseSafe({ curatedCategoryId: cid });
-                  allProducts.push(...extractList(cRes.data));
-                } catch {}
-              }
+              await fetchCategoriesInParallel(firstCats);
             } else {
               allProducts.push(...fbList);
             }
@@ -1385,15 +1465,21 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     let bestsellers = [];
     try {
       const comboRes = await callMenuToolSafe('get-combos', {});
+      if (comboRes.data && typeof comboRes.data === 'object') sampleKeys.combos = Object.keys(comboRes.data).slice(0, 15);
       combos = extractList(comboRes.data);
-    } catch {}
+    } catch (cErr) {
+      attempts.push({ tool: 'get-combos', ok: false, error: cErr.message });
+    }
     try {
       const bestRes = await callMenuToolSafe('get-bestsellers', { type: 'BESTSELLER' });
+      if (bestRes.data && typeof bestRes.data === 'object') sampleKeys.bestsellers = Object.keys(bestRes.data).slice(0, 15);
       bestsellers = extractList(bestRes.data);
-    } catch {}
+    } catch (bErr) {
+      attempts.push({ tool: 'get-bestsellers', ok: false, error: bErr.message });
+    }
 
     const normalized = normalizeLiveMcpMenu({
-      store: storeInfo,
+      store: { ...storeInfo, cacheKey: key },
       rawProducts: allProducts,
       rawCombos: combos,
       rawBestsellers: bestsellers
@@ -1413,12 +1499,14 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       else normalized.menuWarning = `Some catalog items could not refresh: ${menuError}`;
     }
     normalized.menuDebug = {
-      storeId: key,
+      cacheKey: key,
+      storeId: storeInfo.storeId || '',
       menuError: menuError || null,
       rawProductsCount: allProducts.length,
       combosCount: combos.length,
       bestsellersCount: bestsellers.length,
-      attempts,
+      sampleKeys,
+      attempts: attempts.slice(0, 20),
       toolNames: liveToolsList.map((t) => t.name),
       hasCartId: Boolean(session?.cartId)
     };
@@ -1426,6 +1514,9 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     await captureAndCacheMenuImages(normalized, userId);
     if (normalized.items.length > 0 || !cached?.items?.length) {
       store.state.menuCache[key] = normalized;
+      if (storeInfo.storeId && storeInfo.storeId !== key) {
+        store.state.menuCache[storeInfo.storeId] = normalized;
+      }
       store.saveSoon();
     }
     return { ...normalized, fromCache: false };

@@ -687,7 +687,8 @@ app.post('/api/orders', requireAuth, async (req, res) => {
     if (!addrCheck.ok) {
       return res.status(400).json({ field: addrCheck.field, error: addrCheck.error });
     }
-    const menuData = store.state.menuCache[String(storeId || '')];
+    const menuKey = String(storeId || req.body?.cacheKey || '').trim();
+    const menuData = store.state.menuCache[menuKey];
     if (!menuData || !menuData.items?.length) {
       return res.status(400).json({ error: 'Live store menu is not loaded yet. Connect Domino\'s MCP proxy and resolve a deliverable location first.' });
     }

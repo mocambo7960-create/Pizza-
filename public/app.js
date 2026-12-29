@@ -775,7 +775,7 @@
           : `Showing ${m?.items?.length || 0} live available items · Prices & stock sync automatically (${fmtTime(m?.syncedAt)})`
         : 'Domino\'s does not deliver to this GPS location yet.';
       $('heroEtaLabel').textContent = deliverable && s.etaMinutes ? `${s.etaMinutes} min ETA` : 'Live Store Sync';
-      $('heroStoreBadge').textContent = deliverable ? `Store ${s.storeId}` : 'Unavailable';
+      $('heroStoreBadge').textContent = deliverable ? (s.storeId ? `Store ${s.storeId}` : 'Live Store') : 'Unavailable';
       $('unserviceableQueryLabel').textContent = state.lastQuery || s.city || 'this area';
       $('unserviceableDetail').textContent = s.rawMessage
         ? `Domino's returned: ${s.rawMessage}`
@@ -794,7 +794,7 @@
       $('menuGrid').innerHTML = `
         <div class="surface empty-card menu-grid-span">
           <span class="setup-badge">MENU SYNC ERROR</span>
-          <h3>Store ${esc(s.storeId)} is deliverable, but the live menu couldn't load</h3>
+          <h3>${esc(s.storeId ? `Store ${s.storeId}` : s.name || 'Your store')} is deliverable, but the live menu couldn't load</h3>
           <p class="muted">${esc(isAdmin ? m.menuError : 'We could not load live items for this store right now. Please tap Retry Menu Sync in a moment.')}</p>
           <div class="btn-row center-row mt-12">
             <button class="btn btn-primary" id="menuErrorRetryBtn" type="button">↻ Retry Menu Sync</button>
@@ -802,7 +802,7 @@
           </div>
         </div>`;
       $('menuErrorRetryBtn')?.addEventListener('click', () =>
-        resolveLocation(state.lastResolvePayload || { searchQuery: s.storeId }, true)
+        resolveLocation(state.lastResolvePayload || { searchQuery: s.storeId || s.city }, true)
       );
       $('menuCopyDebugBtn')?.addEventListener('click', async () => {
         try {
@@ -1535,7 +1535,7 @@
     const payMethod = document.querySelector('input[name="payMethod"]:checked')?.value || 'qr_direct';
     const shouldSaveAddr = Boolean($('saveNewAddrCheck')?.checked);
     const payload = {
-      storeId: state.store?.storeId,
+      storeId: state.store?.storeId || state.store?.cacheKey || '',
       orderKind: isBulk ? 'bulk' : 'single',
       paymentMethod: payMethod,
       address: addr,
