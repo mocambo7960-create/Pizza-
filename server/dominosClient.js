@@ -1497,8 +1497,26 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
           throw decorateError(err, resp.data, resp.argsSent);
         }
 
+        if (parsed.store?.deliverable && !parsed.store.storeId && session) {
+          try {
+            const cResp = await callDominosTool('get-combos', {}, session, { userId, skipUserLimit: true, skipStoreCapture: true });
+            const sid = deepFindValue(cResp.data, ['storeId', 'storeCode', 'store_id', 'store_code'], 4);
+            if (sid && (typeof sid === 'string' || typeof sid === 'number')) {
+              parsed.store.storeId = String(sid).trim();
+              parsed.store.cacheKey = parsed.store.storeId;
+              if (!parsed.store.name || parsed.store.name.startsWith("Domino's Delivery")) {
+                parsed.store.name = `Domino's Store ${parsed.store.storeId}`;
+              }
+            }
+          } catch {
+            // syncLiveMenuForStore also runs Step 0 recovery if needed
+          }
+        }
+
         const out = { source: 'live_mcp', geo, store: parsed.store, assignedSessionLabel: session?.label || null };
-        locationStoreCache.set(locKey, { at: Date.now(), result: out });
+        if (parsed.store?.storeId || !parsed.store?.deliverable) {
+          locationStoreCache.set(locKey, { at: Date.now(), result: out });
+        }
         if (locationStoreCache.size > 200) {
           const oldestKey = locationStoreCache.keys().next().value;
           locationStoreCache.delete(oldestKey);
@@ -2025,8 +2043,71 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       }
     };
 
+    // Step 0: Resolve real storeId BEFORE calling browse-menu (Domino's browse-menu strictly requires BOTH storeId & cartId!)
+    let prefetchedComboRes = null;
+    if (!storeInfo.storeId && session && !hitRateLimit) {
+      if (!session.cartId) {
+        try {
+          const disc = await obtainCartIdForSession(session, { userId, skipStoreCapture: true, geo: storeInfo });
+          if (disc.sessionExpired) {
+            menuError = disc.sessionExpiredMessage || "Domino's session expired. Re-verify OTP in Admin → Sessions & Live OTP.";
+          }
+        } catch (discErr) {
+          if (isRateLimitErr(discErr)) hitRateLimit = true;
+        }
+      }
+      const hasCoordsNow =
+        storeInfo?.lat !== null &&
+        storeInfo?.lat !== undefined &&
+        storeInfo?.lng !== null &&
+        storeInfo?.lng !== undefined &&
+        Number.isFinite(Number(storeInfo.lat)) &&
+        Number.isFinite(Number(storeInfo.lng));
+      if (!storeInfo.storeId && session.cartId && hasCoordsNow && !hitRateLimit) {
+        try {
+          const rStore = await callMenuToolSafe('resolve-delivery-store', {
+            cartId: String(session.cartId),
+            latitude: String(storeInfo.lat),
+            longitude: String(storeInfo.lng)
+          });
+          attempts.push({ tool: 'resolve-delivery-store:pre', ok: !rStore.inlineError, storeIdFound: storeInfo.storeId || null, ...(rStore.inlineError ? { error: rStore.inlineError } : {}) });
+        } catch (rsErr) {
+          attempts.push({ tool: 'resolve-delivery-store:pre', ok: false, error: rsErr.message });
+          if (isRateLimitErr(rsErr)) hitRateLimit = true;
+        }
+      }
+      if (!storeInfo.storeId && !hitRateLimit) {
+        try {
+          prefetchedComboRes = await callMenuToolSafe('get-combos', {});
+          if (prefetchedComboRes.data && typeof prefetchedComboRes.data === 'object') {
+            sampleKeys.combos = Object.keys(prefetchedComboRes.data).slice(0, 15);
+          }
+          attempts.push({
+            tool: 'get-combos:pre',
+            ok: !prefetchedComboRes.inlineError,
+            storeIdFound: storeInfo.storeId || null,
+            ...(prefetchedComboRes.inlineError ? { error: prefetchedComboRes.inlineError } : {})
+          });
+        } catch (cPreErr) {
+          attempts.push({ tool: 'get-combos:pre', ok: false, error: cPreErr.message });
+          if (isRateLimitErr(cPreErr)) hitRateLimit = true;
+        }
+      }
+      if (storeInfo.storeId) {
+        storeInfo.cacheKey = String(storeInfo.storeId);
+        if (!storeInfo.name || storeInfo.name.startsWith("Domino's Delivery")) {
+          storeInfo.name = `Domino's Store ${storeInfo.storeId}`;
+        }
+      }
+    }
+
+    const browseReady = Boolean(buildBaseStoreArgs().storeId);
+    if (!browseReady && !menuError) {
+      menuError = 'Could not determine Domino\'s storeId for these coordinates yet (browse-menu requires both storeId and cartId). Verify an active OTP session or retry location.';
+    }
+
     const browsePageSize = 50;
-    while (page <= Math.min(maxPages, 5) && !hitRateLimit) {
+    while (browseReady && page <= Math.min(maxPages, 5) && !hitRateLimit) {
       const pageArgs = { showAll: true, page, pageSize: browsePageSize };
       try {
         const res = await callBrowseSafe(pageArgs);
@@ -2073,7 +2154,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     }
 
     // If primary showAll browse-menu yielded zero items, probe ONLY real schema-supported shapes
-    if (!allProducts.length && !hitRateLimit) {
+    if (browseReady && !allProducts.length && !hitRateLimit) {
       const liveSummary = getBrowseSchemaSummary();
       const liveProps = Object.keys(liveSummary?.properties || {});
       const fallbacks = [
@@ -2120,7 +2201,9 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
 
     let combos = [];
     let bestsellers = [];
-    if (!hitRateLimit) {
+    if (prefetchedComboRes) {
+      if (!prefetchedComboRes.inlineError) combos = extractList(prefetchedComboRes.data);
+    } else if (!hitRateLimit) {
       try {
         const comboRes = await callMenuToolSafe('get-combos', {});
         if (comboRes.data && typeof comboRes.data === 'object') sampleKeys.combos = Object.keys(comboRes.data).slice(0, 15);
@@ -2134,7 +2217,12 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     if (!hitRateLimit) {
       try {
         const bestRes = await callMenuToolSafe('get-bestsellers', { type: 'BESTSELLER' });
-        if (bestRes.data && typeof bestRes.data === 'object') sampleKeys.bestsellers = Object.keys(bestRes.data).slice(0, 15);
+        if (bestRes.data && typeof bestRes.data === 'object') {
+          sampleKeys.bestsellers = Object.keys(bestRes.data).slice(0, 15);
+          if (bestRes.data.data && typeof bestRes.data.data === 'object' && !Array.isArray(bestRes.data.data)) {
+            sampleKeys.bestsellersDataKeys = Object.keys(bestRes.data.data).slice(0, 15);
+          }
+        }
         if (bestRes.inlineError) attempts.push({ tool: 'get-bestsellers', ok: false, error: bestRes.inlineError });
         else bestsellers = extractList(bestRes.data);
       } catch (bErr) {
