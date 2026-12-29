@@ -468,7 +468,25 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-w
 .addr-card-body { font-size: 12.5px; color: var(--ink-2); line-height: 1.45; }
 .addr-card-rec { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .addr-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-top: 6px; border-top: 1px solid #f1eee8; margin-top: 2px; }
-.addr-editor { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 13px; padding: 14px; animation: riseIn .18s var(--ease); }
+.addr-editor { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 14px; padding: 15px; animation: riseIn .18s var(--ease); }
+.addr-editor-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.req-star { color: var(--red); font-weight: 800; }
+.field-label { display: block; font-size: 12px; font-weight: 700; color: var(--ink-2); }
+.type-pills { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.type-pill { border: 1px solid var(--line); background: #fff; color: var(--ink-2); border-radius: 9px; padding: 7px 10px; font-size: 12px; font-weight: 700; cursor: pointer; text-align: center; transition: all .14s var(--ease); }
+.type-pill:hover { border-color: var(--cobalt); color: var(--cobalt); }
+.type-pill.active { background: var(--ink); border-color: var(--ink); color: #fff; box-shadow: 0 2px 8px rgba(11, 18, 32, 0.16); }
+.gps-pin-chip { display: inline-flex; align-items: center; gap: 6px; width: fit-content; font-family: var(--mono); font-size: 10.5px; font-weight: 700; color: var(--emerald); background: #e6f6f0; border: 1px solid #a7f3d0; border-radius: 999px; padding: 4px 10px; }
+.field-wrap { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.field-err { font-size: 11px; font-weight: 600; color: #b91c1c; min-height: 0; line-height: 1.3; }
+.field-err:empty { display: none; }
+input.input-invalid, select.input-invalid, textarea.input-invalid, .phone-input-group.input-invalid { border-color: var(--red) !important; background: #fff7f7 !important; box-shadow: 0 0 0 3px rgba(225, 29, 46, 0.12) !important; }
+.receiver-box { background: #ffffff; border: 1px solid var(--line); border-radius: 12px; padding: 12px; transition: border-color .16s var(--ease), background .16s var(--ease); }
+.receiver-box.someone-else { border-color: #f59e0b; background: #fffbeb; }
+.addr-preview-box { background: linear-gradient(135deg, #0b1220 0%, #172540 100%); color: #e2e8f0; border-radius: 11px; padding: 11px 13px; }
+.addr-preview-box small { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 700; color: #93c5fd; margin-bottom: 3px; }
+.addr-preview-box p { font-size: 12px; line-height: 1.45; color: #fff; margin: 0; }
+.addr-preview-box p.muted { color: #94a3b8; }
 
 /* ---------- Checkout Saved Address Picker & Inline Steppers ---------- */
 .saved-addr-wrap { background: #f8fbff; border: 1px solid #dbeafe; border-radius: 11px; padding: 10px 11px; }

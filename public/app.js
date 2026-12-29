@@ -973,16 +973,234 @@
     }
   }
 
-  // ---------- Profile, My Addresses Book & Bulk Order Option ----------
+  // ---------- Profile, My Addresses Book & Shared Address Formatting/Validation ----------
+  const cleanAddrText = (v, max = 140) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+  function normIndianPhone(raw) {
+    let digits = String(raw ?? '').replace(/\D/g, '');
+    if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+    else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+    return digits.slice(0, 10);
+  }
+
+  function normPincode(raw) {
+    return String(raw ?? '').replace(/\D/g, '').slice(0, 6);
+  }
+
+  function formatIndianPhone(raw) {
+    const d = normIndianPhone(raw);
+    if (d.length !== 10) return raw ? String(raw) : '';
+    return `+91 ${d.slice(0, 5)} ${d.slice(5)}`;
+  }
+
+  function formatAddressLine(a = {}) {
+    const head = [a.houseNo, a.floorTower, a.street].map((x) => cleanAddrText(x)).filter(Boolean).join(', ');
+    const lm = cleanAddrText(a.landmark);
+    const lmPart = lm ? (/^(near|opp|opposite|behind|next to|beside)\b/i.test(lm) ? lm : `Near ${lm}`) : '';
+    const tail = [cleanAddrText(a.city), normPincode(a.pincode)].filter(Boolean).join(' - ');
+    return [head, lmPart, tail].filter(Boolean).join(', ');
+  }
+
+  function setFieldError(inputId, msg = '') {
+    const input = $(inputId);
+    const errEl = document.querySelector(`[data-err-for="${inputId}"]`);
+    if (errEl) errEl.textContent = msg || '';
+    if (!input) return;
+    const phoneGroup = input.closest('.phone-input-group');
+    if (phoneGroup) phoneGroup.classList.toggle('input-invalid', Boolean(msg));
+    input.classList.toggle('input-invalid', Boolean(msg));
+  }
+
+  function clearFieldErrors(ids = []) {
+    ids.forEach((id) => setFieldError(id, ''));
+  }
+
+  function syncTypePills(pillsId, selectId, value = 'Home') {
+    const safeVal = ['Home', 'Work', 'Hostel', 'Other'].includes(value) ? value : 'Home';
+    if ($(selectId)) $(selectId).value = safeVal;
+    const container = $(pillsId);
+    if (!container) return;
+    container.querySelectorAll('.type-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.typeVal === safeVal);
+    });
+  }
+
+  function updateGpsPinTag(tagId, lat, lng) {
+    const el = $(tagId);
+    if (!el) return;
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    if (lat !== '' && lat !== null && lat !== undefined && lng !== '' && lng !== null && lng !== undefined && Number.isFinite(nLat) && Number.isFinite(nLng)) {
+      el.textContent = `GPS pinned: ${nLat.toFixed(5)}, ${nLng.toFixed(5)}`;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+
+  function updateSomeoneElseUI(mode = 'profile') {
+    const isProf = mode === 'profile';
+    const checked = Boolean($(isProf ? 'profForSomeoneElse' : 'recSomeoneElse')?.checked);
+    const box = $(isProf ? 'profReceiverBox' : 'checkoutReceiverBox');
+    const badge = $(isProf ? 'profSomeoneElseBadge' : 'recSomeoneElseBadge');
+    const nameInput = $(isProf ? 'profRecName' : 'recName');
+    const phoneInput = $(isProf ? 'profRecPhone' : 'recPhone');
+    if (box) box.classList.toggle('someone-else', checked);
+    if (badge) badge.classList.toggle('hidden', !checked);
+    if (nameInput) nameInput.placeholder = checked ? "Their full name *" : 'Full name';
+    if (phoneInput) phoneInput.placeholder = checked ? "Their 10-digit mobile" : '9876543210';
+    const nameLabel = $(isProf ? 'profRecNameLabel' : 'recNameLabel');
+    const phoneLabel = $(isProf ? 'profRecPhoneLabel' : 'recPhoneLabel');
+    if (nameLabel && nameLabel.firstChild?.nodeType === 3) {
+      nameLabel.firstChild.textContent = checked ? "Receiver Name (Someone Else) " : 'Receiver Name ';
+    }
+    if (phoneLabel && phoneLabel.firstChild?.nodeType === 3) {
+      phoneLabel.firstChild.textContent = checked ? "Receiver Mobile (Someone Else) " : 'Receiver Mobile ';
+    }
+  }
+
+  function updateAddressPreview(mode = 'profile') {
+    const isProf = mode === 'profile';
+    const out = $(isProf ? 'profAddrPreviewText' : 'checkoutAddrPreviewText');
+    if (!out) return;
+    const addr = {
+      houseNo: $(isProf ? 'profHouse' : 'addrHouse')?.value || '',
+      floorTower: $(isProf ? 'profFloor' : 'addrFloor')?.value || '',
+      street: $(isProf ? 'profStreet' : 'addrStreet')?.value || '',
+      landmark: $(isProf ? 'profLandmark' : 'addrLandmark')?.value || '',
+      city: $(isProf ? 'profCity' : 'addrCity')?.value || '',
+      pincode: $(isProf ? 'profPincode' : 'addrPincode')?.value || ''
+    };
+    const formatted = formatAddressLine(addr);
+    const notes = cleanAddrText($(isProf ? 'profInstructions' : 'addrInstructions')?.value || '');
+    const recName = cleanAddrText($(isProf ? 'profRecName' : 'recName')?.value || '');
+    const recPhone = formatIndianPhone($(isProf ? 'profRecPhone' : 'recPhone')?.value || '');
+    const someone = Boolean($(isProf ? 'profForSomeoneElse' : 'recSomeoneElse')?.checked);
+    if (!formatted) {
+      out.classList.add('muted');
+      out.textContent = 'Fill house no, landmark, city & pincode to preview.';
+      return;
+    }
+    out.classList.remove('muted');
+    const recText = recName || recPhone ? ` · ${someone ? 'Deliver to' : 'Call'} ${[recName, recPhone].filter(Boolean).join(' ')}` : '';
+    out.textContent = `${formatted}${notes ? ` (Note: ${notes})` : ''}${recText}`;
+  }
+
+  function validateAddressFormFields(vals, ids, { requireReceiver = false } = {}) {
+    clearFieldErrors(Object.values(ids).filter(Boolean));
+    const errs = [];
+    const addErr = (id, msg) => {
+      if (id) setFieldError(id, msg);
+      errs.push({ id, msg });
+    };
+
+    if (!vals.houseNo || vals.houseNo.length < 2) {
+      addErr(ids.houseNo, 'Enter a valid Flat / House No (at least 2 characters).');
+    }
+    if (!vals.landmark || vals.landmark.length < 3) {
+      addErr(ids.landmark, 'Enter a clear Landmark (at least 3 characters) for the rider.');
+    }
+    if (!vals.city || vals.city.length < 2 || !/[a-zA-Z]/.test(vals.city)) {
+      addErr(ids.city, 'Enter a valid city name.');
+    }
+    if (!/^[1-9]\d{5}$/.test(vals.pincode)) {
+      addErr(ids.pincode, 'Enter a valid 6-digit Indian pincode (starts with 1–9).');
+    }
+
+    const mustHaveReceiver = requireReceiver || Boolean(vals.forSomeoneElse);
+    if (mustHaveReceiver && (!vals.receiverName || vals.receiverName.length < 2)) {
+      addErr(ids.receiverName, vals.forSomeoneElse ? "Enter the receiver's full name." : 'Receiver name is required (min 2 chars).');
+    } else if (vals.receiverName && vals.receiverName.length < 2) {
+      addErr(ids.receiverName, 'Receiver name must be at least 2 characters.');
+    }
+
+    if (mustHaveReceiver && !/^[6-9]\d{9}$/.test(vals.receiverPhone)) {
+      addErr(ids.receiverPhone, 'Enter a valid 10-digit Indian mobile (starts with 6–9).');
+    } else if (vals.receiverPhone && !/^[6-9]\d{9}$/.test(vals.receiverPhone)) {
+      addErr(ids.receiverPhone, 'Must be a valid 10-digit Indian mobile (starts with 6–9).');
+    }
+
+    if (ids.altPhone && vals.altPhone) {
+      if (!/^[6-9]\d{9}$/.test(vals.altPhone)) {
+        addErr(ids.altPhone, 'Backup mobile must be 10 digits (starts with 6–9).');
+      } else if (vals.altPhone === vals.receiverPhone) {
+        addErr(ids.altPhone, 'Alternate phone must be different from primary mobile.');
+      }
+    }
+
+    if (errs.length) {
+      const firstId = errs[0].id;
+      if (firstId && $(firstId)) {
+        $(firstId).focus({ preventScroll: false });
+        $(firstId).scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      return { ok: false, firstError: errs[0].msg };
+    }
+    return { ok: true };
+  }
+
+  function fillAddressFromGps(btnEl, targets, mode = 'profile') {
+    if (!navigator.geolocation) return toast('GPS geolocation is not supported by this browser.', 'error');
+    const origHtml = btnEl.innerHTML;
+    btnEl.disabled = true;
+    btnEl.textContent = 'Locating…';
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const { latitude, longitude } = pos.coords;
+          const r = await api(`/api/location/reverse?lat=${encodeURIComponent(latitude)}&lng=${encodeURIComponent(longitude)}`);
+          const p = r.place || {};
+          if (p.road || p.suburb) $(targets.street).value = [p.road, p.suburb].filter(Boolean).join(', ');
+          if (p.city) {
+            $(targets.city).value = p.city;
+            setFieldError(targets.city, '');
+          }
+          if (p.pincode) {
+            $(targets.pincode).value = normPincode(p.pincode);
+            setFieldError(targets.pincode, '');
+          }
+          if (!$(targets.landmark).value && p.name) {
+            $(targets.landmark).value = p.name;
+            setFieldError(targets.landmark, '');
+          }
+          if ($(targets.lat)) $(targets.lat).value = String(latitude);
+          if ($(targets.lng)) $(targets.lng).value = String(longitude);
+          updateGpsPinTag(targets.gpsTag, latitude, longitude);
+          updateAddressPreview(mode);
+          toast(`Filled area from GPS (${p.city || 'detected'}${p.pincode ? ` - ${p.pincode}` : ''})`, 'success');
+        } catch (err) {
+          toast(err.message || 'Could not resolve GPS address.', 'error');
+        } finally {
+          btnEl.disabled = false;
+          btnEl.innerHTML = origHtml;
+        }
+      },
+      (err) => {
+        btnEl.disabled = false;
+        btnEl.innerHTML = origHtml;
+        toast(err.message || 'Location permission denied.', 'error');
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
+    );
+  }
+
   function resetAddressEditor() {
     if (!$('addressEditorForm')) return;
     $('addressEditorForm').reset();
     $('editAddrId').value = '';
+    if ($('profAddrLat')) $('profAddrLat').value = '';
+    if ($('profAddrLng')) $('profAddrLng').value = '';
+    updateGpsPinTag('profAddrGpsTag', '', '');
+    syncTypePills('profAddrTypePills', 'profAddrType', 'Home');
+    clearFieldErrors(['profHouse', 'profLandmark', 'profCity', 'profPincode', 'profRecName', 'profRecPhone']);
     $('addrEditorTitle').textContent = 'Add New Address';
     $('saveAddressBtn').textContent = 'Save Address';
     $('profAddrDefault').checked = (state.addresses || []).length === 0;
     $('profCity').value = state.store?.city || '';
-    $('profPincode').value = state.store?.pincode || '';
+    $('profPincode').value = normPincode(state.store?.pincode || '');
+    updateSomeoneElseUI('profile');
+    updateAddressPreview('profile');
     $('addressEditorForm').classList.add('hidden');
   }
 
@@ -991,26 +1209,33 @@
     const form = $('addressEditorForm');
     if (!form) return;
     if (addr) {
+      clearFieldErrors(['profHouse', 'profLandmark', 'profCity', 'profPincode', 'profRecName', 'profRecPhone']);
       $('editAddrId').value = addr.id || '';
       $('addrEditorTitle').textContent = `Edit ${addr.label || addr.addressType || 'Address'}`;
       $('saveAddressBtn').textContent = 'Update Address';
       $('profAddrLabel').value = addr.label || '';
-      $('profAddrType').value = addr.addressType || 'Home';
+      syncTypePills('profAddrTypePills', 'profAddrType', addr.addressType || 'Home');
       $('profHouse').value = addr.houseNo || '';
       $('profFloor').value = addr.floorTower || '';
       $('profStreet').value = addr.street || '';
       $('profLandmark').value = addr.landmark || '';
       $('profCity').value = addr.city || '';
-      $('profPincode').value = addr.pincode || '';
+      $('profPincode').value = normPincode(addr.pincode || '');
       $('profInstructions').value = addr.instructions || '';
       $('profForSomeoneElse').checked = Boolean(addr.forSomeoneElse);
       $('profRecName').value = addr.receiverName || '';
-      $('profRecPhone').value = addr.receiverPhone || '';
+      $('profRecPhone').value = normIndianPhone(addr.receiverPhone || '');
       $('profAddrDefault').checked = Boolean(addr.isDefault);
+      if ($('profAddrLat')) $('profAddrLat').value = addr.lat ?? '';
+      if ($('profAddrLng')) $('profAddrLng').value = addr.lng ?? '';
+      updateGpsPinTag('profAddrGpsTag', addr.lat, addr.lng);
+      updateSomeoneElseUI('profile');
+      updateAddressPreview('profile');
     } else {
       resetAddressEditor();
       $('profRecName').value = state.user?.name || '';
-      $('profRecPhone').value = $('profPhone')?.value?.trim() || '';
+      $('profRecPhone').value = normIndianPhone($('profPhone')?.value || '');
+      updateAddressPreview('profile');
     }
     form.classList.remove('hidden');
     form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1019,19 +1244,27 @@
   function applyAddressToCheckout(addr, markActive = true) {
     if (!addr) return;
     if (markActive) state.selectedCheckoutAddrId = addr.id || '';
+    clearFieldErrors(['addrHouse', 'addrLandmark', 'addrCity', 'addrPincode', 'recName', 'recPhone', 'recAltPhone']);
     if ($('addrHouse')) $('addrHouse').value = addr.houseNo || '';
     if ($('addrFloor')) $('addrFloor').value = addr.floorTower || '';
     if ($('addrStreet')) $('addrStreet').value = addr.street || '';
     if ($('addrLandmark')) $('addrLandmark').value = addr.landmark || '';
     if ($('addrCity')) $('addrCity').value = addr.city || state.store?.city || '';
-    if ($('addrPincode')) $('addrPincode').value = addr.pincode || state.store?.pincode || '';
-    if ($('addrType')) $('addrType').value = addr.addressType || 'Home';
+    if ($('addrPincode')) $('addrPincode').value = normPincode(addr.pincode || state.store?.pincode || '');
+    syncTypePills('checkoutAddrTypePills', 'addrType', addr.addressType || 'Home');
     if ($('addrInstructions')) $('addrInstructions').value = addr.instructions || '';
+    if ($('addrLat')) $('addrLat').value = addr.lat ?? '';
+    if ($('addrLng')) $('addrLng').value = addr.lng ?? '';
+    updateGpsPinTag('checkoutAddrGpsTag', addr.lat, addr.lng);
     if ($('recSomeoneElse')) $('recSomeoneElse').checked = Boolean(addr.forSomeoneElse);
     if (addr.receiverName && $('recName')) $('recName').value = addr.receiverName;
     else if (state.user?.name && $('recName') && !$('recName').value) $('recName').value = state.user.name;
-    if (addr.receiverPhone && $('recPhone')) $('recPhone').value = addr.receiverPhone;
+    if (addr.receiverPhone && $('recPhone')) $('recPhone').value = normIndianPhone(addr.receiverPhone);
+    if (addr.altPhone && $('recAltPhone')) $('recAltPhone').value = normIndianPhone(addr.altPhone);
     if ($('saveNewAddrCheck')) $('saveNewAddrCheck').checked = false;
+    $('saveNewAddrLabelWrap')?.classList.add('hidden');
+    updateSomeoneElseUI('checkout');
+    updateAddressPreview('checkout');
     renderCheckoutSavedAddresses();
   }
 
@@ -1047,17 +1280,18 @@
       return;
     }
     if (!addrs.length) {
-      listEl.innerHTML = '<div class="addr-empty muted small">No saved addresses yet. Click <strong>+ Add Address</strong> above (or fill from Current GPS) to save one for 1-tap checkout.</div>';
+      listEl.innerHTML = '<div class="addr-empty muted small">No saved addresses yet. Click <strong>+ Add Address</strong> above (or fill from GPS) to save one for 1-tap checkout.</div>';
       return;
     }
 
     listEl.innerHTML = addrs
       .map((a) => {
-        const line1 = [a.houseNo, a.floorTower, a.street].filter(Boolean).join(', ');
-        const line2 = [`Near ${a.landmark}`, [a.city, a.pincode].filter(Boolean).join(' - ')].filter(Boolean).join(' · ');
-        const recLine = a.receiverName || a.receiverPhone
-          ? `${a.forSomeoneElse ? 'For someone else: ' : 'Receiver: '}${[a.receiverName, a.receiverPhone].filter(Boolean).join(' · ')}`
+        const formatted = a.formattedAddress || formatAddressLine(a);
+        const recPhoneFmt = formatIndianPhone(a.receiverPhone);
+        const recLine = a.receiverName || recPhoneFmt
+          ? `${a.forSomeoneElse ? 'Deliver to: ' : 'Receiver: '}${[a.receiverName, recPhoneFmt].filter(Boolean).join(' · ')}`
           : '';
+        const hasGps = Number.isFinite(Number(a.lat)) && Number.isFinite(Number(a.lng)) && a.lat !== null && a.lng !== null;
         return `
         <div class="addr-card ${a.isDefault ? 'default' : ''}">
           <div class="addr-card-hd">
@@ -1065,9 +1299,11 @@
               <strong>${esc(a.label || a.addressType || 'Address')}</strong>
               <span class="badge ${a.addressType === 'Work' ? 'b-blue' : a.addressType === 'Hostel' ? 'b-amber' : 'b-dark'}">${esc(a.addressType || 'Home')}</span>
               ${a.isDefault ? '<span class="badge b-green">Default</span>' : ''}
+              ${a.forSomeoneElse ? '<span class="badge b-amber">Someone Else</span>' : ''}
+              ${hasGps ? '<span class="badge b-auto">GPS Pinned</span>' : ''}
             </div>
           </div>
-          <div class="addr-card-body">${esc(line1)}<br/>${esc(line2)}${a.instructions ? `<br/><span class="muted small">Note: ${esc(a.instructions)}</span>` : ''}</div>
+          <div class="addr-card-body">${esc(formatted)}${a.instructions ? `<br/><span class="muted small">Note: ${esc(a.instructions)}</span>` : ''}</div>
           ${recLine ? `<div class="addr-card-rec">${esc(recLine)}</div>` : ''}
           <div class="addr-actions">
             <button class="btn btn-cobalt btn-sm" data-addr-use="${esc(a.id)}" type="button">Use for Checkout</button>
@@ -1342,7 +1578,10 @@
     $('checkoutWalletLabel').textContent = `Balance: ${inr2(state.walletBalance)}`;
     if (state.user && !$('recName').value) $('recName').value = state.user.name;
     if (state.store?.city && !$('addrCity').value) $('addrCity').value = state.store.city;
-    if (state.store?.pincode && !$('addrPincode').value) $('addrPincode').value = state.store.pincode;
+    if (state.store?.pincode && !$('addrPincode').value) $('addrPincode').value = normPincode(state.store.pincode);
+    syncTypePills('checkoutAddrTypePills', 'addrType', $('addrType')?.value || 'Home');
+    updateSomeoneElseUI('checkout');
+    updateAddressPreview('checkout');
   }
 
   async function submitOrder() {
@@ -1358,32 +1597,55 @@
       : [];
     if (!legsInput.length) return toast('Add at least one item first.', 'error');
 
+    const rawLat = $('addrLat')?.value;
+    const rawLng = $('addrLng')?.value;
     const addr = {
-      houseNo: $('addrHouse').value.trim(),
-      floorTower: $('addrFloor').value.trim(),
-      street: $('addrStreet').value.trim(),
-      landmark: $('addrLandmark').value.trim(),
-      city: $('addrCity').value.trim(),
-      pincode: $('addrPincode').value.trim(),
-      addressType: $('addrType').value,
-      instructions: $('addrInstructions').value.trim()
+      houseNo: cleanAddrText($('addrHouse').value, 120),
+      floorTower: cleanAddrText($('addrFloor').value, 80),
+      street: cleanAddrText($('addrStreet').value, 140),
+      landmark: cleanAddrText($('addrLandmark').value, 140),
+      city: cleanAddrText($('addrCity').value, 80),
+      pincode: normPincode($('addrPincode').value),
+      addressType: $('addrType').value || 'Home',
+      instructions: cleanAddrText($('addrInstructions').value, 200),
+      lat: rawLat !== '' && rawLat !== undefined ? Number(rawLat) : null,
+      lng: rawLng !== '' && rawLng !== undefined ? Number(rawLng) : null
     };
-    if (!addr.houseNo) { $('addrHouse').focus(); return toast('Flat / House No is required.', 'error'); }
-    if (!addr.landmark) { $('addrLandmark').focus(); return toast('Landmark is required.', 'error'); }
-    if (!addr.city) { $('addrCity').focus(); return toast('City is required.', 'error'); }
-    if (!/^\d{6}$/.test(addr.pincode)) { $('addrPincode').focus(); return toast('Enter a valid 6-digit Indian pincode.', 'error'); }
-
     const receiver = {
       forSomeoneElse: $('recSomeoneElse').checked,
-      name: $('recName').value.trim(),
-      phone: $('recPhone').value.trim(),
-      altPhone: $('recAltPhone').value.trim()
+      name: cleanAddrText($('recName').value, 80),
+      phone: normIndianPhone($('recPhone').value),
+      altPhone: normIndianPhone($('recAltPhone').value)
     };
-    if (!receiver.name) { $('recName').focus(); return toast('Receiver name is required.', 'error'); }
-    if (!/^\+?\d[\d\s-]{7,14}$/.test(receiver.phone)) { $('recPhone').focus(); return toast('Enter a valid receiver mobile number.', 'error'); }
+    $('addrPincode').value = addr.pincode;
+    $('recPhone').value = receiver.phone;
+    $('recAltPhone').value = receiver.altPhone;
+
+    const checkoutIdMap = {
+      houseNo: 'addrHouse',
+      landmark: 'addrLandmark',
+      city: 'addrCity',
+      pincode: 'addrPincode',
+      receiverName: 'recName',
+      receiverPhone: 'recPhone',
+      altPhone: 'recAltPhone'
+    };
+    const v = validateAddressFormFields(
+      {
+        ...addr,
+        forSomeoneElse: receiver.forSomeoneElse,
+        receiverName: receiver.name,
+        receiverPhone: receiver.phone,
+        altPhone: receiver.altPhone
+      },
+      checkoutIdMap,
+      { requireReceiver: true }
+    );
+    if (!v.ok) return toast(v.firstError, 'error');
 
     const payMethod = document.querySelector('input[name="payMethod"]:checked')?.value || 'qr_direct';
     const shouldSaveAddr = Boolean($('saveNewAddrCheck')?.checked);
+    const saveLabel = cleanAddrText($('saveNewAddrLabel')?.value || '', 40) || addr.addressType || 'Saved Address';
     const payload = {
       storeId: state.store?.storeId,
       orderKind: isBulk ? 'bulk' : 'single',
@@ -1397,24 +1659,30 @@
       $('placeOrderSubmitBtn').disabled = true;
       const data = await api('/api/orders', { method: 'POST', body: payload });
       if (shouldSaveAddr) {
-        api('/api/profile/addresses', {
-          method: 'POST',
-          body: {
-            ...addr,
-            label: addr.addressType || 'Saved Address',
-            receiverName: receiver.name,
-            receiverPhone: receiver.phone,
-            forSomeoneElse: receiver.forSomeoneElse,
-            isDefault: state.addresses.length === 0
-          }
-        })
-          .then((saved) => {
-            state.addresses = saved.addresses || state.addresses;
-            if (saved.address?.id) state.selectedCheckoutAddrId = saved.address.id;
-            renderProfileAddresses();
-            renderCheckoutSavedAddresses();
-          })
-          .catch(() => {});
+        try {
+          const saved = await api('/api/profile/addresses', {
+            method: 'POST',
+            body: {
+              ...addr,
+              label: saveLabel,
+              receiverName: receiver.name,
+              receiverPhone: receiver.phone,
+              altPhone: receiver.altPhone,
+              forSomeoneElse: receiver.forSomeoneElse,
+              isDefault: state.addresses.length === 0
+            }
+          });
+          state.addresses = saved.addresses || state.addresses;
+          if (saved.address?.id) state.selectedCheckoutAddrId = saved.address.id;
+          if ($('saveNewAddrCheck')) $('saveNewAddrCheck').checked = false;
+          if ($('saveNewAddrLabel')) $('saveNewAddrLabel').value = '';
+          $('saveNewAddrLabelWrap')?.classList.add('hidden');
+          renderProfileAddresses();
+          renderCheckoutSavedAddresses();
+          toast(`Address saved as "${saveLabel}"`, 'success');
+        } catch (saveErr) {
+          toast(`Order placed, but address could not be saved: ${saveErr.message}`, 'info');
+        }
       }
       state.walletBalance = Number(data.walletBalance || 0);
       renderAuthUI();
@@ -1438,6 +1706,10 @@
         switchView('orders');
       }
     } catch (err) {
+      if (err.data?.field && checkoutIdMap[err.data.field]) {
+        setFieldError(checkoutIdMap[err.data.field], err.message);
+        $(checkoutIdMap[err.data.field])?.focus();
+      }
       toast(err.message, 'error');
     } finally {
       $('placeOrderSubmitBtn').disabled = false;
@@ -2692,13 +2964,34 @@
     // Track
     $('refreshOrdersBtn').addEventListener('click', loadUserOrders);
 
-    // Profile, My Addresses Book & Bulk Option
+    // Profile, My Addresses Book & Checkout Address Formatting/Validation
+    const profAddrIdMap = {
+      houseNo: 'profHouse',
+      landmark: 'profLandmark',
+      city: 'profCity',
+      pincode: 'profPincode',
+      receiverName: 'profRecName',
+      receiverPhone: 'profRecPhone'
+    };
+    const checkoutAddrIdMap = {
+      houseNo: 'addrHouse',
+      landmark: 'addrLandmark',
+      city: 'addrCity',
+      pincode: 'addrPincode',
+      receiverName: 'recName',
+      receiverPhone: 'recPhone',
+      altPhone: 'recAltPhone'
+    };
+
     $('profileNameForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!state.user) return openModal('authModal');
+      const name = cleanAddrText($('profName').value, 80);
+      const phone = normIndianPhone($('profPhone').value);
+      $('profPhone').value = phone;
+      if (!name || name.length < 2) { $('profName').focus(); return toast('Enter your full name (at least 2 characters).', 'error'); }
+      if (phone && !/^[6-9]\d{9}$/.test(phone)) { $('profPhone').focus(); return toast('Enter a valid 10-digit Indian mobile number (starts with 6–9).', 'error'); }
       try {
-        const name = $('profName').value.trim();
-        const phone = $('profPhone').value.trim();
         const r = await api('/api/profile', {
           method: 'PUT',
           body: { name, savedReceiver: { name, phone } }
@@ -2714,63 +3007,118 @@
         toast(err.message, 'error');
       }
     });
+
+    // Address Type pill groups (Profile & Checkout)
+    const bindTypePills = (pillsId, selectId, mode) => {
+      const container = $(pillsId);
+      if (!container) return;
+      container.querySelectorAll('.type-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          syncTypePills(pillsId, selectId, btn.dataset.typeVal);
+          if (mode === 'profile' && !$('profAddrLabel').value.trim()) {
+            $('profAddrLabel').placeholder = `e.g. ${btn.dataset.typeVal}`;
+          }
+          updateAddressPreview(mode);
+        });
+      });
+    };
+    bindTypePills('profAddrTypePills', 'profAddrType', 'profile');
+    bindTypePills('checkoutAddrTypePills', 'addrType', 'checkout');
+
+    // Someone-else toggles & Save-new-address label reveal
+    $('profForSomeoneElse')?.addEventListener('change', () => {
+      updateSomeoneElseUI('profile');
+      updateAddressPreview('profile');
+      clearFieldErrors(['profRecName', 'profRecPhone']);
+    });
+    $('recSomeoneElse')?.addEventListener('change', () => {
+      updateSomeoneElseUI('checkout');
+      updateAddressPreview('checkout');
+      clearFieldErrors(['recName', 'recPhone']);
+    });
+    $('saveNewAddrCheck')?.addEventListener('change', () => {
+      const on = $('saveNewAddrCheck').checked;
+      $('saveNewAddrLabelWrap')?.classList.toggle('hidden', !on);
+      if (on && $('saveNewAddrLabel') && !$('saveNewAddrLabel').value) {
+        $('saveNewAddrLabel').value = $('addrType')?.value || 'Home';
+      }
+    });
+
+    // Live phone / pincode sanitizers, preview updates & clear-on-type errors
+    ['profPhone', 'profRecPhone', 'recPhone', 'recAltPhone'].forEach((id) => {
+      $(id)?.addEventListener('input', () => {
+        const cleaned = normIndianPhone($(id).value);
+        if ($(id).value !== cleaned) $(id).value = cleaned;
+        setFieldError(id, '');
+      });
+    });
+    ['profPincode', 'addrPincode'].forEach((id) => {
+      $(id)?.addEventListener('input', () => {
+        const cleaned = normPincode($(id).value);
+        if ($(id).value !== cleaned) $(id).value = cleaned;
+        setFieldError(id, '');
+      });
+    });
+    ['profHouse', 'profFloor', 'profStreet', 'profLandmark', 'profCity', 'profPincode', 'profInstructions', 'profRecName', 'profRecPhone'].forEach((id) => {
+      $(id)?.addEventListener('input', () => {
+        setFieldError(id, '');
+        updateAddressPreview('profile');
+      });
+    });
+    ['addrHouse', 'addrFloor', 'addrStreet', 'addrLandmark', 'addrCity', 'addrPincode', 'addrInstructions', 'recName', 'recPhone', 'recAltPhone'].forEach((id) => {
+      $(id)?.addEventListener('input', () => {
+        setFieldError(id, '');
+        updateAddressPreview('checkout');
+      });
+    });
+
+    // Profile & Checkout GPS autofill buttons
     $('addAddressToggleBtn').addEventListener('click', () => openAddressEditor(null));
     $('addrCancelEditBtn').addEventListener('click', () => resetAddressEditor());
-    $('addrFillGpsBtn').addEventListener('click', () => {
-      if (!navigator.geolocation) return toast('GPS geolocation is not supported by this browser.', 'error');
-      const btn = $('addrFillGpsBtn');
-      const orig = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = 'Locating…';
-      navigator.geolocation.getCurrentPosition(
-        async (pos) => {
-          try {
-            const { latitude, longitude } = pos.coords;
-            const r = await api(`/api/location/reverse?lat=${encodeURIComponent(latitude)}&lng=${encodeURIComponent(longitude)}`);
-            const p = r.place || {};
-            if (p.road || p.suburb) $('profStreet').value = [p.road, p.suburb].filter(Boolean).join(', ');
-            if (p.city) $('profCity').value = p.city;
-            if (p.pincode) $('profPincode').value = p.pincode;
-            if (!$('profLandmark').value && p.name) $('profLandmark').value = p.name;
-            toast(`Filled area from GPS (${p.city || 'detected'}${p.pincode ? ` ${p.pincode}` : ''})`, 'success');
-          } catch (err) {
-            toast(err.message || 'Could not resolve GPS address.', 'error');
-          } finally {
-            btn.disabled = false;
-            btn.textContent = orig;
-          }
-        },
-        (err) => {
-          btn.disabled = false;
-          btn.textContent = orig;
-          toast(err.message || 'Location permission denied.', 'error');
-        },
-        { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
-      );
-    });
+    $('addrFillGpsBtn').addEventListener('click', () =>
+      fillAddressFromGps(
+        $('addrFillGpsBtn'),
+        { street: 'profStreet', city: 'profCity', pincode: 'profPincode', landmark: 'profLandmark', lat: 'profAddrLat', lng: 'profAddrLng', gpsTag: 'profAddrGpsTag' },
+        'profile'
+      )
+    );
+    $('checkoutFillGpsBtn')?.addEventListener('click', () =>
+      fillAddressFromGps(
+        $('checkoutFillGpsBtn'),
+        { street: 'addrStreet', city: 'addrCity', pincode: 'addrPincode', landmark: 'addrLandmark', lat: 'addrLat', lng: 'addrLng', gpsTag: 'checkoutAddrGpsTag' },
+        'checkout'
+      )
+    );
+
     $('addressEditorForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!state.user) return openModal('authModal');
       const editId = $('editAddrId').value.trim();
+      const rawLat = $('profAddrLat')?.value;
+      const rawLng = $('profAddrLng')?.value;
       const body = {
-        label: $('profAddrLabel').value.trim() || $('profAddrType').value,
-        addressType: $('profAddrType').value,
-        houseNo: $('profHouse').value.trim(),
-        floorTower: $('profFloor').value.trim(),
-        street: $('profStreet').value.trim(),
-        landmark: $('profLandmark').value.trim(),
-        city: $('profCity').value.trim(),
-        pincode: $('profPincode').value.trim(),
-        instructions: $('profInstructions').value.trim(),
+        label: cleanAddrText($('profAddrLabel').value, 40) || $('profAddrType').value,
+        addressType: $('profAddrType').value || 'Home',
+        houseNo: cleanAddrText($('profHouse').value, 120),
+        floorTower: cleanAddrText($('profFloor').value, 80),
+        street: cleanAddrText($('profStreet').value, 140),
+        landmark: cleanAddrText($('profLandmark').value, 140),
+        city: cleanAddrText($('profCity').value, 80),
+        pincode: normPincode($('profPincode').value),
+        instructions: cleanAddrText($('profInstructions').value, 200),
         forSomeoneElse: $('profForSomeoneElse').checked,
-        receiverName: $('profRecName').value.trim(),
-        receiverPhone: $('profRecPhone').value.trim(),
+        receiverName: cleanAddrText($('profRecName').value, 80),
+        receiverPhone: normIndianPhone($('profRecPhone').value),
+        lat: rawLat !== '' && rawLat !== undefined ? Number(rawLat) : null,
+        lng: rawLng !== '' && rawLng !== undefined ? Number(rawLng) : null,
         isDefault: $('profAddrDefault').checked
       };
-      if (!body.houseNo) { $('profHouse').focus(); return toast('Flat / House No is required.', 'error'); }
-      if (!body.landmark) { $('profLandmark').focus(); return toast('Landmark is required.', 'error'); }
-      if (!body.city) { $('profCity').focus(); return toast('City is required.', 'error'); }
-      if (!/^\d{6}$/.test(body.pincode)) { $('profPincode').focus(); return toast('Enter a valid 6-digit Indian pincode.', 'error'); }
+      $('profPincode').value = body.pincode;
+      $('profRecPhone').value = body.receiverPhone;
+
+      const v = validateAddressFormFields(body, profAddrIdMap, { requireReceiver: false });
+      if (!v.ok) return toast(v.firstError, 'error');
+
       try {
         $('saveAddressBtn').disabled = true;
         const r = editId
@@ -2785,6 +3133,10 @@
         renderCheckoutSavedAddresses();
         toast(editId ? 'Address updated!' : 'Address saved to My Addresses!', 'success');
       } catch (err) {
+        if (err.data?.field && profAddrIdMap[err.data.field]) {
+          setFieldError(profAddrIdMap[err.data.field], err.message);
+          $(profAddrIdMap[err.data.field])?.focus();
+        }
         toast(err.message, 'error');
       } finally {
         $('saveAddressBtn').disabled = false;

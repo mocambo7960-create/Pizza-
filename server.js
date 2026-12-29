@@ -426,24 +426,86 @@ app.get('/api/menu', async (req, res) => {
   res.json({ source: cached.source, store: cached.store, menu: cached, rateLimit: getRateLimitSnapshot(user?.id) });
 });
 
-// ---------- User Profile ----------
+// ---------- User Profile & Shared Indian Address Formatting / Validation ----------
+const cleanText = (v, max = 140) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+function normalizeIndianPhoneInput(raw) {
+  let digits = String(raw ?? '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return digits.slice(0, 10);
+}
+
+function normalizePincodeInput(raw) {
+  return String(raw ?? '').replace(/\D/g, '').slice(0, 6);
+}
+
+function formatAddressLine(a = {}) {
+  const head = [a.houseNo, a.floorTower, a.street].map((x) => cleanText(x)).filter(Boolean).join(', ');
+  const lm = cleanText(a.landmark);
+  const lmPart = lm ? (/^(near|opp|opposite|behind|next to|beside)\b/i.test(lm) ? lm : `Near ${lm}`) : '';
+  const tail = [cleanText(a.city), normalizePincodeInput(a.pincode)].filter(Boolean).join(' - ');
+  return [head, lmPart, tail].filter(Boolean).join(', ');
+}
+
 function normalizeSavedAddressInput(raw = {}) {
-  return {
-    label: String(raw.label || raw.addressType || 'Home').trim().slice(0, 40),
-    houseNo: String(raw.houseNo || '').trim().slice(0, 120),
-    floorTower: String(raw.floorTower || '').trim().slice(0, 80),
-    street: String(raw.street || '').trim().slice(0, 140),
-    landmark: String(raw.landmark || '').trim().slice(0, 140),
-    city: String(raw.city || '').trim().slice(0, 80),
-    pincode: String(raw.pincode || '').trim().slice(0, 12),
-    addressType: ['Home', 'Work', 'Hostel', 'Other'].includes(raw.addressType) ? raw.addressType : 'Home',
-    instructions: String(raw.instructions || '').trim().slice(0, 200),
+  const addressType = ['Home', 'Work', 'Hostel', 'Other'].includes(raw.addressType) ? raw.addressType : 'Home';
+  const obj = {
+    label: cleanText(raw.label || addressType, 40) || addressType,
+    houseNo: cleanText(raw.houseNo, 120),
+    floorTower: cleanText(raw.floorTower, 80),
+    street: cleanText(raw.street, 140),
+    landmark: cleanText(raw.landmark, 140),
+    city: cleanText(raw.city, 80),
+    pincode: normalizePincodeInput(raw.pincode),
+    addressType,
+    instructions: cleanText(raw.instructions, 200),
     forSomeoneElse: Boolean(raw.forSomeoneElse),
-    receiverName: String(raw.receiverName || '').trim().slice(0, 80),
-    receiverPhone: String(raw.receiverPhone || '').trim().slice(0, 20),
+    receiverName: cleanText(raw.receiverName, 80),
+    receiverPhone: normalizeIndianPhoneInput(raw.receiverPhone),
+    altPhone: normalizeIndianPhoneInput(raw.altPhone),
     lat: Number.isFinite(Number(raw.lat)) && raw.lat !== null && raw.lat !== '' ? Number(raw.lat) : null,
     lng: Number.isFinite(Number(raw.lng)) && raw.lng !== null && raw.lng !== '' ? Number(raw.lng) : null
   };
+  obj.formattedAddress = formatAddressLine(obj);
+  return obj;
+}
+
+function validateIndianAddress(norm, { requireReceiver = false } = {}) {
+  if (!norm.houseNo || norm.houseNo.length < 2) {
+    return { ok: false, field: 'houseNo', error: 'Enter a valid Flat / House No (at least 2 characters).' };
+  }
+  if (!norm.landmark || norm.landmark.length < 3) {
+    return { ok: false, field: 'landmark', error: 'Enter a clear Landmark (at least 3 characters) for the rider.' };
+  }
+  if (!norm.city || norm.city.length < 2 || !/[a-zA-Z]/.test(norm.city)) {
+    return { ok: false, field: 'city', error: 'Enter a valid city name.' };
+  }
+  if (!/^[1-9]\d{5}$/.test(norm.pincode)) {
+    return { ok: false, field: 'pincode', error: 'Enter a valid 6-digit Indian pincode (starts with 1–9).' };
+  }
+  const mustHaveReceiver = requireReceiver || norm.forSomeoneElse;
+  if (mustHaveReceiver && (!norm.receiverName || norm.receiverName.length < 2)) {
+    return { ok: false, field: 'receiverName', error: norm.forSomeoneElse ? "Enter the receiver's full name." : 'Receiver name is required (at least 2 characters).' };
+  }
+  if (norm.receiverName && norm.receiverName.length < 2) {
+    return { ok: false, field: 'receiverName', error: 'Receiver name must be at least 2 characters.' };
+  }
+  if (mustHaveReceiver && !/^[6-9]\d{9}$/.test(norm.receiverPhone)) {
+    return { ok: false, field: 'receiverPhone', error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' };
+  }
+  if (norm.receiverPhone && !/^[6-9]\d{9}$/.test(norm.receiverPhone)) {
+    return { ok: false, field: 'receiverPhone', error: 'Receiver mobile must be a valid 10-digit Indian number (starts with 6–9).' };
+  }
+  if (norm.altPhone) {
+    if (!/^[6-9]\d{9}$/.test(norm.altPhone)) {
+      return { ok: false, field: 'altPhone', error: 'Alternate phone must be a valid 10-digit Indian number (starts with 6–9).' };
+    }
+    if (norm.altPhone === norm.receiverPhone) {
+      return { ok: false, field: 'altPhone', error: 'Alternate phone should be different from primary mobile.' };
+    }
+  }
+  return { ok: true };
 }
 
 function ensureUserAddresses(user) {
@@ -460,6 +522,10 @@ function ensureUserAddresses(user) {
       createdAt: new Date().toISOString()
     });
   }
+  user.addresses = user.addresses.map((a) => ({
+    ...a,
+    formattedAddress: a.formattedAddress || formatAddressLine(a)
+  }));
   if (user.addresses.length && !user.addresses.some((a) => a.isDefault)) {
     user.addresses[0].isDefault = true;
   }
@@ -479,14 +545,27 @@ app.get('/api/profile', requireAuth, (req, res) => {
 
 app.put('/api/profile', requireAuth, (req, res) => {
   const { name, savedAddress, savedReceiver } = req.body || {};
-  if (name) req.user.name = String(name).trim().slice(0, 80);
+  if (name !== undefined) {
+    const cleanedName = cleanText(name, 80);
+    if (!cleanedName || cleanedName.length < 2) {
+      return res.status(400).json({ field: 'name', error: 'Enter your full name (at least 2 characters).' });
+    }
+    req.user.name = cleanedName;
+  }
   if (savedAddress && typeof savedAddress === 'object') {
-    req.user.savedAddress = normalizeSavedAddressInput(savedAddress);
+    const normAddr = normalizeSavedAddressInput(savedAddress);
+    const v = validateIndianAddress(normAddr);
+    if (!v.ok) return res.status(400).json({ field: v.field, error: v.error });
+    req.user.savedAddress = normAddr;
   }
   if (savedReceiver && typeof savedReceiver === 'object') {
+    const phone = normalizeIndianPhoneInput(savedReceiver.phone);
+    if (phone && !/^[6-9]\d{9}$/.test(phone)) {
+      return res.status(400).json({ field: 'phone', error: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).' });
+    }
     req.user.savedReceiver = {
-      name: String(savedReceiver.name || '').trim().slice(0, 80),
-      phone: String(savedReceiver.phone || '').trim().slice(0, 20)
+      name: cleanText(savedReceiver.name || req.user.name || '', 80),
+      phone
     };
   }
   store.save();
@@ -495,11 +574,12 @@ app.put('/api/profile', requireAuth, (req, res) => {
 
 app.post('/api/profile/addresses', requireAuth, (req, res) => {
   const addresses = ensureUserAddresses(req.user);
+  if (addresses.length >= 20) {
+    return res.status(400).json({ error: 'Maximum 20 saved addresses allowed. Delete an old address first.' });
+  }
   const norm = normalizeSavedAddressInput(req.body || {});
-  if (!norm.houseNo) return res.status(400).json({ error: 'Flat / House No is required.' });
-  if (!norm.landmark) return res.status(400).json({ error: 'Landmark is required.' });
-  if (!norm.city) return res.status(400).json({ error: 'City is required.' });
-  if (!/^\d{6}$/.test(norm.pincode)) return res.status(400).json({ error: 'Enter a valid 6-digit Indian pincode.' });
+  const v = validateIndianAddress(norm);
+  if (!v.ok) return res.status(400).json({ field: v.field, error: v.error });
   const makeDefault = Boolean(req.body?.isDefault) || addresses.length === 0;
   if (makeDefault) addresses.forEach((a) => { a.isDefault = false; });
   const addr = { id: uid('addr'), ...norm, isDefault: makeDefault, createdAt: new Date().toISOString() };
@@ -520,16 +600,19 @@ app.put('/api/profile/addresses/:addrId', requireAuth, (req, res) => {
   if (idx === -1) return res.status(404).json({ error: 'Address not found.' });
   const existing = addresses[idx];
   const merged = normalizeSavedAddressInput({ ...existing, ...(req.body || {}) });
-  if (!merged.houseNo) return res.status(400).json({ error: 'Flat / House No is required.' });
-  if (!merged.landmark) return res.status(400).json({ error: 'Landmark is required.' });
-  if (!merged.city) return res.status(400).json({ error: 'City is required.' });
-  if (!/^\d{6}$/.test(merged.pincode)) return res.status(400).json({ error: 'Enter a valid 6-digit Indian pincode.' });
+  const v = validateIndianAddress(merged);
+  if (!v.ok) return res.status(400).json({ field: v.field, error: v.error });
   const isDefault = req.body?.isDefault !== undefined ? Boolean(req.body.isDefault) : existing.isDefault;
   if (isDefault) addresses.forEach((a) => { a.isDefault = false; });
   addresses[idx] = { ...existing, ...merged, isDefault, updatedAt: new Date().toISOString() };
   if (!addresses.some((a) => a.isDefault)) addresses[0].isDefault = true;
   const def = addresses.find((a) => a.isDefault);
-  if (def) req.user.savedAddress = def;
+  if (def) {
+    req.user.savedAddress = def;
+    if (def.receiverName || def.receiverPhone) {
+      req.user.savedReceiver = { name: def.receiverName || req.user.name, phone: def.receiverPhone };
+    }
+  }
   store.save();
   res.json({ ok: true, address: addresses[idx], addresses });
 });
@@ -603,11 +686,16 @@ app.post('/api/wallet/deposit', requireAuth, upload.single('proof'), (req, res) 
 app.post('/api/orders', requireAuth, async (req, res) => {
   try {
     const { storeId, address, receiver, paymentMethod, legsInput } = req.body || {};
-    if (!address?.houseNo || !address?.landmark || !address?.city || !address?.pincode) {
-      return res.status(400).json({ error: 'Complete delivery address is required (house no, landmark, city, pincode).' });
-    }
-    if (!receiver?.name || !/^\+?\d[\d\s-]{7,14}$/.test(String(receiver?.phone || '').trim())) {
-      return res.status(400).json({ error: 'Valid receiver name and mobile number are required.' });
+    const normAddr = normalizeSavedAddressInput({
+      ...(address || {}),
+      forSomeoneElse: Boolean(receiver?.forSomeoneElse),
+      receiverName: receiver?.name || '',
+      receiverPhone: receiver?.phone || '',
+      altPhone: receiver?.altPhone || ''
+    });
+    const addrCheck = validateIndianAddress(normAddr, { requireReceiver: true });
+    if (!addrCheck.ok) {
+      return res.status(400).json({ field: addrCheck.field, error: addrCheck.error });
     }
     const menuData = store.state.menuCache[String(storeId || '')];
     if (!menuData || !menuData.items?.length) {
@@ -700,20 +788,23 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       userName: req.user.name,
       store: menuData.store,
       address: {
-        houseNo: String(address.houseNo).trim().slice(0, 120),
-        floorTower: String(address.floorTower || '').trim().slice(0, 80),
-        street: String(address.street || '').trim().slice(0, 140),
-        landmark: String(address.landmark).trim().slice(0, 140),
-        city: String(address.city).trim().slice(0, 80),
-        pincode: String(address.pincode).trim().slice(0, 12),
-        instructions: String(address.instructions || '').trim().slice(0, 200),
-        addressType: String(address.addressType || 'Home').slice(0, 24)
+        houseNo: normAddr.houseNo,
+        floorTower: normAddr.floorTower,
+        street: normAddr.street,
+        landmark: normAddr.landmark,
+        city: normAddr.city,
+        pincode: normAddr.pincode,
+        instructions: normAddr.instructions,
+        addressType: normAddr.addressType,
+        formattedAddress: normAddr.formattedAddress,
+        lat: normAddr.lat,
+        lng: normAddr.lng
       },
       receiver: {
-        forSomeoneElse: Boolean(receiver.forSomeoneElse),
-        name: String(receiver.name).trim().slice(0, 80),
-        phone: String(receiver.phone).trim().slice(0, 20),
-        altPhone: String(receiver.altPhone || '').trim().slice(0, 20),
+        forSomeoneElse: normAddr.forSomeoneElse,
+        name: normAddr.receiverName,
+        phone: normAddr.receiverPhone,
+        altPhone: normAddr.altPhone,
         email: req.user.email
       },
       paymentMethod: paymentMethod === 'wallet' ? 'wallet' : 'qr_direct',
