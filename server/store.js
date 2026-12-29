@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
-const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
+const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || path.join(DATA_DIR, '..', 'uploads'));
+const IS_EPHEMERAL_RENDER = Boolean(process.env.RENDER) && !process.env.DATA_DIR;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+export { DATA_DIR, IS_EPHEMERAL_RENDER };
 
 export function uid(prefix = 'id') {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;

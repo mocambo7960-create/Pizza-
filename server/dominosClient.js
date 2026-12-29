@@ -1270,14 +1270,14 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     let page = 1;
     const maxPages = 8;
 
-    const callBrowseSafe = async (browseArgs) => {
+    const callMenuToolSafe = async (toolName, toolArgs) => {
       try {
-        const res = await callDominosTool('browse-menu', browseArgs, session, { userId });
+        const res = await callDominosTool(toolName, toolArgs, session, { userId });
         const inlineErr = res.data && typeof res.data === 'object' ? String(res.data.error || '') : '';
         if (/cartid.*required/i.test(inlineErr) && session) {
           const discovered = await obtainCartIdForSession(session, { userId });
           if (discovered.cartId) {
-            return await callDominosTool('browse-menu', { ...browseArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
+            return await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
           }
         }
         return res;
@@ -1285,12 +1285,13 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
         if (/cartid.*required/i.test(err.message || '') && session) {
           const discovered = await obtainCartIdForSession(session, { userId });
           if (discovered.cartId) {
-            return await callDominosTool('browse-menu', { ...browseArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
+            return await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
           }
         }
         throw err;
       }
     };
+    const callBrowseSafe = (browseArgs) => callMenuToolSafe('browse-menu', browseArgs);
 
     while (page <= maxPages) {
       try {
@@ -1362,11 +1363,11 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     let combos = [];
     let bestsellers = [];
     try {
-      const comboRes = await callDominosTool('get-combos', {}, session, { userId });
+      const comboRes = await callMenuToolSafe('get-combos', {});
       combos = extractList(comboRes.data);
     } catch {}
     try {
-      const bestRes = await callDominosTool('get-bestsellers', { type: 'BESTSELLER' }, session, { userId });
+      const bestRes = await callMenuToolSafe('get-bestsellers', { type: 'BESTSELLER' });
       bestsellers = extractList(bestRes.data);
     } catch {}
 
@@ -1397,6 +1398,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       combosCount: combos.length,
       bestsellersCount: bestsellers.length,
       attempts,
+      toolNames: liveToolsList.map((t) => t.name),
       hasCartId: Boolean(session?.cartId)
     };
 

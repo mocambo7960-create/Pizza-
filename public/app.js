@@ -3744,13 +3744,23 @@
     await loadSession();
     try {
       const h = await api('/api/health');
+      const isAdmin = Boolean(state.user?.isAdmin);
       if (h.activeSessions > 0) {
         $('syncLed').className = 'status-led';
         $('syncChip').className = 'sync-chip';
         $('syncChip').textContent = h.proxyEnabled ? 'Ready · Proxy MCP' : 'Ready · Live MCP';
         setConnBadge('READY', true);
+        if (state.lastResolvePayload?.lat !== undefined) {
+          resolveLocation(state.lastResolvePayload, false);
+        }
       } else {
-        setConnBadge(h.proxyEnabled ? 'ADD OTP' : 'DIRECT', false);
+        $('syncLed').className = 'status-led warn';
+        $('syncChip').className = 'sync-chip warn';
+        $('syncChip').textContent = isAdmin ? 'Add OTP Session' : 'Sync Paused';
+        setConnBadge(isAdmin ? 'ADD OTP' : 'OFFLINE', false);
+        if (isAdmin && h.ephemeralDisk) {
+          toast('Note: Render free disk resets saved OTP sessions on every deploy. Re-verify OTP or mount DATA_DIR.', 'info');
+        }
       }
     } catch {
       setConnBadge('OFFLINE', false);

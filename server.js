@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import multer from 'multer';
 import QRCode from 'qrcode';
-import { store, uid, UPLOAD_DIR } from './server/store.js';
+import { store, uid, UPLOAD_DIR, IS_EPHEMERAL_RENDER } from './server/store.js';
 import {
   proxiedFetch,
   isAllowedImageUrl,
@@ -201,6 +201,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     proxyEnabled: Boolean(store.state.settings.proxyEnabled && store.state.settings.proxyUrl),
     activeSessions: store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length,
+    ephemeralDisk: IS_EPHEMERAL_RENDER,
     firebaseConfigured: fs.existsSync(path.resolve(process.cwd(), 'firebase-applet-config.json')),
     rateLimit: getRateLimitSnapshot(),
     lastProbe: getLastProbeResult(),
