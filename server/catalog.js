@@ -140,17 +140,23 @@ export function extractList(payload) {
       'products',
       'curatedProducts',
       'productsList',
+      'productsData',
+      'bestsellerProducts',
+      'comboProducts',
       'items',
       'combos',
       'bestsellers',
       'menu',
       'menuItems',
+      'catalog',
       'records',
       'data',
       'results',
       'list',
       'content',
       'categories',
+      'curatedCategories',
+      'categoryList',
       'subCategories'
     ]) {
       if (Array.isArray(payload[key]) && payload[key].length) return payload[key];
@@ -224,11 +230,16 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     const name = String(raw.name || raw.productName || raw.title || raw.displayName || skuId).trim();
     const unavailableFlag =
       raw.available === false ||
+      raw.availability === false ||
       raw.isAvailable === false ||
+      raw.isActive === false ||
       raw.inStock === false ||
+      raw.in_stock === false ||
       raw.outOfStock === true ||
+      raw.out_of_stock === true ||
       String(raw.status || '').toUpperCase() === 'UNAVAILABLE' ||
-      String(raw.status || '').toUpperCase() === 'OUT_OF_STOCK';
+      String(raw.status || '').toUpperCase() === 'OUT_OF_STOCK' ||
+      String(raw.status || '').toUpperCase() === 'INACTIVE';
 
     if (unavailableFlag) {
       removedUnavailable.push({ skuId, name, reason: `Unavailable at store ${store?.storeId || ''}` });

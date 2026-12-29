@@ -446,33 +446,51 @@
     $('syncRefreshBtn')?.classList.add('hidden');
     $('liveConnectState').classList.remove('hidden');
 
+    const isAdmin = Boolean(state.user?.isAdmin);
     const isCf = code === 'CLOUDFRONT_BLOCKED' || String(msg || '').includes('403');
-    const isToolErr = code === 'TOOL_ERROR' || /cartid.*required|missing|required/i.test(String(msg || ''));
+    const isCartId = code === 'CART_ID_REQUIRED';
+    const isToolErr = code === 'TOOL_ERROR' || isCartId || /cartid.*required|missing|required/i.test(String(msg || ''));
     const isSessionErr = code === 'SESSION_REQUIRED' || code === 'SESSION_EXPIRED';
 
     $('syncLed').className = isCf ? 'status-led err' : 'status-led warn';
     $('syncChip').className = 'sync-chip warn';
-    $('syncChip').textContent = isCf ? '403 · Add Proxy' : isSessionErr ? 'Add Session' : isToolErr ? 'Check Schema' : 'Offline';
+    $('syncChip').textContent = isCf
+      ? (isAdmin ? '403 · Add Proxy' : 'Unavailable')
+      : isSessionErr
+      ? (isAdmin ? 'Add Session' : 'Sync Paused')
+      : isCartId
+      ? (isAdmin ? 'cartId Needed' : 'Sync Issue')
+      : isToolErr
+      ? (isAdmin ? 'Check Schema' : 'Sync Issue')
+      : 'Offline';
     $('syncStoreTitle').textContent = geo
-      ? `Coordinates resolved (${geo.city || geo.name})`
+      ? `Location detected (${geo.city || geo.name})`
       : "Live Domino's connection pending";
-    $('syncStoreDetail').textContent = msg;
+    $('syncStoreDetail').textContent = !isAdmin && (isCf || isSessionErr || isToolErr)
+      ? 'Live store lookup hit a temporary issue. Tap Retry Live Check in a moment.'
+      : msg;
 
     $('liveStateBadge').textContent = isCf
-      ? 'CLOUDFRONT HTTP 403'
+      ? (isAdmin ? 'CLOUDFRONT HTTP 403' : 'CONNECTION ISSUE')
       : isSessionErr
-      ? 'SESSION REQUIRED'
+      ? (isAdmin ? 'SESSION REQUIRED' : 'STORE SYNC PAUSED')
+      : isCartId
+      ? (isAdmin ? 'CART ID REQUIRED' : 'STORE SYNC ISSUE')
       : isToolErr
-      ? 'STORE LOOKUP ERROR'
+      ? (isAdmin ? 'STORE LOOKUP ERROR' : 'STORE SYNC ISSUE')
       : 'CONNECTION REQUIRED';
     $('liveStateTitle').textContent = isSessionErr
-      ? "Domino's Session Required"
+      ? (isAdmin ? "Domino's Session Required" : 'Live Store Menu Is Temporarily Unavailable')
+      : isCartId
+      ? (isAdmin ? "Domino's Required a cartId for Store Lookup" : 'Could Not Load Your Nearby Store Right Now')
       : isCf
-      ? "Domino's CloudFront Blocked Direct Request (HTTP 403)"
+      ? (isAdmin ? "Domino's CloudFront Blocked Direct Request (HTTP 403)" : 'Live Store Connection Is Temporarily Unavailable')
       : isToolErr
-      ? "Domino's Store Check Returned an Error"
+      ? (isAdmin ? "Domino's Store Check Returned an Error" : 'Store Check Hit a Temporary Error')
       : "Could Not Reach Live Domino's Store";
-    $('liveStateMsg').textContent = msg;
+    $('liveStateMsg').textContent = !isAdmin && (isCf || isSessionErr || isToolErr)
+      ? 'Your GPS coordinates were detected accurately, but our live store sync could not complete right now. Please tap Retry Live Check in a moment.'
+      : msg;
 
     if (geo) {
       const hasCoords = Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng)) && geo.lat !== null && geo.lng !== null;
@@ -481,18 +499,22 @@
       $('liveStateGeoChip').classList.remove('hidden');
       showGeoReadout(geo);
       $('headerStoreName').textContent = geo.name || geo.city || 'Location Resolved';
-      $('headerStoreMeta').textContent = isCf ? 'CloudFront 403 · Add proxy or run in India' : isToolErr ? 'Store check returned error' : 'Store lookup pending';
+      $('headerStoreMeta').textContent = isCf
+        ? (isAdmin ? 'CloudFront 403 · Add proxy or run in India' : 'Store sync temporarily unavailable')
+        : isToolErr || isSessionErr
+        ? (isAdmin ? 'Store check returned error' : 'Tap to retry live store check')
+        : 'Store lookup pending';
     } else {
       $('liveStateGeoChip').classList.add('hidden');
     }
 
-    const isAdmin = Boolean(state.user?.isAdmin);
+    $('liveStateStepsWrap')?.classList.toggle('hidden', !isAdmin);
     $('liveStateAdminBtn').classList.toggle('hidden', !isAdmin);
-    $('quickProxyOptInBox')?.classList.toggle('hidden', !isAdmin || (isToolErr && !isCf));
+    $('quickProxyOptInBox')?.classList.toggle('hidden', !isAdmin || ((isToolErr || isSessionErr) && !isCf));
     const dbgWrap = $('liveStateDebugWrap');
     const dbgBox = $('liveStateDebugBox');
     if (dbgWrap && dbgBox) {
-      if (isAdmin && debug && (debug.argsSent || debug.toolSchemaInfo || debug.rawData)) {
+      if (isAdmin && debug && (debug.argsSent || debug.toolSchemaInfo || debug.rawData || (debug.cartProbeLog || []).length || (debug.toolNames || []).length)) {
         dbgBox.textContent = JSON.stringify({ error: msg, code, ...debug }, null, 2);
         dbgWrap.classList.remove('hidden');
       } else {
@@ -501,7 +523,7 @@
     }
     if (isAdmin) refreshEgressPill();
     $('openCartBtn').disabled = true;
-    setConnBadge(isCf ? '403 · PROXY' : isToolErr ? 'STORE ERR' : 'OFFLINE', false);
+    setConnBadge(isCf ? '403 · PROXY' : isCartId ? 'CART ID' : isToolErr ? 'STORE ERR' : isSessionErr ? 'SYNC PAUSED' : 'OFFLINE', false);
   }
 
   function saveLastLocation(payload, geo) {
@@ -601,7 +623,13 @@
       const code = err.data?.code || (String(err.message).includes('403') ? 'CLOUDFRONT_BLOCKED' : 'OFFLINE');
       saveLastLocation(payload, geo);
       renderLiveConnectionError(err.message, geo, code, err.data?.debug || null);
-      if (!forceRefresh) toast(err.message, 'error');
+      if (!forceRefresh) {
+        const isAdmin = Boolean(state.user?.isAdmin);
+        const toastMsg = !isAdmin && ['SESSION_REQUIRED', 'CART_ID_REQUIRED', 'TOOL_ERROR', 'CLOUDFRONT_BLOCKED'].includes(code)
+          ? 'Could not load your nearby store right now. Please tap Retry Live Check.'
+          : err.message;
+        toast(toastMsg, 'error');
+      }
     }
   }
 
@@ -742,14 +770,16 @@
       $('syncStoreDetail').textContent = deliverable
         ? m?.menuError && !(m?.items || []).length
           ? `Store connected, but live menu fetch returned an error: ${m.menuError}`
+          : m?.menuWarning
+          ? `Showing ${m?.items?.length || 0} available items · ${m.menuWarning}`
           : `Showing ${m?.items?.length || 0} live available items · Prices & stock sync automatically (${fmtTime(m?.syncedAt)})`
-        : 'Try searching another nearby landmark or 6-digit pincode.';
+        : 'Domino\'s does not deliver to this GPS location yet.';
       $('heroEtaLabel').textContent = deliverable && s.etaMinutes ? `${s.etaMinutes} min ETA` : 'Live Store Sync';
       $('heroStoreBadge').textContent = deliverable ? `Store ${s.storeId}` : 'Unavailable';
       $('unserviceableQueryLabel').textContent = state.lastQuery || s.city || 'this area';
       $('unserviceableDetail').textContent = s.rawMessage
         ? `Domino's returned: ${s.rawMessage}`
-        : 'Try another nearby landmark or 6-digit pincode to find a store delivering near you.';
+        : 'Try moving to a nearby deliverable area and tap Re-detect Location.';
     }
 
     $('unserviceableBox').classList.toggle('hidden', deliverable);
@@ -759,17 +789,29 @@
       return;
     }
 
+    const isAdmin = Boolean(state.user?.isAdmin);
     if (!(m?.items || []).length && m?.menuError) {
       $('menuGrid').innerHTML = `
         <div class="surface empty-card menu-grid-span">
           <span class="setup-badge">MENU SYNC ERROR</span>
           <h3>Store ${esc(s.storeId)} is deliverable, but the live menu couldn't load</h3>
-          <p class="muted">${esc(m.menuError)}</p>
-          <button class="btn btn-primary mt-12" id="menuErrorRetryBtn" type="button">↻ Retry Menu Sync</button>
+          <p class="muted">${esc(isAdmin ? m.menuError : 'We could not load live items for this store right now. Please tap Retry Menu Sync in a moment.')}</p>
+          <div class="btn-row center-row mt-12">
+            <button class="btn btn-primary" id="menuErrorRetryBtn" type="button">↻ Retry Menu Sync</button>
+            ${isAdmin && m.menuDebug ? '<button class="btn btn-outline" id="menuCopyDebugBtn" type="button">Copy Debug JSON</button>' : ''}
+          </div>
         </div>`;
       $('menuErrorRetryBtn')?.addEventListener('click', () =>
         resolveLocation(state.lastResolvePayload || { searchQuery: s.storeId }, true)
       );
+      $('menuCopyDebugBtn')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(JSON.stringify(m.menuDebug, null, 2));
+          toast('Menu debug JSON copied.', 'success');
+        } catch {
+          toast('Could not copy automatically.', 'info');
+        }
+      });
       return;
     }
 

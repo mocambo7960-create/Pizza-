@@ -369,12 +369,14 @@ app.post('/api/location/resolve', async (req, res) => {
         syncedAt: new Date().toISOString()
       };
     }
+    const isAdmin = Boolean(user && isUserAdmin(user));
+    const safeMenu = menu && !isAdmin ? { ...menu, menuDebug: undefined } : menu;
     res.json({
       connected: true,
       source: 'live_mcp',
       geo: resolved.geo,
       store: resolved.store,
-      menu,
+      menu: safeMenu,
       rateLimit: getRateLimitSnapshot(user?.id)
     });
   } catch (err) {
@@ -386,7 +388,18 @@ app.post('/api/location/resolve', async (req, res) => {
       error: err.message,
       code: err.code || 'UPSTREAM_ERROR',
       geo: err.geo || null,
-      ...(isAdmin ? { debug: { argsSent: err.argsSent || null, toolSchemaInfo: err.toolSchemaInfo || null, rawData: err.rawData || null } } : {}),
+      ...(isAdmin
+        ? {
+            debug: {
+              argsSent: err.argsSent || null,
+              hasActiveSession: Boolean(err.hasActiveSession),
+              toolNames: err.toolNames || [],
+              cartProbeLog: err.cartProbeLog || [],
+              toolSchemaInfo: err.toolSchemaInfo || null,
+              rawData: err.rawData || null
+            }
+          }
+        : {}),
       rateLimit: getRateLimitSnapshot(user?.id)
     });
   }
@@ -394,6 +407,7 @@ app.post('/api/location/resolve', async (req, res) => {
 
 app.get('/api/menu', async (req, res) => {
   const user = getAuthUser(req);
+  const isAdmin = Boolean(user && isUserAdmin(user));
   const storeId = String(req.query.storeId || '').trim();
   if (!storeId) return res.status(400).json({ error: 'storeId is required.' });
   const cached = store.state.menuCache[storeId];
@@ -403,7 +417,8 @@ app.get('/api/menu', async (req, res) => {
   if (req.query.refresh === '1') {
     try {
       const fresh = await syncLiveMenuForStore(cached.store, { forceRefresh: true, userId: user?.id || 'guest' });
-      return res.json({ source: 'live_mcp', store: cached.store, menu: fresh, rateLimit: getRateLimitSnapshot(user?.id) });
+      const safeFresh = !isAdmin ? { ...fresh, menuDebug: undefined } : fresh;
+      return res.json({ source: 'live_mcp', store: cached.store, menu: safeFresh, rateLimit: getRateLimitSnapshot(user?.id) });
     } catch (err) {
       return res.status(err.status || 502).json({ error: err.message, code: err.code || 'SYNC_FAILED' });
     }
