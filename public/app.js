@@ -324,6 +324,18 @@
         menu.innerHTML = '';
         return;
       }
+      if (/^\d+$/.test(q) && q.length < 6) {
+        menu.innerHTML = `<div class="auto-opt"><strong>Keep typing pincode (${q.length}/6 digits)</strong><span>Enter all 6 digits for exact India Post &amp; map lookup</span></div>`;
+        menu.classList.remove('hidden');
+        return;
+      }
+      if (/^\d+$/.test(q) && q.length > 6) {
+        menu.innerHTML = `<div class="auto-opt"><strong>Indian pincodes are 6 digits</strong><span>Remove extra digits or type a landmark/locality name</span></div>`;
+        menu.classList.remove('hidden');
+        return;
+      }
+      menu.innerHTML = '<div class="auto-opt"><strong>Looking up real location…</strong><span>Checking India Post &amp; OpenStreetMap coordinates</span></div>';
+      menu.classList.remove('hidden');
       autoTimers.set(
         inputId,
         setTimeout(async () => {
@@ -332,20 +344,21 @@
             const places = data.places || [];
             if (!places.length) {
               menu.innerHTML =
-                '<div class="auto-opt"><strong>No matching location found</strong><span>Try a 6-digit pincode or landmark in India</span></div>';
+                '<div class="auto-opt"><strong>No matching location found</strong><span>Try a valid 6-digit Indian pincode, landmark, or use GPS</span></div>';
               menu.classList.remove('hidden');
               return;
             }
             menu.innerHTML = places
               .map((p, i) => {
                 const hasCoords = Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng)) && p.lat !== null && p.lng !== null;
+                const prec = p.coordPrecision === 'exact_pincode' ? ' · exact pin' : p.coordPrecision === 'district_approx' ? ' · approx' : '';
                 const coordText = hasCoords
-                  ? `${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}`
+                  ? `${Number(p.lat).toFixed(5)}, ${Number(p.lng).toFixed(5)}${prec}`
                   : p.city || 'India Post';
                 return `<button type="button" class="auto-opt" data-pidx="${i}">
                   <strong>${esc(p.name)}</strong>
                   <span>${esc(p.displayName)}</span>
-                  <span class="auto-coords">${esc(coordText)}${p.pincode ? ` · ${esc(p.pincode)}` : ''}</span>
+                  <span class="auto-coords">${esc(coordText)}${p.pincode && !String(p.name || '').includes(p.pincode) ? ` · ${esc(p.pincode)}` : ''}</span>
                 </button>`;
               })
               .join('');
@@ -358,10 +371,11 @@
                 onPick(p);
               })
             );
-          } catch {
-            menu.classList.add('hidden');
+          } catch (err) {
+            menu.innerHTML = `<div class="auto-opt"><strong>Lookup unavailable</strong><span>${esc(err.message || 'Try again or use GPS')}</span></div>`;
+            menu.classList.remove('hidden');
           }
-        }, 280)
+        }, /^\d{6}$/.test(q) ? 120 : 300)
       );
     });
     document.addEventListener('click', (e) => {

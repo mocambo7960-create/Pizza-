@@ -1,8 +1,8 @@
 // Real-time India geocoding (100% live coordinates, ZERO mock data).
-// Primary: OpenStreetMap Nominatim (rich street/landmark/reverse geocoding).
-// Live Fallback: Open-Meteo Geocoding API (fast, free, zero-key real coordinates filtered to India).
+// Exact 6-digit pincodes: India Post API (post office names) + OpenStreetMap Nominatim postalcode lookup (exact pin lat/lng).
+// Landmarks/streets/reverse: OpenStreetMap Nominatim with compliant User-Agent + Open-Meteo India fallback.
 
-const UA = 'Mozilla/5.0 (compatible; SDominosOrdering/1.2; +https://sdominos.local)';
+const UA = 'SDominosOrdering/1.2 (https://github.com/mocambo7960-create/Pizza-)';
 const cache = new Map();
 let lastNomCallAt = 0;
 
@@ -24,6 +24,13 @@ async function fetchJson(url, headers = {}, timeoutMs = 8000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchNominatim(url, timeoutMs = 8000) {
+  const wait = Math.max(0, 1080 - (Date.now() - lastNomCallAt));
+  if (wait > 0 && wait <= 1150) await sleep(wait);
+  lastNomCallAt = Date.now();
+  return await fetchJson(url, { 'User-Agent': UA, Accept: 'application/json' }, timeoutMs);
 }
 
 function cacheGet(key) {
@@ -58,7 +65,6 @@ function formatNominatim(raw) {
 }
 
 async function searchOpenMeteoIndia(query, limit = 6) {
-  // Try full query first; if multi-word returns empty, also try individual city tokens
   const tries = [query];
   const parts = query.split(/[\s,]+/).filter((w) => w.length >= 3);
   if (parts.length > 1) {
@@ -93,6 +99,36 @@ async function searchOpenMeteoIndia(query, limit = 6) {
   return out;
 }
 
+const CITY_ALIAS = {
+  bangalore: 'Bengaluru',
+  bombay: 'Mumbai',
+  calcutta: 'Kolkata',
+  madras: 'Chennai',
+  poona: 'Pune',
+  gurgaon: 'Gurugram',
+  'sahibzada ajit singh nagar': 'Mohali',
+  's.a.s. nagar': 'Mohali'
+};
+
+async function lookupNominatimPostal(pin) {
+  try {
+    const params = new URLSearchParams({
+      postalcode: pin,
+      countrycodes: 'in',
+      format: 'jsonv2',
+      addressdetails: '1',
+      limit: '1'
+    });
+    const rows = await fetchNominatim(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
+    if (Array.isArray(rows) && rows[0] && Number.isFinite(Number(rows[0].lat)) && Number.isFinite(Number(rows[0].lon))) {
+      return formatNominatim(rows[0]);
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
 export async function lookupIndiaPincode(pincode) {
   const pin = String(pincode || '').trim();
   if (!/^\d{6}$/.test(pin)) return [];
@@ -100,44 +136,75 @@ export async function lookupIndiaPincode(pincode) {
   const hit = cacheGet(cKey);
   if (hit) return hit;
 
-  try {
-    const data = await fetchJson(`https://api.postalpincode.in/pincode/${pin}`, { Accept: 'application/json' });
-    const entry = Array.isArray(data) ? data[0] : null;
-    if (entry?.Status !== 'Success' || !Array.isArray(entry.PostOffice) || !entry.PostOffice.length) return [];
+  const [postResp, nomPin] = await Promise.all([
+    fetchJson(`https://api.postalpincode.in/pincode/${pin}`, { Accept: 'application/json' }).catch(() => null),
+    lookupNominatimPostal(pin)
+  ]);
 
-    const first = entry.PostOffice[0];
-    const district = first.District || first.Region || '';
-    const state = first.State || '';
-    // Resolve real coordinates for the pincode's real district/state
-    const CITY_ALIAS = { bangalore: 'Bengaluru', bombay: 'Mumbai', calcutta: 'Kolkata', madras: 'Chennai', poona: 'Pune', gurgaon: 'Gurugram' };
-    const cleanDistrict = CITY_ALIAS[district.toLowerCase()] || district.replace(/\s*\(.*?\)\s*/g, '').trim();
-    let coords = null;
+  const entry = Array.isArray(postResp) ? postResp[0] : null;
+  const postOffices = entry?.Status === 'Success' && Array.isArray(entry.PostOffice) ? entry.PostOffice : [];
+
+  if (!postOffices.length && nomPin) {
+    const onlyPin = [{
+      ...nomPin,
+      name: `${nomPin.suburb || nomPin.city || pin} (${pin})`,
+      pincode: pin,
+      coordPrecision: 'exact_pincode',
+      source: 'osm_postal_live'
+    }];
+    cacheSet(cKey, onlyPin);
+    return onlyPin;
+  }
+
+  if (!postOffices.length) return [];
+
+  const first = postOffices[0];
+  const districtRaw = first.District || first.Region || '';
+  const state = first.State || '';
+  const cleanDistrict = CITY_ALIAS[districtRaw.toLowerCase()] || districtRaw.replace(/\s*\(.*?\)\s*/g, '').trim();
+  const cleanLocality = String(first.Name || '').replace(/\s*\(.*?\)\s*/g, '').trim();
+
+  let coords = nomPin ? { lat: nomPin.lat, lng: nomPin.lng, precision: 'exact_pincode' } : null;
+
+  if (!coords && cleanLocality) {
+    try {
+      const q = [cleanLocality, cleanDistrict, state, 'India'].filter(Boolean).join(', ');
+      const params = new URLSearchParams({ q, format: 'jsonv2', addressdetails: '1', countrycodes: 'in', limit: '1' });
+      const rows = await fetchNominatim(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
+      if (Array.isArray(rows) && rows[0] && Number.isFinite(Number(rows[0].lat)) && Number.isFinite(Number(rows[0].lon))) {
+        coords = { lat: Number(rows[0].lat), lng: Number(rows[0].lon), precision: 'locality_exact' };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (!coords) {
     try {
       let om = await searchOpenMeteoIndia(cleanDistrict || state, 1);
-      if (!om[0] && first.Name) om = await searchOpenMeteoIndia(first.Name, 1);
-      if (om[0]) coords = { lat: om[0].lat, lng: om[0].lng };
+      if (!om[0] && cleanLocality) om = await searchOpenMeteoIndia(cleanLocality, 1);
+      if (om[0]) coords = { lat: om[0].lat, lng: om[0].lng, precision: 'district_approx' };
     } catch {
       // leave null if coord lookup fails
     }
-
-    const places = entry.PostOffice.slice(0, 6).map((po) => ({
-      placeId: `pin:${pin}:${po.Name}`,
-      name: `${po.Name} (${pin})`,
-      displayName: `${po.Name}, ${po.Block || ''} ${po.District}, ${po.State} ${pin}, India`.replace(/\s+/g, ' ').trim(),
-      lat: coords?.lat ?? null,
-      lng: coords?.lng ?? null,
-      city: po.District || po.Block || '',
-      state: po.State || '',
-      pincode: pin,
-      road: '',
-      suburb: po.Name,
-      source: 'india_post_live'
-    }));
-    cacheSet(cKey, places);
-    return places;
-  } catch {
-    return [];
   }
+
+  const places = postOffices.slice(0, 6).map((po) => ({
+    placeId: `pin:${pin}:${po.Name}`,
+    name: `${po.Name} (${pin})`,
+    displayName: `${po.Name}, ${po.Block || ''} ${po.District}, ${po.State} ${pin}, India`.replace(/\s+/g, ' ').trim(),
+    lat: coords?.lat ?? null,
+    lng: coords?.lng ?? null,
+    coordPrecision: coords?.precision || 'none',
+    city: po.District || po.Block || nomPin?.city || '',
+    state: po.State || nomPin?.state || '',
+    pincode: pin,
+    road: '',
+    suburb: po.Name,
+    source: nomPin ? 'india_post_exact' : 'india_post_live'
+  }));
+  cacheSet(cKey, places);
+  return places;
 }
 
 export async function searchIndiaPlaces(query, limit = 6) {
@@ -147,7 +214,7 @@ export async function searchIndiaPlaces(query, limit = 6) {
   const hit = cacheGet(cKey);
   if (hit) return hit;
 
-  // 0. If exact 6-digit Indian pincode, resolve real Post Offices via India Post API + coordinates
+  // 0. If exact 6-digit Indian pincode, resolve real Post Offices + exact postalcode coordinates
   if (/^\d{6}$/.test(q)) {
     const pinResults = await lookupIndiaPincode(q);
     if (pinResults.length) {
@@ -156,11 +223,8 @@ export async function searchIndiaPlaces(query, limit = 6) {
     }
   }
 
-  // 1. Try OpenStreetMap Nominatim (rich landmark/street/pincode resolution)
+  // 1. Try OpenStreetMap Nominatim (rich landmark/street/locality resolution)
   try {
-    const wait = Math.max(0, 1050 - (Date.now() - lastNomCallAt));
-    if (wait > 0 && wait <= 1100) await sleep(wait);
-    lastNomCallAt = Date.now();
     const params = new URLSearchParams({
       q,
       format: 'jsonv2',
@@ -168,10 +232,7 @@ export async function searchIndiaPlaces(query, limit = 6) {
       countrycodes: 'in',
       limit: String(Math.min(8, Math.max(1, limit)))
     });
-    const rows = await fetchJson(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
-      'User-Agent': UA,
-      Accept: 'application/json'
-    });
+    const rows = await fetchNominatim(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
     if (Array.isArray(rows) && rows.length) {
       const formatted = rows.map(formatNominatim).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
       if (formatted.length) {
@@ -201,10 +262,7 @@ export async function reverseGeocodeIndia(lat, lng) {
 
   try {
     const params = new URLSearchParams({ lat: String(nLat), lon: String(nLng), format: 'jsonv2', addressdetails: '1', zoom: '18' });
-    const row = await fetchJson(`https://nominatim.openstreetmap.org/reverse?${params.toString()}`, {
-      'User-Agent': UA,
-      Accept: 'application/json'
-    });
+    const row = await fetchNominatim(`https://nominatim.openstreetmap.org/reverse?${params.toString()}`);
     if (row && !row.error) {
       const place = formatNominatim(row);
       cacheSet(cKey, place);
