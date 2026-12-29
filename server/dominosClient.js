@@ -393,7 +393,8 @@ const ALIAS_GROUPS = [
   ['searchQuery', 'query', 'search', 'address', 'landmark', 'location'],
   ['placeId', 'place_id'],
   ['address_id', 'addressId'],
-  ['cartId', 'cart_id', 'cartID', 'activeCartId', 'shoppingCartId']
+  ['cartId', 'cart_id', 'cartID', 'activeCartId', 'shoppingCartId'],
+  ['curatedCategoryId', 'categoryId', 'category_id', 'categoryCode', 'category']
 ];
 
 function coerceValueForSpec(val, spec) {
@@ -1478,27 +1479,257 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     };
     const callBrowseSafe = (browseArgs) => callMenuToolSafe('browse-menu', browseArgs);
 
-    const fetchCategoriesInParallel = async (cats) => {
-      const ids = [];
-      for (const cat of (cats || []).slice(0, 16)) {
-        const cid = cat?.curatedCategoryId || cat?.categoryId || cat?.id;
-        if (cid && !ids.includes(cid)) ids.push(cid);
+    const KNOWN_CAT_NAV_ID_RE = /^(BESTSELLERS?|VEG_PIZZAS?|NON_VEG_PIZZAS?|GARLIC_BREADS_SIDES|GARLIC_BREADS?|BEVERAGES_DESSERTS|BEVERAGES|DESSERTS|SIDES|SEE_MORE|SHOW_ALL|MORE|VIEW_ALL|COMBOS?|PIZZA_MANIA|MEALS|PASTA|BURGERS|CHICKEN|WINGS|DIPS|CRUSTS|OFFERS|DEALS|VALUE_MEALS|FEASTS|LUNCH|NEW_LAUNCHES?)$/i;
+    const SEE_MORE_CAT_RE = /^(SEE_MORE|SHOW_ALL|MORE|VIEW_ALL)$/i;
+
+    const extractCategoryNavId = (x) => {
+      if (!x || typeof x !== 'object') return '';
+      return String(x.curatedCategoryId || x.categoryId || x.category_id || x.categoryCode || x.code || x.skuId || x.id || '').trim();
+    };
+
+    const hasDirectPrice = (x) => {
+      if (!x || typeof x !== 'object') return false;
+      const p = Number(x.price ?? x.sellingPrice ?? x.finalPrice ?? x.offerPrice ?? x.basePrice ?? x.mrp ?? x.startingPrice ?? x.amount ?? 0);
+      if (Number.isFinite(p) && p > 0) return true;
+      for (const k of ['sizes', 'variants', 'options']) {
+        if (Array.isArray(x[k]) && x[k].some((s) => Number(s?.price ?? s?.sellingPrice ?? s?.finalPrice ?? s?.offerPrice ?? s?.mrp ?? s?.amount ?? 0) > 0)) {
+          return true;
+        }
       }
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
-        while (cursor < ids.length) {
-          const cid = ids[cursor++];
-          try {
-            const cRes = await callBrowseSafe({ curatedCategoryId: cid });
-            const cList = extractList(cRes.data);
-            if (cList.length) allProducts.push(...cList);
-            attempts.push({ args: { curatedCategoryId: cid }, ok: true, count: cList.length });
-          } catch (catErr) {
-            attempts.push({ args: { curatedCategoryId: cid }, ok: false, error: catErr.message });
+      return false;
+    };
+
+    const hasNestedProducts = (x) => {
+      if (!x || typeof x !== 'object') return false;
+      for (const k of ['products', 'curatedProducts', 'productsList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
+        if (Array.isArray(x[k]) && x[k].length > 0) return true;
+      }
+      return false;
+    };
+
+    const isCategoryNavObject = (x) => {
+      if (!x || typeof x !== 'object') return false;
+      if (hasDirectPrice(x)) return false;
+      if (hasNestedProducts(x)) return true;
+      if (x.curatedCategoryId || x.categoryId || x.category_id || x.categoryCode || x.isCategory) return true;
+      if (String(x.type || x.nodeType || '').toUpperCase() === 'CATEGORY') return true;
+      const cid = extractCategoryNavId(x);
+      const name = String(x.name || x.title || x.displayName || '').trim();
+      if (cid && KNOWN_CAT_NAV_ID_RE.test(cid)) return true;
+      if (name && /^(show\s*all\s*categories|see\s*more|view\s*all|all\s*categories)$/i.test(name)) return true;
+      return false;
+    };
+
+    const tagCategoryLabel = (item, label) => {
+      if (!item || typeof item !== 'object' || !label) return item;
+      if (item.categoryName || item.category || item._catLabel) return item;
+      return { ...item, _catLabel: label };
+    };
+
+    const summarizeSchema = (schema) => {
+      if (!schema || typeof schema !== 'object') return null;
+      const rawProps = schema.properties || {};
+      const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
+      const target = wrapperKey ? rawProps[wrapperKey] : schema;
+      const tProps = target.properties || {};
+      const propInfo = {};
+      for (const [k, spec] of Object.entries(tProps).slice(0, 16)) {
+        propInfo[k] = {
+          type: spec?.type || 'any',
+          ...(Array.isArray(spec?.enum) ? { enum: spec.enum.slice(0, 12) } : {})
+        };
+      }
+      return {
+        wrapperKey: wrapperKey || null,
+        required: Array.isArray(target.required) ? target.required : [],
+        additionalProperties: target.additionalProperties !== false,
+        properties: propInfo
+      };
+    };
+
+    const browseSchemaSummary = summarizeSchema(liveToolsMap.get('browse-menu')?.inputSchema);
+    const browsePropKeys = Object.keys(browseSchemaSummary?.properties || {});
+    const browseActionEnum = browseSchemaSummary?.properties?.action?.enum || [];
+    let winningCategorySpec = null;
+    let sampleCategory = null;
+
+    const buildCategoryCandidates = (cid, isSeeMore = false) => {
+      const rawList = [];
+      if (isSeeMore) {
+        rawList.push(
+          { label: 'seeMore:action+showAll', build: (id) => ({ action: 'CURATED_CATEGORIES', showAll: true, curatedCategoryId: id }) },
+          { label: 'seeMore:showAll+cat', build: (id) => ({ showAll: true, curatedCategoryId: id }) },
+          { label: 'seeMore:action:ALL', build: () => ({ action: 'ALL_CATEGORIES' }) },
+          { label: 'seeMore:curatedCategoryId', build: (id) => ({ curatedCategoryId: id }) },
+          { label: 'seeMore:categoryId', build: (id) => ({ categoryId: id }) },
+          { label: 'seeMore:skuId', build: (id) => ({ skuId: id }) }
+        );
+      } else {
+        rawList.push(
+          { label: 'curatedCategoryId', build: (id) => ({ curatedCategoryId: id }) },
+          { label: 'action:CURATED_PRODUCTS', build: (id) => ({ action: 'CURATED_PRODUCTS', curatedCategoryId: id }) },
+          { label: 'showAll+curatedCategoryId', build: (id) => ({ showAll: true, curatedCategoryId: id }) },
+          { label: 'categoryId', build: (id) => ({ categoryId: id }) },
+          { label: 'category', build: (id) => ({ category: id }) },
+          { label: 'categoryCode', build: (id) => ({ categoryCode: id }) }
+        );
+        if (browsePropKeys.includes('skuId')) {
+          rawList.push({ label: 'skuId', build: (id) => ({ skuId: id }) });
+        }
+        for (const enumVal of browseActionEnum) {
+          if (/PRODUCT|ITEM|CATEGORY|SUB_CAT|MENU/i.test(String(enumVal)) && !/^CURATED_CATEGORIES$/i.test(String(enumVal))) {
+            rawList.push({ label: `enum:${enumVal}`, build: (id) => ({ action: enumVal, curatedCategoryId: id }) });
           }
         }
-      });
-      await Promise.all(workers);
+        rawList.push({ label: 'action:SUB_CATEGORIES', build: (id) => ({ action: 'SUB_CATEGORIES', curatedCategoryId: id }) });
+      }
+      // Deduplicate by adapted schema payload so we never fire identical MCP requests twice
+      const seenJson = new Set();
+      const deduped = [];
+      for (const c of rawList) {
+        const rawArgs = c.build(cid);
+        const adapted = liveToolsMap.has('browse-menu') ? adaptArgsToSchema('browse-menu', rawArgs) : rawArgs;
+        const sig = JSON.stringify(adapted);
+        if (!seenJson.has(sig) && Object.keys(adapted).length > 0) {
+          seenJson.add(sig);
+          deduped.push(c);
+        }
+      }
+      return deduped.slice(0, isSeeMore ? 4 : 7);
+    };
+
+    const MAX_CAT_FETCHES = 28;
+    const seenCatIds = new Set();
+    let totalCatFetches = 0;
+
+    const classifyResponseItems = (list, label) => {
+      const products = [];
+      const newSubCats = [];
+      for (const item of list) {
+        if (isCategoryNavObject(item) && !hasNestedProducts(item)) {
+          const subId = extractCategoryNavId(item);
+          if (subId && !seenCatIds.has(subId)) newSubCats.push(item);
+        } else {
+          products.push(tagCategoryLabel(item, label));
+        }
+      }
+      return { products, newSubCats };
+    };
+
+    const fetchSingleCategory = async (cat, isSeeMore = false) => {
+      const cid = extractCategoryNavId(cat);
+      const label = String(cat?.name || cat?.title || cat?.displayName || cid).trim();
+      if (!cid || totalCatFetches >= MAX_CAT_FETCHES) return [];
+      const candidates = !isSeeMore && winningCategorySpec ? [winningCategorySpec] : buildCategoryCandidates(cid, isSeeMore);
+      const discoveredCats = [];
+      for (const cand of candidates) {
+        if (totalCatFetches >= MAX_CAT_FETCHES) break;
+        totalCatFetches += 1;
+        const reqArgs = cand.build(cid);
+        try {
+          const cRes = await callBrowseSafe(reqArgs);
+          const cList = extractList(cRes.data);
+          const { products, newSubCats } = classifyResponseItems(cList, isSeeMore ? '' : label);
+          attempts.push({ args: reqArgs, cand: cand.label, ok: true, count: cList.length, products: products.length, newCats: newSubCats.length });
+          if (products.length) {
+            allProducts.push(...products);
+            if (!isSeeMore && !winningCategorySpec) winningCategorySpec = cand;
+            for (const sc of newSubCats) discoveredCats.push(sc);
+            break;
+          }
+          if (newSubCats.length) {
+            for (const sc of newSubCats) discoveredCats.push(sc);
+            if (isSeeMore) break;
+            // Sub-categories discovered; lock format only if no product format wins later
+            break;
+          }
+        } catch (catErr) {
+          attempts.push({ args: reqArgs, cand: cand.label, ok: false, error: catErr.message });
+        }
+      }
+      return discoveredCats;
+    };
+
+    const fetchCategoriesInParallel = async (cats) => {
+      const queue = [];
+      const seeMoreCards = [];
+      for (const cat of (cats || []).slice(0, 24)) {
+        if (!cat || typeof cat !== 'object') continue;
+        if (!sampleCategory) {
+          sampleCategory = {
+            keys: Object.keys(cat).slice(0, 14),
+            id: extractCategoryNavId(cat),
+            name: String(cat.name || cat.title || '')
+          };
+        }
+        const cid = extractCategoryNavId(cat);
+        if (!cid || seenCatIds.has(cid)) continue;
+        seenCatIds.add(cid);
+        if (hasNestedProducts(cat)) {
+          allProducts.push(tagCategoryLabel(cat, String(cat.name || cat.title || cid)));
+          continue;
+        }
+        const name = String(cat.name || cat.title || '').trim();
+        if (SEE_MORE_CAT_RE.test(cid) || /^show\s*all\s*categories$/i.test(name)) {
+          seeMoreCards.push(cat);
+        } else {
+          queue.push(cat);
+        }
+      }
+
+      // Expand SEE_MORE / Show all categories once first to pick up hidden categories
+      for (const sm of seeMoreCards.slice(0, 1)) {
+        const extra = await fetchSingleCategory(sm, true);
+        for (const ec of extra) {
+          const eid = extractCategoryNavId(ec);
+          if (eid && !seenCatIds.has(eid) && !SEE_MORE_CAT_RE.test(eid)) {
+            seenCatIds.add(eid);
+            if (hasNestedProducts(ec)) {
+              allProducts.push(tagCategoryLabel(ec, String(ec.name || ec.title || eid)));
+            } else {
+              queue.push(ec);
+            }
+          }
+        }
+      }
+
+      // Probe the FIRST product category sequentially to lock in winningCategorySpec (avoids wasting calls!)
+      const subQueue = [];
+      if (queue.length && !winningCategorySpec) {
+        const firstCat = queue.shift();
+        const extraSub = await fetchSingleCategory(firstCat, false);
+        for (const sc of extraSub) {
+          const sid = extractCategoryNavId(sc);
+          if (sid && !seenCatIds.has(sid)) {
+            seenCatIds.add(sid);
+            subQueue.push(sc);
+          }
+        }
+      }
+
+      const runPool = async (items) => {
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(4, items.length) }, async () => {
+          while (cursor < items.length && totalCatFetches < MAX_CAT_FETCHES) {
+            const cat = items[cursor++];
+            const extra = await fetchSingleCategory(cat, false);
+            for (const sc of extra) {
+              const sid = extractCategoryNavId(sc);
+              if (sid && !seenCatIds.has(sid)) {
+                seenCatIds.add(sid);
+                subQueue.push(sc);
+              }
+            }
+          }
+        });
+        await Promise.all(workers);
+      };
+
+      if (queue.length) await runPool(queue);
+      if (subQueue.length && totalCatFetches < MAX_CAT_FETCHES) {
+        const secondPass = subQueue.splice(0, 12);
+        await runPool(secondPass);
+      }
     };
 
     while (page <= maxPages) {
@@ -1524,9 +1755,11 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           }
           break;
         }
-        const looksLikeCategories = page === 1 && list.every((x) => x && (x.curatedCategoryId || x.categoryId) && !x.price && !x.sellingPrice && !x.basePrice);
-        if (looksLikeCategories) {
-          await fetchCategoriesInParallel(list);
+        const catNavItems = page === 1 ? list.filter((x) => isCategoryNavObject(x) && !hasNestedProducts(x)) : [];
+        const nonCatItems = list.filter((x) => !(isCategoryNavObject(x) && !hasNestedProducts(x)));
+        if (page === 1 && catNavItems.length) {
+          if (nonCatItems.length) allProducts.push(...nonCatItems);
+          await fetchCategoriesInParallel(catNavItems);
           break;
         }
         allProducts.push(...list);
@@ -1557,12 +1790,10 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           const fbList = extractList(fbRes.data);
           attempts.push({ args: fallbackArgs, ok: true, count: fbList.length });
           if (fbList.length) {
-            const firstCats = fbList.filter((x) => x && (x.curatedCategoryId || x.categoryId) && !x.price && !x.sellingPrice && !x.basePrice);
-            if (firstCats.length) {
-              await fetchCategoriesInParallel(firstCats);
-            } else {
-              allProducts.push(...fbList);
-            }
+            const firstCats = fbList.filter((x) => isCategoryNavObject(x) && !hasNestedProducts(x));
+            const firstItems = fbList.filter((x) => !(isCategoryNavObject(x) && !hasNestedProducts(x)));
+            if (firstItems.length) allProducts.push(...firstItems);
+            if (firstCats.length) await fetchCategoriesInParallel(firstCats);
             if (allProducts.length) {
               menuError = null;
               break;
@@ -1592,6 +1823,20 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       attempts.push({ tool: 'get-bestsellers', ok: false, error: bErr.message });
     }
 
+    const firstRawSample = allProducts[0] || combos[0] || bestsellers[0] || null;
+    const sampleItemKeys =
+      firstRawSample && typeof firstRawSample === 'object'
+        ? {
+            keys: Object.keys(firstRawSample).slice(0, 20),
+            preview: {
+              skuId: firstRawSample.skuId ?? firstRawSample.id ?? firstRawSample.code ?? null,
+              name: firstRawSample.name ?? firstRawSample.title ?? null,
+              price: firstRawSample.price ?? firstRawSample.sellingPrice ?? firstRawSample.basePrice ?? null,
+              category: firstRawSample.categoryName ?? firstRawSample.category ?? firstRawSample._catLabel ?? null
+            }
+          }
+        : null;
+
     const normalized = normalizeLiveMcpMenu({
       store: { ...storeInfo, cacheKey: key },
       rawProducts: allProducts,
@@ -1619,8 +1864,14 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       rawProductsCount: allProducts.length,
       combosCount: combos.length,
       bestsellersCount: bestsellers.length,
+      winningCategoryParam: winningCategorySpec?.label || null,
+      categoriesDiscovered: seenCatIds.size,
+      totalCategoryFetches: totalCatFetches,
+      browseSchema: browseSchemaSummary,
+      sampleCategory,
+      sampleItemKeys,
       sampleKeys,
-      attempts: attempts.slice(0, 20),
+      attempts: attempts.slice(0, 24),
       toolNames: liveToolsList.map((t) => t.name),
       hasCartId: Boolean(session?.cartId)
     };

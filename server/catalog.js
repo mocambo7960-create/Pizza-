@@ -232,27 +232,8 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
 
     const skuId = String(raw.skuId || raw.sku_id || raw.comboId || raw.combo_id || raw.itemId || raw.productId || raw.id || raw.productCode || raw.code || raw.name || '').trim();
     if (!skuId || seen.has(skuId)) return;
-    seen.add(skuId);
 
     const name = String(raw.name || raw.productName || raw.title || raw.displayName || skuId).trim();
-    const unavailableFlag =
-      raw.available === false ||
-      raw.availability === false ||
-      raw.isAvailable === false ||
-      raw.isActive === false ||
-      raw.inStock === false ||
-      raw.in_stock === false ||
-      raw.outOfStock === true ||
-      raw.out_of_stock === true ||
-      String(raw.status || '').toUpperCase() === 'UNAVAILABLE' ||
-      String(raw.status || '').toUpperCase() === 'OUT_OF_STOCK' ||
-      String(raw.status || '').toUpperCase() === 'INACTIVE';
-
-    if (unavailableFlag) {
-      removedUnavailable.push({ skuId, name, reason: `Unavailable at store ${store?.storeId || ''}` });
-      return;
-    }
-
     const rawSizes = Array.isArray(raw.sizes) ? raw.sizes : Array.isArray(raw.variants) ? raw.variants : Array.isArray(raw.options) ? raw.options : [];
     const sizes = rawSizes
       .map((s, idx) => ({
@@ -271,6 +252,35 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       : fallbackPrice > 0
       ? [{ sizeId: Number(raw.sizeId || raw.size_id || 2), name: raw.sizeName || 'Standard', price: fallbackPrice, crusts: null }]
       : [];
+
+    // Do NOT count curated category navigation buttons as "unavailable items"
+    const isCatNav =
+      !finalSizes.length &&
+      (Boolean(raw.curatedCategoryId || raw.categoryId || raw.category_id || raw.categoryCode || raw.isCategory) ||
+        String(raw.type || raw.nodeType || '').toUpperCase() === 'CATEGORY' ||
+        /^(BESTSELLERS?|VEG_PIZZAS?|NON_VEG_PIZZAS?|GARLIC_BREADS_SIDES|GARLIC_BREADS?|BEVERAGES_DESSERTS|BEVERAGES|DESSERTS|SIDES|SEE_MORE|SHOW_ALL|MORE|VIEW_ALL|COMBOS?|PIZZA_MANIA|MEALS|PASTA|BURGERS|CHICKEN|WINGS|DIPS|CRUSTS|OFFERS|DEALS|VALUE_MEALS|FEASTS|LUNCH|NEW_LAUNCHES?)$/i.test(skuId) ||
+        /^(show\s*all\s*categories|see\s*more|view\s*all|all\s*categories)$/i.test(name));
+    if (isCatNav) return;
+
+    seen.add(skuId);
+
+    const unavailableFlag =
+      raw.available === false ||
+      raw.availability === false ||
+      raw.isAvailable === false ||
+      raw.isActive === false ||
+      raw.inStock === false ||
+      raw.in_stock === false ||
+      raw.outOfStock === true ||
+      raw.out_of_stock === true ||
+      String(raw.status || '').toUpperCase() === 'UNAVAILABLE' ||
+      String(raw.status || '').toUpperCase() === 'OUT_OF_STOCK' ||
+      String(raw.status || '').toUpperCase() === 'INACTIVE';
+
+    if (unavailableFlag) {
+      removedUnavailable.push({ skuId, name, reason: `Unavailable at store ${store?.storeId || ''}` });
+      return;
+    }
 
     if (!finalSizes.length) {
       removedUnavailable.push({ skuId, name, reason: 'No active price returned by store' });
@@ -301,7 +311,7 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
         ? raw.isVeg
         : typeof raw.veg === 'boolean'
         ? raw.veg
-        : String(raw.type || raw.foodType || raw.category || '').toUpperCase().includes('NON')
+        : String(raw.type || raw.foodType || raw.categoryName || raw.category || raw._catLabel || categoryDefault || '').toUpperCase().includes('NON')
         ? false
         : true;
 
@@ -312,7 +322,7 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     items.push({
       skuId,
       name,
-      category: String(raw.categoryName || raw.category || categoryDefault),
+      category: String(raw.categoryName || raw.category || raw._catLabel || categoryDefault),
       menuType: String(raw.menuType || menuTypeDefault),
       isVeg,
       isBestseller: Boolean(raw.isBestseller || bestsellerIds.has(skuId)),
@@ -329,8 +339,8 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
   };
 
   for (const c of extractList(rawCombos)) pushEntry(c, 'DYNAMIC_COMBO', 'Combos');
-  for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', p.categoryName || p.category || 'Menu');
-  for (const b of extractList(rawBestsellers)) pushEntry(b, 'MAIN', 'Bestsellers');
+  for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', p.categoryName || p.category || p._catLabel || 'Menu');
+  for (const b of extractList(rawBestsellers)) pushEntry(b, 'MAIN', b.categoryName || b.category || b._catLabel || 'Bestsellers');
 
   const categories = [...new Set(items.map((i) => i.category))];
   return {
