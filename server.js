@@ -41,6 +41,7 @@ import {
   classifyAccountLive,
   assessOtpResponse,
   deepFindValue,
+  isSessionAuthError,
   getSessionRouterStats,
   MCP_TOOLS_SPEC
 } from './server/dominosClient.js';
@@ -265,11 +266,78 @@ const sseClients = new Set();
 engineEvents.on('event', (evt) => {
   const payload = `data: ${JSON.stringify(evt)}\n\n`;
   for (const client of sseClients) {
+    if (evt.adminOnly && !client.isAdmin) continue;
     if (client.isAdmin || !evt.userId || evt.userId === client.userId) {
       try { client.res.write(payload); } catch { sseClients.delete(client); }
     }
   }
 });
+
+function emitAdminEvent(type, payload = {}) {
+  engineEvents.emit('event', { type, ...payload, adminOnly: true, at: new Date().toISOString() });
+}
+
+function emitHealthEvent() {
+  engineEvents.emit('event', {
+    type: 'health_updated',
+    activeSessions: store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length,
+    proxyEnabled: Boolean(store.state.settings.proxyEnabled && store.state.settings.proxyUrl),
+    at: new Date().toISOString()
+  });
+}
+
+function emitSessionsChanged(action, extra = {}) {
+  emitAdminEvent('sessions_updated', { action, ...extra });
+  emitHealthEvent();
+}
+
+function isInlineToolError(data) {
+  if (!data || typeof data !== 'object') return false;
+  const st = String(data.status || '').toUpperCase();
+  if (data.ok === false || data.success === false) return true;
+  if (['ERROR', 'FAIL', 'FAILED', 'FAILURE', 'INVALID'].includes(st)) return true;
+  if (data.error && typeof data.error === 'string' && data.error.trim()) return true;
+  return false;
+}
+
+async function verifySessionLiveness(acc) {
+  // 1) Try wallet/loyalty balance first (also refreshes balance/points when healthy)
+  let walletErrMsg = '';
+  try {
+    const wResp = await callDominosTool('get-wallet-and-loyalty-balance', {}, acc, { userId: 'admin_bypass', skipStoreCapture: true });
+    const wd = wResp.data && typeof wResp.data === 'object' ? wResp.data : {};
+    if (isSessionAuthError(wd)) {
+      return { ok: false, expired: true, note: String(wd.error || wd.message || 'Session expired.') };
+    }
+    if (!isInlineToolError(wd)) {
+      const wb = deepFindValue(wd, ['walletBalance', 'balance', 'piggybankBalance'], 3);
+      const lp = deepFindValue(wd, ['loyaltyPoints', 'points', 'rewardPoints'], 3);
+      if (wb !== undefined && Number.isFinite(Number(wb))) acc.walletBalance = Number(wb);
+      if (lp !== undefined && Number.isFinite(Number(lp))) acc.loyaltyPoints = Number(lp);
+      return { ok: true, expired: false, note: 'Verified live via wallet balance' };
+    }
+    walletErrMsg = String(wd.error || wd.message || 'Wallet balance unavailable');
+  } catch (err) {
+    if (err.code === 'SESSION_EXPIRED') return { ok: false, expired: true, note: err.message };
+    walletErrMsg = String(err.message || 'Wallet check error');
+  }
+
+  // 2) Fallback probe: get-saved-addresses reliably detects expired OTP sessions vs transient wallet errors
+  try {
+    const aResp = await callDominosTool('get-saved-addresses', {}, acc, { userId: 'admin_bypass', skipStoreCapture: true });
+    const ad = aResp.data && typeof aResp.data === 'object' ? aResp.data : {};
+    if (isSessionAuthError(ad)) {
+      return { ok: false, expired: true, note: String(ad.error || ad.message || 'Session expired.') };
+    }
+    if (!isInlineToolError(ad)) {
+      return { ok: true, expired: false, note: 'Verified live via saved addresses' };
+    }
+    return { ok: false, expired: false, note: String(ad.error || ad.message || walletErrMsg || 'Upstream returned an error.') };
+  } catch (err) {
+    if (err.code === 'SESSION_EXPIRED') return { ok: false, expired: true, note: err.message };
+    return { ok: false, expired: false, note: String(err.message || walletErrMsg) };
+  }
+}
 
 app.get('/api/stream', (req, res) => {
   const user = getAuthUser(req);
@@ -1340,7 +1408,10 @@ app.post('/api/admin/accounts/import', requireAdmin, async (req, res) => {
     }
   });
 
-  if (imported || updated) store.save();
+  if (imported || updated) {
+    store.save();
+    emitSessionsChanged('imported', { imported, updated });
+  }
 
   for (const acc of toAutoDetect.slice(0, 10)) {
     try {
@@ -1349,6 +1420,7 @@ app.post('/api/admin/accounts/import', requireAdmin, async (req, res) => {
       // keep imported session active even if upstream classify fails
     }
   }
+  if (toAutoDetect.length) emitSessionsChanged('auto_detected');
 
   res.json({
     ok: imported > 0 || updated > 0,
@@ -1387,11 +1459,13 @@ app.post('/api/admin/accounts', requireAdmin, async (req, res) => {
   };
   store.state.accounts.unshift(acc);
   store.save();
+  emitSessionsChanged('added', { accountId: acc.id });
   let classification = null;
   if (tok) {
     try {
       const cls = await classifyAccountLive(acc, { userId: 'admin_bypass' });
       classification = cls.classification || null;
+      emitSessionsChanged('auto_detected', { accountId: acc.id });
     } catch {
       // keep saved session even if classification fails
     }
@@ -1495,6 +1569,7 @@ app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) =>
     } catch {
       // session stays saved and active even if follow-up classification fails
     }
+    emitSessionsChanged('otp_verified', { accountId: acc.id });
     res.json({
       ok: true,
       live: true,
@@ -1519,6 +1594,7 @@ app.post('/api/admin/accounts/:id/detect-category', requireAdmin, async (req, re
   const acc = store.state.accounts.find((a) => a.id === req.params.id);
   if (!acc || !acc.sessionToken) return res.status(400).json({ error: 'Account has no active session token to inspect.' });
   const result = await classifyAccountLive(acc, { userId: 'admin_bypass' });
+  emitSessionsChanged('auto_detected', { accountId: acc.id });
   res.status(result.ok ? 200 : 502).json({
     ...result,
     account: store.sanitizeAccountForClient(acc)
@@ -1528,50 +1604,63 @@ app.post('/api/admin/accounts/:id/detect-category', requireAdmin, async (req, re
 app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
   const acc = store.state.accounts.find((a) => a.id === req.params.id);
   if (!acc || !acc.sessionToken) return res.status(400).json({ error: 'Account has no session token to refresh.' });
+  let refreshedToken = false;
+  let message = 'Session refreshed & verified live.';
   try {
-    const resp = await callDominosTool('refresh-auth-token', { sessionToken: acc.sessionToken }, acc, { userId: 'admin_bypass' });
+    const resp = await callDominosTool('refresh-auth-token', { sessionToken: acc.sessionToken }, acc, { userId: 'admin_bypass', skipStoreCapture: true });
     const rData = resp.data && typeof resp.data === 'object' ? resp.data : {};
-    const inlineErr = String(rData.error || (rData.success === false ? rData.message : '') || '').trim();
     const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'newSessionToken', 'authToken', 'accessToken', 'token']);
-    if (inlineErr && /session|token|expir|invalid|login|unauthoriz|fail/i.test(inlineErr)) {
+    if (isSessionAuthError(rData)) {
+      const msg = String(rData.error || rData.message || 'OTP session expired or invalid.');
       acc.status = 'expired';
-      acc.lastError = inlineErr;
+      acc.lastError = msg;
       store.save();
       purgeSessionRuntimeCaches(acc.id, acc.label);
-      return res.status(401).json({ error: `Session expired (${inlineErr}). Re-verify OTP in Admin → Sessions & Live OTP.`, account: store.sanitizeAccountForClient(acc) });
+      emitSessionsChanged('expired', { accountId: acc.id });
+      return res.status(401).json({ error: `Session expired (${msg}). Re-verify OTP in Admin → Sessions & Live OTP.`, account: store.sanitizeAccountForClient(acc) });
     }
     if (newTok && typeof newTok === 'string' && newTok.length >= 12) {
       acc.sessionToken = newTok.trim();
-    } else if (inlineErr) {
-      acc.status = 'expired';
+      refreshedToken = true;
+      message = 'Session token renewed & verified live.';
+    } else if (isInlineToolError(rData)) {
+      const inlineErr = String(rData.error || rData.message || 'Refresh rejected by Domino\'s.');
+      acc.status = 'cooldown';
       acc.lastError = inlineErr;
       store.save();
-      purgeSessionRuntimeCaches(acc.id, acc.label);
-      return res.status(401).json({ error: `Refresh failed: ${inlineErr}`, account: store.sanitizeAccountForClient(acc) });
-    } else {
-      // No new token returned: verify live that current token is actually still valid before marking active
-      const verifyResp = await callDominosTool('get-wallet-and-loyalty-balance', {}, acc, { userId: 'admin_bypass' });
-      const vErr = verifyResp.data && typeof verifyResp.data === 'object' ? String(verifyResp.data.error || '') : '';
-      if (vErr && /session|token|expir|invalid|login|unauthoriz/i.test(vErr)) {
-        acc.status = 'expired';
-        acc.lastError = vErr;
-        store.save();
-        purgeSessionRuntimeCaches(acc.id, acc.label);
-        return res.status(401).json({ error: `Session expired (${vErr}). Re-verify OTP.`, account: store.sanitizeAccountForClient(acc) });
-      }
+      emitSessionsChanged('refresh_failed', { accountId: acc.id });
+      return res.status(502).json({ error: `Refresh failed: ${inlineErr}`, account: store.sanitizeAccountForClient(acc) });
     }
+
+    // Verify liveness reliably (wallet balance → saved addresses fallback; NEVER falsely marks error as active!)
+    const liveness = await verifySessionLiveness(acc);
+    if (!liveness.ok) {
+      acc.status = liveness.expired ? 'expired' : 'cooldown';
+      acc.lastError = liveness.note;
+      store.save();
+      if (liveness.expired) purgeSessionRuntimeCaches(acc.id, acc.label);
+      emitSessionsChanged(liveness.expired ? 'expired' : 'refresh_warn', { accountId: acc.id });
+      return res.status(liveness.expired ? 401 : 502).json({
+        error: liveness.expired ? `Session expired (${liveness.note}). Re-verify OTP.` : `Could not verify live session: ${liveness.note}`,
+        account: store.sanitizeAccountForClient(acc)
+      });
+    }
+
     acc.status = 'active';
     acc.lastError = '';
     acc.lastRefreshedAt = new Date().toISOString();
     store.save();
     try { await classifyAccountLive(acc, { userId: 'admin_bypass' }); } catch {}
-    res.json({ ok: true, live: true, account: store.sanitizeAccountForClient(acc) });
+    emitSessionsChanged('refreshed', { accountId: acc.id });
+    res.json({ ok: true, live: true, refreshedToken, message: `${message} (${liveness.note})`, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
+    const expired = err.code === 'SESSION_EXPIRED' || isSessionAuthError(err.message);
     acc.lastError = err.message;
-    acc.status = 'expired';
+    acc.status = expired ? 'expired' : 'cooldown';
     store.save();
-    purgeSessionRuntimeCaches(acc.id, acc.label);
-    res.status(err.status || 401).json({ error: err.message, account: store.sanitizeAccountForClient(acc) });
+    if (expired) purgeSessionRuntimeCaches(acc.id, acc.label);
+    emitSessionsChanged(expired ? 'expired' : 'refresh_failed', { accountId: acc.id });
+    res.status(err.status || (expired ? 401 : 502)).json({ error: err.message, account: store.sanitizeAccountForClient(acc) });
   }
 });
 
@@ -1583,28 +1672,28 @@ app.post('/api/admin/accounts/health-check', requireAdmin, async (_req, res) => 
       report.push({ id: acc.id, label: acc.label, status: 'needs_otp', note: 'No sessionToken' });
       continue;
     }
-    try {
-      const resp = await callDominosTool('get-wallet-and-loyalty-balance', {}, acc, { userId: 'admin_bypass' });
+    const liveness = await verifySessionLiveness(acc);
+    if (liveness.ok) {
       acc.status = 'active';
       acc.lastRefreshedAt = new Date().toISOString();
       acc.lastError = '';
-      if (resp.data?.walletBalance !== undefined) acc.walletBalance = Number(resp.data.walletBalance);
-      if (resp.data?.loyaltyPoints !== undefined) acc.loyaltyPoints = Number(resp.data.loyaltyPoints);
-      report.push({ id: acc.id, label: acc.label, status: 'active', note: 'Verified live via MCP' });
-    } catch (err) {
-      acc.status = err.code === 'SESSION_EXPIRED' ? 'expired' : 'cooldown';
-      acc.lastError = err.message;
-      if (acc.status === 'expired') purgeSessionRuntimeCaches(acc.id, acc.label);
-      report.push({ id: acc.id, label: acc.label, status: acc.status, note: err.message });
+      report.push({ id: acc.id, label: acc.label, status: 'active', note: liveness.note });
+    } else {
+      acc.status = liveness.expired ? 'expired' : 'cooldown';
+      acc.lastError = liveness.note;
+      if (liveness.expired) purgeSessionRuntimeCaches(acc.id, acc.label);
+      report.push({ id: acc.id, label: acc.label, status: acc.status, note: liveness.note });
     }
   }
   store.save();
+  emitSessionsChanged('health_checked', { count: report.length });
   res.json({ ok: true, live: true, report, accounts: store.state.accounts.map((a) => store.sanitizeAccountForClient(a)) });
 });
 
 app.post('/api/admin/accounts/close-idle', requireAdmin, (_req, res) => {
   const poolResult = closeIdleAccountSessions(0);
   const mcpResult = closeMcpTransportSession();
+  emitSessionsChanged('closed_idle');
   res.json({ ok: true, ...poolResult, mcpTransportClosed: mcpResult.closed });
 });
 
@@ -1615,6 +1704,7 @@ app.post('/api/admin/accounts/:id/close', requireAdmin, (req, res) => {
   acc.lastClosedAt = new Date().toISOString();
   store.save();
   purgeSessionRuntimeCaches(acc.id, acc.label);
+  emitSessionsChanged('closed', { accountId: acc.id });
   res.json({ ok: true, closed: true, account: store.sanitizeAccountForClient(acc) });
 });
 
@@ -1622,6 +1712,7 @@ app.post('/api/admin/accounts/:id/logout', requireAdmin, async (req, res) => {
   const acc = store.state.accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).json({ error: 'Account not found.' });
   const result = await runLogoutAdapter(acc);
+  emitSessionsChanged('logged_out', { accountId: acc.id });
   res.json({ ...result, router: getSessionRouterStats(), account: store.sanitizeAccountForClient(acc) });
 });
 
@@ -1630,6 +1721,7 @@ app.delete('/api/admin/accounts', requireAdmin, (_req, res) => {
   store.state.accounts = [];
   const purge = purgeSessionRuntimeCaches(null);
   store.save();
+  emitSessionsChanged('cleared_all', { clearedCount });
   res.json({ ok: true, clearedCount, ...purge, router: getSessionRouterStats() });
 });
 
@@ -1639,6 +1731,7 @@ app.delete('/api/admin/accounts/:id', requireAdmin, (req, res) => {
   store.state.accounts = store.state.accounts.filter((a) => a.id !== req.params.id);
   store.save();
   const purge = purgeSessionRuntimeCaches(target.id, target.label);
+  emitSessionsChanged('deleted', { accountId: target.id });
   res.json({ ok: true, deletedId: target.id, ...purge, router: getSessionRouterStats() });
 });
 
@@ -1665,6 +1758,7 @@ app.post('/api/admin/promos', requireAdmin, (req, res) => {
   };
   store.state.promos.unshift(promo);
   store.save();
+  emitAdminEvent('promos_updated');
   res.json({ ok: true, promo });
 });
 app.patch('/api/admin/promos/:id', requireAdmin, (req, res) => {
@@ -1672,11 +1766,13 @@ app.patch('/api/admin/promos/:id', requireAdmin, (req, res) => {
   if (!p) return res.status(404).json({ error: 'Promo not found.' });
   if (req.body.active !== undefined) p.active = Boolean(req.body.active);
   store.save();
+  emitAdminEvent('promos_updated');
   res.json({ ok: true, promo: p });
 });
 app.delete('/api/admin/promos/:id', requireAdmin, (req, res) => {
   store.state.promos = store.state.promos.filter((x) => x.id !== req.params.id);
   store.save();
+  emitAdminEvent('promos_updated');
   res.json({ ok: true });
 });
 
@@ -1693,6 +1789,7 @@ app.post('/api/admin/gift-cards', requireAdmin, (req, res) => {
   };
   store.state.giftCards.unshift(gc);
   store.save();
+  emitAdminEvent('gift_cards_updated');
   res.json({ ok: true, giftCard: store.sanitizeGiftCardForAdmin(gc) });
 });
 app.post('/api/admin/gift-cards/:id/check-balance', requireAdmin, async (req, res) => {
@@ -1711,6 +1808,7 @@ app.post('/api/admin/gift-cards/:id/check-balance', requireAdmin, async (req, re
     note: resp.message || `HTTP ${resp.status || 'ERR'}`
   });
   store.save();
+  emitAdminEvent('gift_cards_updated');
   res.json({ ...resp, giftCard: store.sanitizeGiftCardForAdmin(gc) });
 });
 app.get('/api/admin/gift-cards/:id/reveal-pin', requireAdmin, (req, res) => {
@@ -1735,6 +1833,7 @@ app.post('/api/admin/gift-cards/test-adapter', requireAdmin, async (req, res) =>
 app.delete('/api/admin/gift-cards/:id', requireAdmin, (req, res) => {
   store.state.giftCards = store.state.giftCards.filter((g) => g.id !== req.params.id);
   store.save();
+  emitAdminEvent('gift_cards_updated');
   res.json({ ok: true });
 });
 
@@ -1830,6 +1929,7 @@ app.put('/api/admin/speed-mode', requireAdmin, (req, res) => {
   }
   store.state.settings.speedMode = mode;
   store.save();
+  emitAdminEvent('settings_updated', { speedMode: mode });
   res.json({ ok: true, speedMode: mode, speed: getSpeedTelemetry(), tuning: getRecommendedDispatchTuning() });
 });
 
@@ -1914,6 +2014,8 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   resetProxyAgent();
   closeMcpTransportSession();
   store.save();
+  emitAdminEvent('settings_updated');
+  emitHealthEvent();
   res.json({ ok: true, settings: { ...s, proxyUrl: undefined, proxyUrlPreview: maskProxyUrl(s.proxyUrl) }, speed: getSpeedTelemetry(), tuning: getRecommendedDispatchTuning() });
 });
 

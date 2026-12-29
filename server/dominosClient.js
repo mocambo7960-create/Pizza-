@@ -759,7 +759,7 @@ function unwrapToolPayload(result) {
 const SESSION_AUTH_ERR_MSG_RE = /otp\s*session\s*required|session\s*(expired|invalid|not\s*found|required|missing)|token\s*(expired|invalid|required)|re-?login|unauthoriz|please\s*login|auth(?:entication)?\s*required|login\s*required/i;
 const SESSION_AUTH_ERR_CODE_RE = /^(SESSION_EXPIRED|SESSION_REQUIRED|OTP_REQUIRED|OTP_SESSION_REQUIRED|TOKEN_EXPIRED|AUTH_EXPIRED|AUTH_REQUIRED|UNAUTHORIZED|401)$/i;
 
-function isSessionAuthError(payload) {
+export function isSessionAuthError(payload) {
   if (!payload) return false;
   if (typeof payload === 'string') return SESSION_AUTH_ERR_MSG_RE.test(payload);
   if (typeof payload !== 'object') return false;

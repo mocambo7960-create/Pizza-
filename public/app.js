@@ -69,9 +69,62 @@
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
     el.textContent = msg;
-    el.addEventListener('click', () => el.remove());
+    const dismiss = () => {
+      if (el.dataset.closing) return;
+      el.dataset.closing = '1';
+      el.classList.add('toast-out');
+      setTimeout(() => el.remove(), 220);
+    };
+    el.addEventListener('click', dismiss);
     stack.appendChild(el);
-    setTimeout(() => el.remove(), 3800);
+    setTimeout(dismiss, 3800);
+  }
+
+  function setBtnBusy(btn, label) {
+    if (!btn) return;
+    if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.classList.add('is-loading');
+    btn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${esc(label)}</span>`;
+  }
+  function clearBtnBusy(btn) {
+    if (!btn) return;
+    btn.disabled = false;
+    btn.classList.remove('is-loading');
+    if (btn.dataset.origHtml) {
+      btn.innerHTML = btn.dataset.origHtml;
+      delete btn.dataset.origHtml;
+    }
+  }
+  function bumpEl(el, cls = 'is-bump') {
+    if (!el) return;
+    el.classList.remove(cls);
+    void el.offsetWidth;
+    el.classList.add(cls);
+  }
+  function applyHealthBadge(activeSessions, proxyEnabled) {
+    const isAdmin = Boolean(state.user?.isAdmin);
+    const hasLive = Number(activeSessions || 0) > 0;
+    const led = $('syncLed');
+    const chip = $('syncChip');
+    if (hasLive) {
+      if (led) led.className = 'status-led';
+      if (chip) {
+        chip.className = 'sync-chip';
+        chip.textContent = proxyEnabled ? `Ready · Proxy (${activeSessions})` : `Ready · Live (${activeSessions})`;
+        bumpEl(chip);
+      }
+      setConnBadge('READY', true);
+    } else {
+      if (led) led.className = 'status-led warn';
+      if (chip) {
+        chip.className = 'sync-chip warn';
+        chip.textContent = isAdmin ? 'Add OTP Session' : 'Sync Paused';
+        bumpEl(chip);
+      }
+      setConnBadge(isAdmin ? 'ADD OTP' : 'OFFLINE', false);
+    }
+    bumpEl($('connDotPill'));
   }
 
   async function api(url, opts = {}) {
@@ -108,8 +161,21 @@
 
   function statusBadge(s) {
     const up = String(s || '').toUpperCase();
+    const isLivePulse = [
+      'ACTIVE',
+      'PROCESSING',
+      'OUT_FOR_DELIVERY',
+      'PREPARING',
+      'SESSION_ASSIGNED',
+      'BUILDING_CART',
+      'PLACING_ORDER',
+      'APPLYING_PROMO',
+      'APPLYING_GIFT_CARD',
+      'RESOLVING_STORE'
+    ].includes(up);
+    const liveCls = isLivePulse ? ' b-live' : '';
     if (['DELIVERED', 'APPROVED', 'ACTIVE', 'AVAILABLE', 'ORDER_PLACED', 'CONFIRMED', 'HEALTHY', 'ANSWERED', 'RESOLVED', 'LIVE_MCP'].includes(up)) {
-      return `<span class="badge b-green">${esc(s)}</span>`;
+      return `<span class="badge b-green${liveCls}">${esc(s)}</span>`;
     }
     if (['CANCELLED', 'FAILED', 'REJECTED', 'DEPLETED', 'EXPIRED', 'LOGGED_OUT', 'ERROR', 'DEGRADED'].includes(up)) {
       return `<span class="badge b-red">${esc(s)}</span>`;
@@ -130,7 +196,7 @@
         'PAYMENT_CONFIRMED'
       ].includes(up)
     ) {
-      return `<span class="badge b-blue">${esc(s)}</span>`;
+      return `<span class="badge b-blue${liveCls}">${esc(s)}</span>`;
     }
     return `<span class="badge b-amber">${esc(s || 'PENDING')}</span>`;
   }
@@ -204,6 +270,27 @@
     document.querySelectorAll('.atab-pane').forEach((p) => p.classList.remove('active'));
     const pane = $(`atab${tabKey[0].toUpperCase()}${tabKey.slice(1)}`);
     if (pane) pane.classList.add('active');
+    if (!state.user?.isAdmin) return;
+    if (tabKey === 'overview') {
+      loadAdminOverview();
+      loadAdminHealthCheck();
+    } else if (tabKey === 'sessions') {
+      loadAdminAccounts();
+    } else if (tabKey === 'orders') {
+      loadAdminOrders();
+    } else if (tabKey === 'connections') {
+      loadAdminConnections();
+    } else if (tabKey === 'menu') {
+      loadAdminMenuAudit();
+    } else if (tabKey === 'promos') {
+      loadAdminPromos();
+    } else if (tabKey === 'giftcards') {
+      loadAdminGiftCards();
+    } else if (tabKey === 'wallets') {
+      loadAdminWallets();
+    } else if (tabKey === 'support') {
+      loadSupportThreads(true);
+    }
   }
 
   // ---------- Auth & SSE ----------
@@ -313,6 +400,30 @@
             loadAdminWallets();
             loadAdminOverview();
           }
+        }
+        if (msg.type === 'health_updated') {
+          applyHealthBadge(msg.activeSessions, msg.proxyEnabled);
+          if (msg.activeSessions === 0 && !state.store?.deliverable) {
+            renderStoreAndMenu();
+          }
+        }
+        if (msg.type === 'sessions_updated' && state.user?.isAdmin) {
+          loadAdminAccounts(msg.accountId ? { id: msg.accountId, kind: msg.action === 'expired' || msg.action === 'refresh_failed' ? 'err' : 'ok' } : null);
+          loadAdminOverview();
+          loadAdminHealthCheck();
+        }
+        if (msg.type === 'promos_updated' && state.user?.isAdmin) {
+          loadAdminPromos();
+          loadAdminOverview();
+        }
+        if (msg.type === 'gift_cards_updated' && state.user?.isAdmin) {
+          loadAdminGiftCards();
+          loadAdminOverview();
+          if ($('atabOrders')?.classList.contains('active')) loadAdminOrders();
+        }
+        if (msg.type === 'settings_updated' && state.user?.isAdmin) {
+          loadAdminConnections();
+          loadAdminOverview();
         }
         if (msg.type === 'support_message') {
           if ($('viewSupport').classList.contains('active')) loadSupportThreads(false);
@@ -2417,22 +2528,28 @@
     if ($('labSpeedGrid')) $('labSpeedGrid').innerHTML = html;
   }
 
+  const prevKpiValues = new Map();
   async function loadAdminOverview() {
     try {
       const data = await api('/api/admin/overview');
       const m = data.metrics;
       const rl = data.rateLimit;
-      $('adminKpiRow').innerHTML = [
-        ['Orders', m.totalOrders],
-        ['Pending Pay', m.pendingPayments],
+      const items = [
+        ['Orders', String(m.totalOrders)],
+        ['Pending Pay', String(m.pendingPayments)],
         ['Legs Placed', `${m.placedLegs}/${m.totalLegs}`],
         ['Live Sessions', `${m.activeAccounts}/${m.totalAccounts}`],
-        ['Hidden Promos', m.activePromos],
+        ['Hidden Promos', String(m.activePromos)],
         ['GC Vault', inr(m.availableGiftBalance)],
         ['Requests', `${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit}`],
-        ['Open Tickets', m.openSupportThreads]
-      ]
-        .map(([lbl, val]) => `<div class="kpi-card"><small>${esc(lbl)}</small><strong>${esc(val)}</strong></div>`)
+        ['Open Tickets', String(m.openSupportThreads)]
+      ];
+      $('adminKpiRow').innerHTML = items
+        .map(([lbl, val]) => {
+          const changed = prevKpiValues.has(lbl) && prevKpiValues.get(lbl) !== val;
+          prevKpiValues.set(lbl, val);
+          return `<div class="kpi-card"><small>${esc(lbl)}</small><strong class="${changed ? 'kpi-bump' : ''}">${esc(val)}</strong></div>`;
+        })
         .join('');
       if (rl?.speed) renderSpeedTelemetry(rl.speed, null);
     } catch (err) {
@@ -2452,7 +2569,7 @@
           <div class="health-card">
             <div class="row-between">
               <strong>${esc(c.name)}</strong>
-              <span class="badge ${c.status === 'healthy' ? 'b-green' : c.status === 'error' ? 'b-red' : 'b-amber'}">${esc(c.status)}</span>
+              <span class="badge ${c.status === 'healthy' ? 'b-green b-live' : c.status === 'error' ? 'b-red' : 'b-amber'}">${esc(c.status)}</span>
             </div>
             <div class="muted small">${esc(c.detail)}</div>
           </div>`
@@ -2463,9 +2580,12 @@
     }
   }
 
-  async function loadAdminAccounts() {
+  let accLoadSeq = 0;
+  async function loadAdminAccounts(flash = null) {
+    const seq = ++accLoadSeq;
     try {
       const data = await api('/api/admin/accounts');
+      if (seq !== accLoadSeq) return;
       const accs = data.accounts || [];
       const statsEl = $('sessionPoolStats');
       if (statsEl) {
@@ -2496,9 +2616,14 @@
           sr.lastAssignedLabel ? `<span class="pool-pill">Last: ${esc(sr.lastAssignedLabel)}</span>` : ''
         ].filter(Boolean).join('');
       }
-      $('runnerAccountSelect').innerHTML =
-        `<option value="">(No session)</option>` +
-        accs.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} — ${esc(a.phone)}</option>`).join('');
+      const runnerSel = $('runnerAccountSelect');
+      if (runnerSel) {
+        const prevVal = runnerSel.value;
+        runnerSel.innerHTML =
+          `<option value="">(No session)</option>` +
+          accs.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} — ${esc(a.phone)}</option>`).join('');
+        if (prevVal && accs.some((a) => a.id === prevVal)) runnerSel.value = prevVal;
+      }
       if (!accs.length) {
         $('adminAccountsBody').innerHTML =
           '<tr><td colspan="7" class="muted">No real sessions saved yet. Send an OTP above or import JSON.</td></tr>';
@@ -2522,7 +2647,20 @@
             Number(a.walletBalance) > 0 ? `<span class="acc-meta-pill" title="Domino's Wallet">₹${Number(a.walletBalance).toFixed(0)}</span>` : '',
             Number(a.loyaltyPoints) > 0 ? `<span class="acc-meta-pill" title="Domino's Loyalty Points">${Number(a.loyaltyPoints)} pts</span>` : ''
           ].filter(Boolean).join('');
-          return `<tr>
+          const flashCls =
+            flash && flash.id === a.id
+              ? flash.kind === 'err'
+                ? 'row-flash-err'
+                : flash.kind === 'info'
+                ? 'row-flash-info'
+                : 'row-flash-ok'
+              : '';
+          const statusSub = a.lastError
+            ? `<span class="acc-subnote err" title="${esc(a.lastError)}">${esc(a.lastError)}</span>`
+            : a.lastRefreshedAt
+            ? `<span class="acc-subnote" title="Last verified live">Synced ${fmtTime(a.lastRefreshedAt)}</span>`
+            : '';
+          return `<tr class="${flashCls}" data-acc-row="${esc(a.id)}">
             <td><strong>${esc(a.label)}</strong></td>
             <td><code>${esc(a.phone)}</code></td>
             <td>
@@ -2538,7 +2676,7 @@
               <code>${esc(a.sessionPreview || 'none')}</code>
               ${metaPills ? `<div class="acc-meta-line">${metaPills}</div>` : ''}
             </td>
-            <td>${statusBadge(a.status)}</td>
+            <td><div class="status-cell">${statusBadge(a.status)}${statusSub}</div></td>
             <td>${a.ordersToday}/${a.dailyOrderCap}</td>
             <td>
               <div class="btn-row">
@@ -2575,15 +2713,19 @@
         .querySelectorAll('[data-acc-detect]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const id = b.dataset.accDetect;
+            setBtnBusy(b, 'Checking…');
+            let kind = 'err';
             try {
-              b.disabled = true;
-              b.textContent = 'Checking…';
-              const r = await api(`/api/admin/accounts/${b.dataset.accDetect}/detect-category`, { method: 'POST' });
+              const r = await api(`/api/admin/accounts/${id}/detect-category`, { method: 'POST' });
+              kind = 'ok';
               toast(`Auto-detected as ${String(r.category).toUpperCase()} (${r.classification?.reason || 'done'})`, 'success');
-              loadAdminAccounts();
             } catch (err) {
               toast(err.message, 'error');
-              loadAdminAccounts();
+            } finally {
+              clearBtnBusy(b);
+              loadAdminAccounts({ id, kind });
+              loadAdminOverview();
             }
           })
         );
@@ -2592,19 +2734,23 @@
         .querySelectorAll('[data-otp-send]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const id = b.dataset.otpSend;
+            setBtnBusy(b, 'Sending…');
             try {
-              const r = await api(`/api/admin/accounts/${b.dataset.otpSend}/otp-send`, { method: 'POST' });
+              const r = await api(`/api/admin/accounts/${id}/otp-send`, { method: 'POST' });
               hideOtpTrace();
               toast(r.message || 'Live SMS OTP sent!', 'success');
-              $('otpModalAccId').value = b.dataset.otpSend;
+              $('otpModalAccId').value = id;
               $('otpModalPhone').textContent = r.account?.phone || 'mobile';
               $('otpModalCode').value = '';
               openModal('otpVerifyModal');
-              loadAdminAccounts();
+              loadAdminAccounts({ id, kind: 'info' });
             } catch (err) {
               const needsProxy = [403, 407].includes(err.status) || ['CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'INVALID_PROXY_URL', 'PROXY_UNREACHABLE'].includes(err.data?.code) || String(err.message).includes('403');
               showOtpTrace(`HTTP ${err.status || 'ERR'} · ${err.message}`, needsProxy);
               toast(err.message, 'error');
+            } finally {
+              clearBtnBusy(b);
             }
           })
         );
@@ -2622,19 +2768,20 @@
         .querySelectorAll('[data-acc-refresh]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
-            const orig = b.textContent;
-            b.disabled = true;
-            b.textContent = 'Refreshing…';
+            const id = b.dataset.accRefresh;
+            setBtnBusy(b, 'Refreshing…');
+            let kind = 'err';
             try {
-              await api(`/api/admin/accounts/${b.dataset.accRefresh}/refresh`, { method: 'POST' });
-              toast('Session refreshed & verified live.', 'success');
+              const r = await api(`/api/admin/accounts/${id}/refresh`, { method: 'POST' });
+              kind = 'ok';
+              toast(r.message || 'Session refreshed & verified live.', 'success');
             } catch (err) {
               toast(err.message || 'Session refresh failed.', 'error');
             } finally {
-              b.disabled = false;
-              b.textContent = orig;
-              loadAdminAccounts();
+              clearBtnBusy(b);
+              loadAdminAccounts({ id, kind });
               loadAdminOverview();
+              loadAdminHealthCheck();
             }
           })
         );
@@ -2642,13 +2789,17 @@
         .querySelectorAll('[data-acc-close]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const id = b.dataset.accClose;
+            setBtnBusy(b, 'Closing…');
             try {
-              await api(`/api/admin/accounts/${b.dataset.accClose}/close`, { method: 'POST' });
-              toast('Session handle & router lease closed.');
-              loadAdminAccounts();
+              await api(`/api/admin/accounts/${id}/close`, { method: 'POST' });
+              toast('Session handle & router lease closed.', 'info');
+              loadAdminAccounts({ id, kind: 'info' });
               loadAdminOverview();
+              loadAdminHealthCheck();
             } catch (err) {
               toast(err.message, 'error');
+              clearBtnBusy(b);
             }
           })
         );
@@ -2656,20 +2807,21 @@
         .querySelectorAll('[data-acc-logout]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const id = b.dataset.accLogout;
             const name = b.dataset.accLabel || b.dataset.accPhone || 'this account';
             const phone = b.dataset.accPhone ? ` (${b.dataset.accPhone})` : '';
             if (!window.confirm(`Logout session "${name}"${phone}?\n\nThis clears its Domino's token, cart ID, and cached store/session data.`)) {
               return;
             }
-            b.disabled = true;
+            setBtnBusy(b, 'Logging out…');
             try {
-              await api(`/api/admin/accounts/${b.dataset.accLogout}/logout`, { method: 'POST' });
+              await api(`/api/admin/accounts/${id}/logout`, { method: 'POST' });
               toast(`Logged out "${name}" & cleared backend cache.`, 'success');
-              loadAdminAccounts();
+              loadAdminAccounts({ id, kind: 'info' });
               loadAdminOverview();
               loadAdminHealthCheck();
             } catch (err) {
-              b.disabled = false;
+              clearBtnBusy(b);
               toast(err.message, 'error');
             }
           })
@@ -4050,30 +4202,38 @@
     });
 
     $('closeIdleSessionsBtn').addEventListener('click', async () => {
+      const btn = $('closeIdleSessionsBtn');
+      setBtnBusy(btn, 'Closing…');
       try {
         const r = await api('/api/admin/accounts/close-idle', { method: 'POST' });
         toast(`Closed ${r.closedNow} idle session(s)${r.mcpTransportClosed ? ' + MCP transport' : ''}.`, 'success');
         loadAdminAccounts();
+        loadAdminOverview();
         loadAdminHealthCheck();
       } catch (err) {
         toast(err.message, 'error');
+      } finally {
+        clearBtnBusy(btn);
       }
     });
     $('checkAllSessionsBtn').addEventListener('click', async () => {
       const btn = $('checkAllSessionsBtn');
-      const orig = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = 'Checking…';
+      setBtnBusy(btn, 'Checking…');
       try {
         const r = await api('/api/admin/accounts/health-check', { method: 'POST' });
-        toast(`Checked ${r.report.length} session(s) live.`, 'success');
+        const rep = r.report || [];
+        const activeN = rep.filter((x) => x.status === 'active').length;
+        const expN = rep.filter((x) => x.status === 'expired').length;
+        const coolN = rep.filter((x) => x.status === 'cooldown').length;
+        const parts = [`${activeN} active`, expN ? `${expN} expired` : '', coolN ? `${coolN} cooldown` : ''].filter(Boolean);
+        toast(`Checked ${rep.length} session(s): ${parts.join(' · ') || 'done'}.`, expN > 0 ? 'error' : 'success');
         loadAdminAccounts();
         loadAdminOverview();
+        loadAdminHealthCheck();
       } catch (err) {
         toast(err.message, 'error');
       } finally {
-        btn.disabled = false;
-        btn.textContent = orig;
+        clearBtnBusy(btn);
       }
     });
 
@@ -4084,7 +4244,7 @@
         return;
       }
       const btn = $('clearAllSessionsBtn');
-      btn.disabled = true;
+      setBtnBusy(btn, 'Clearing…');
       try {
         const r = await api('/api/admin/accounts', { method: 'DELETE' });
         state.menu = null;
@@ -4097,7 +4257,7 @@
       } catch (err) {
         toast(err.message, 'error');
       } finally {
-        btn.disabled = false;
+        clearBtnBusy(btn);
       }
     });
 
@@ -4503,22 +4663,13 @@
     try {
       const h = await api('/api/health');
       const isAdmin = Boolean(state.user?.isAdmin);
+      applyHealthBadge(h.activeSessions, h.proxyEnabled);
       if (h.activeSessions > 0) {
-        $('syncLed').className = 'status-led';
-        $('syncChip').className = 'sync-chip';
-        $('syncChip').textContent = h.proxyEnabled ? 'Ready · Proxy MCP' : 'Ready · Live MCP';
-        setConnBadge('READY', true);
         if (state.lastResolvePayload?.lat !== undefined) {
           resolveLocation(state.lastResolvePayload, false);
         }
-      } else {
-        $('syncLed').className = 'status-led warn';
-        $('syncChip').className = 'sync-chip warn';
-        $('syncChip').textContent = isAdmin ? 'Add OTP Session' : 'Sync Paused';
-        setConnBadge(isAdmin ? 'ADD OTP' : 'OFFLINE', false);
-        if (isAdmin && h.ephemeralDisk) {
-          toast('Note: Render free disk resets saved OTP sessions on every deploy. Re-verify OTP or mount DATA_DIR.', 'info');
-        }
+      } else if (isAdmin && h.ephemeralDisk) {
+        toast('Note: Render free disk resets saved OTP sessions on every deploy. Re-verify OTP or mount DATA_DIR.', 'info');
       }
     } catch {
       setConnBadge('OFFLINE', false);
