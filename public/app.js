@@ -2101,10 +2101,10 @@
                 <button class="btn btn-outline btn-sm" data-otp-verify="${esc(a.id)}" data-otp-phone="${esc(a.phone)}" type="button">Verify</button>
                 <button class="btn btn-cobalt btn-sm" data-acc-detect="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'}>Auto-Detect</button>
                 <button class="btn btn-outline btn-sm" data-acc-export="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'} title="Copy portable session JSON backup">JSON</button>
-                <button class="btn btn-outline btn-sm" data-acc-refresh="${esc(a.id)}" type="button">Refresh</button>
+                <button class="btn btn-outline btn-sm" data-acc-refresh="${esc(a.id)}" type="button" ${a.hasSession ? '' : 'disabled'}>Refresh</button>
                 <button class="btn btn-outline btn-sm" data-acc-close="${esc(a.id)}" type="button">Close</button>
-                <button class="btn btn-ghost btn-sm" data-acc-logout="${esc(a.id)}" type="button">Logout</button>
-                <button class="btn btn-danger btn-sm" data-acc-del="${esc(a.id)}" type="button">&times;</button>
+                <button class="btn btn-ghost btn-sm" data-acc-logout="${esc(a.id)}" data-acc-label="${esc(a.label)}" data-acc-phone="${esc(a.phone)}" type="button">Logout</button>
+                <button class="btn btn-danger btn-sm" data-acc-del="${esc(a.id)}" data-acc-label="${esc(a.label)}" data-acc-phone="${esc(a.phone)}" type="button" title="Remove session from database">&times;</button>
               </div>
             </td>
           </tr>`;
@@ -2177,12 +2177,19 @@
         .querySelectorAll('[data-acc-refresh]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const orig = b.textContent;
+            b.disabled = true;
+            b.textContent = 'Refreshing…';
             try {
               await api(`/api/admin/accounts/${b.dataset.accRefresh}/refresh`, { method: 'POST' });
-              toast('Session refreshed.', 'success');
-              loadAdminAccounts();
+              toast('Session refreshed & verified live.', 'success');
             } catch (err) {
-              toast(err.message, 'error');
+              toast(err.message || 'Session refresh failed.', 'error');
+            } finally {
+              b.disabled = false;
+              b.textContent = orig;
+              loadAdminAccounts();
+              loadAdminOverview();
             }
           })
         );
@@ -2192,8 +2199,9 @@
           b.addEventListener('click', async () => {
             try {
               await api(`/api/admin/accounts/${b.dataset.accClose}/close`, { method: 'POST' });
-              toast('Session handle closed.');
+              toast('Session handle & router lease closed.');
               loadAdminAccounts();
+              loadAdminOverview();
             } catch (err) {
               toast(err.message, 'error');
             }
@@ -2203,11 +2211,20 @@
         .querySelectorAll('[data-acc-logout]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const name = b.dataset.accLabel || b.dataset.accPhone || 'this account';
+            const phone = b.dataset.accPhone ? ` (${b.dataset.accPhone})` : '';
+            if (!window.confirm(`Logout session "${name}"${phone}?\n\nThis clears its Domino's token, cart ID, and cached store/session data.`)) {
+              return;
+            }
+            b.disabled = true;
             try {
               await api(`/api/admin/accounts/${b.dataset.accLogout}/logout`, { method: 'POST' });
-              toast('Account logged out & cleared.');
+              toast(`Logged out "${name}" & cleared backend cache.`, 'success');
               loadAdminAccounts();
+              loadAdminOverview();
+              loadAdminHealthCheck();
             } catch (err) {
+              b.disabled = false;
               toast(err.message, 'error');
             }
           })
@@ -2216,11 +2233,25 @@
         .querySelectorAll('[data-acc-del]')
         .forEach((b) =>
           b.addEventListener('click', async () => {
+            const name = b.dataset.accLabel || b.dataset.accPhone || 'this account';
+            const phone = b.dataset.accPhone ? ` (${b.dataset.accPhone})` : '';
+            if (!window.confirm(`Permanently remove session "${name}"${phone}?\n\nThis deletes it from the database and wipes its cached store/session data. This cannot be undone.`)) {
+              return;
+            }
+            b.disabled = true;
             try {
-              await api(`/api/admin/accounts/${b.dataset.accDel}`, { method: 'DELETE' });
+              const r = await api(`/api/admin/accounts/${b.dataset.accDel}`, { method: 'DELETE' });
+              if (r.clearedAll) {
+                state.menu = null;
+                state.store = null;
+                renderStoreAndMenu();
+              }
+              toast(`Removed "${name}" & cleared backend cache.`, 'success');
               loadAdminAccounts();
               loadAdminOverview();
+              loadAdminHealthCheck();
             } catch (err) {
+              b.disabled = false;
               toast(err.message, 'error');
             }
           })
@@ -2854,9 +2885,33 @@
       renderCheckoutModal();
       openModal('checkoutModal');
     });
-    $('syncRefreshBtn')?.addEventListener('click', () => {
-      const target = state.lastResolvePayload || (state.store?.storeId ? { searchQuery: state.store.storeId } : null);
-      if (target) resolveLocation(target, true);
+    $('syncRefreshBtn')?.addEventListener('click', async () => {
+      const btn = $('syncRefreshBtn');
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Refreshing…';
+      try {
+        if (state.lastResolvePayload) {
+          await resolveLocation(state.lastResolvePayload, true);
+        } else if (state.lastGeo?.lat != null && state.lastGeo?.lng != null) {
+          await resolveLocation({ lat: state.lastGeo.lat, lng: state.lastGeo.lng }, true);
+        } else if (state.store?.storeId) {
+          const data = await api(`/api/menu?storeId=${encodeURIComponent(state.store.storeId)}&refresh=1`);
+          state.menu = data.menu;
+          if (data.store) state.store = data.store;
+          if (state.menu) reconcileCartWithLiveMenu(state.menu);
+          renderStoreAndMenu();
+          const cnt = (data.menu?.items || []).length;
+          toast(cnt ? `Live menu & prices synced (${cnt} items).` : 'No live items returned yet.', cnt ? 'success' : 'error');
+        } else {
+          detectCurrentLocation();
+        }
+      } catch (err) {
+        toast(err.message || 'Could not refresh live prices right now.', 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
     });
     $('clearBulkDraftBtn').addEventListener('click', () => {
       state.bulkDraftLegs = null;
@@ -3381,12 +3436,44 @@
       }
     });
     $('checkAllSessionsBtn').addEventListener('click', async () => {
+      const btn = $('checkAllSessionsBtn');
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Checking…';
       try {
         const r = await api('/api/admin/accounts/health-check', { method: 'POST' });
         toast(`Checked ${r.report.length} session(s) live.`, 'success');
         loadAdminAccounts();
+        loadAdminOverview();
       } catch (err) {
         toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+
+    $('clearAllSessionsBtn')?.addEventListener('click', async () => {
+      const count = document.querySelectorAll('#adminAccountsBody [data-acc-del]').length;
+      if (!count) return toast('No sessions to clear.', 'info');
+      if (!window.confirm(`Permanently clear ALL ${count} session(s) from the database?\n\nThis wipes every Domino's token, cached store, menu cache, and router lease. This cannot be undone.`)) {
+        return;
+      }
+      const btn = $('clearAllSessionsBtn');
+      btn.disabled = true;
+      try {
+        const r = await api('/api/admin/accounts', { method: 'DELETE' });
+        state.menu = null;
+        state.store = null;
+        renderStoreAndMenu();
+        toast(`Cleared ${r.clearedCount} session(s) & all backend caches.`, 'success');
+        loadAdminAccounts();
+        loadAdminOverview();
+        loadAdminHealthCheck();
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
       }
     });
 

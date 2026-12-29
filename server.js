@@ -28,6 +28,7 @@ import {
   captureAndCacheMenuImages,
   CATALOG_IMG_DIR,
   closeMcpTransportSession,
+  purgeSessionRuntimeCaches,
   getAutoSyncStatus,
   startMenuAutoSyncScheduler,
   runGiftCardAdapter,
@@ -1424,8 +1425,38 @@ app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
   if (!acc || !acc.sessionToken) return res.status(400).json({ error: 'Account has no session token to refresh.' });
   try {
     const resp = await callDominosTool('refresh-auth-token', { sessionToken: acc.sessionToken }, acc, { userId: 'admin_bypass' });
-    if (resp.data?.sessionToken) acc.sessionToken = resp.data.sessionToken;
+    const rData = resp.data && typeof resp.data === 'object' ? resp.data : {};
+    const inlineErr = String(rData.error || (rData.success === false ? rData.message : '') || '').trim();
+    const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'newSessionToken', 'authToken', 'accessToken', 'token']);
+    if (inlineErr && /session|token|expir|invalid|login|unauthoriz|fail/i.test(inlineErr)) {
+      acc.status = 'expired';
+      acc.lastError = inlineErr;
+      store.save();
+      purgeSessionRuntimeCaches(acc.id, acc.label);
+      return res.status(401).json({ error: `Session expired (${inlineErr}). Re-verify OTP in Admin → Sessions & Live OTP.`, account: store.sanitizeAccountForClient(acc) });
+    }
+    if (newTok && typeof newTok === 'string' && newTok.length >= 12) {
+      acc.sessionToken = newTok.trim();
+    } else if (inlineErr) {
+      acc.status = 'expired';
+      acc.lastError = inlineErr;
+      store.save();
+      purgeSessionRuntimeCaches(acc.id, acc.label);
+      return res.status(401).json({ error: `Refresh failed: ${inlineErr}`, account: store.sanitizeAccountForClient(acc) });
+    } else {
+      // No new token returned: verify live that current token is actually still valid before marking active
+      const verifyResp = await callDominosTool('get-wallet-and-loyalty-balance', {}, acc, { userId: 'admin_bypass' });
+      const vErr = verifyResp.data && typeof verifyResp.data === 'object' ? String(verifyResp.data.error || '') : '';
+      if (vErr && /session|token|expir|invalid|login|unauthoriz/i.test(vErr)) {
+        acc.status = 'expired';
+        acc.lastError = vErr;
+        store.save();
+        purgeSessionRuntimeCaches(acc.id, acc.label);
+        return res.status(401).json({ error: `Session expired (${vErr}). Re-verify OTP.`, account: store.sanitizeAccountForClient(acc) });
+      }
+    }
     acc.status = 'active';
+    acc.lastError = '';
     acc.lastRefreshedAt = new Date().toISOString();
     store.save();
     try { await classifyAccountLive(acc, { userId: 'admin_bypass' }); } catch {}
@@ -1434,7 +1465,8 @@ app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
     acc.lastError = err.message;
     acc.status = 'expired';
     store.save();
-    res.status(err.status || 502).json({ error: err.message });
+    purgeSessionRuntimeCaches(acc.id, acc.label);
+    res.status(err.status || 401).json({ error: err.message, account: store.sanitizeAccountForClient(acc) });
   }
 });
 
@@ -1457,6 +1489,7 @@ app.post('/api/admin/accounts/health-check', requireAdmin, async (_req, res) => 
     } catch (err) {
       acc.status = err.code === 'SESSION_EXPIRED' ? 'expired' : 'cooldown';
       acc.lastError = err.message;
+      if (acc.status === 'expired') purgeSessionRuntimeCaches(acc.id, acc.label);
       report.push({ id: acc.id, label: acc.label, status: acc.status, note: err.message });
     }
   }
@@ -1476,6 +1509,7 @@ app.post('/api/admin/accounts/:id/close', requireAdmin, (req, res) => {
   acc.runtimeOpen = false;
   acc.lastClosedAt = new Date().toISOString();
   store.save();
+  purgeSessionRuntimeCaches(acc.id, acc.label);
   res.json({ ok: true, closed: true, account: store.sanitizeAccountForClient(acc) });
 });
 
@@ -1483,13 +1517,24 @@ app.post('/api/admin/accounts/:id/logout', requireAdmin, async (req, res) => {
   const acc = store.state.accounts.find((a) => a.id === req.params.id);
   if (!acc) return res.status(404).json({ error: 'Account not found.' });
   const result = await runLogoutAdapter(acc);
-  res.json({ ...result, account: store.sanitizeAccountForClient(acc) });
+  res.json({ ...result, router: getSessionRouterStats(), account: store.sanitizeAccountForClient(acc) });
+});
+
+app.delete('/api/admin/accounts', requireAdmin, (_req, res) => {
+  const clearedCount = store.state.accounts.length;
+  store.state.accounts = [];
+  const purge = purgeSessionRuntimeCaches(null);
+  store.save();
+  res.json({ ok: true, clearedCount, ...purge, router: getSessionRouterStats() });
 });
 
 app.delete('/api/admin/accounts/:id', requireAdmin, (req, res) => {
+  const target = store.state.accounts.find((a) => a.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'Account not found.' });
   store.state.accounts = store.state.accounts.filter((a) => a.id !== req.params.id);
   store.save();
-  res.json({ ok: true });
+  const purge = purgeSessionRuntimeCaches(target.id, target.label);
+  res.json({ ok: true, deletedId: target.id, ...purge, router: getSessionRouterStats() });
 });
 
 // Admin Promos, Gift Cards, Wallet Approvals

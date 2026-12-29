@@ -792,6 +792,7 @@ export function extractCartIdFromPayload(payload) {
 
 function captureSessionContext(account, payload) {
   if (!account || !payload || typeof payload !== 'object') return;
+  if (account.id && !store.state.accounts.some((a) => a.id === account.id)) return;
   const cid = extractCartIdFromPayload(payload);
   if (cid && cid !== String(account.cartId || '')) {
     account.cartId = cid;
@@ -1188,6 +1189,50 @@ export function getSessionRouterStats() {
     lastAssignedLabel: routerMetrics.lastAssignedLabel || null,
     lastAssignedAt: routerMetrics.lastAssignedAt || null
   };
+}
+
+export function purgeSessionRuntimeCaches(accountId = null, accountLabel = '') {
+  if (accountId === null) {
+    menuLeaseCounts.clear();
+    menuLastUsedAt.clear();
+    locationStoreCache.clear();
+    inFlightLocationResolves.clear();
+    inFlightMenuSync.clear();
+    routerMetrics.lastAssignedLabel = '';
+    routerMetrics.lastAssignedAt = null;
+    store.state.menuCache = {};
+    closeMcpTransportSession();
+    return { clearedAll: true, cachedAreas: 0, activePoolSize: 0 };
+  }
+  menuLeaseCounts.delete(accountId);
+  menuLastUsedAt.delete(accountId);
+  if (accountLabel && routerMetrics.lastAssignedLabel === accountLabel) {
+    routerMetrics.lastAssignedLabel = '';
+    routerMetrics.lastAssignedAt = null;
+  }
+  for (const [locKey, entry] of locationStoreCache.entries()) {
+    const entryLabel = entry?.result?.assignedSessionLabel || '';
+    const entryCacheKey = entry?.result?.store?.cacheKey || '';
+    if (
+      (accountLabel && entryLabel === accountLabel) ||
+      entryCacheKey === `sess_${accountId}` ||
+      !store.state.accounts.some((a) => a.status === 'active' && a.sessionToken)
+    ) {
+      locationStoreCache.delete(locKey);
+    }
+  }
+  if (store.state.menuCache?.[`sess_${accountId}`]) {
+    delete store.state.menuCache[`sess_${accountId}`];
+  }
+  const remainingActive = store.state.accounts.filter((a) => a.status === 'active' && a.sessionToken).length;
+  if (remainingActive === 0) {
+    locationStoreCache.clear();
+    store.state.menuCache = {};
+    routerMetrics.lastAssignedLabel = '';
+    routerMetrics.lastAssignedAt = null;
+    closeMcpTransportSession();
+  }
+  return { clearedAll: remainingActive === 0, cachedAreas: locationStoreCache.size, activePoolSize: remainingActive };
 }
 
 /**
@@ -2270,11 +2315,16 @@ export async function runLogoutAdapter(account, userId = 'admin_bypass') {
     }
   }
   account.sessionToken = '';
+  account.cartId = '';
+  account.selectedStore = null;
+  account.selectedAddress = null;
+  account.lastRefreshedAt = null;
   account.status = 'logged_out';
   account.otpPending = false;
   account.runtimeOpen = false;
   account.lastError = '';
   store.save();
+  purgeSessionRuntimeCaches(account.id, account.label);
   return { ok: true, cleared: true, remoteCalled: Boolean(cfg.logoutUrl) };
 }
 
