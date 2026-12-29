@@ -494,7 +494,8 @@
     if (geo) {
       const hasCoords = Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng)) && geo.lat !== null && geo.lng !== null;
       const coordLabel = hasCoords ? ` · (${Number(geo.lat).toFixed(5)}, ${Number(geo.lng).toFixed(5)})` : '';
-      $('liveStateGeoChip').textContent = `${geo.displayName || geo.name}${coordLabel}`;
+      const cleanArea = [geo.name || geo.suburb, geo.city && geo.city !== geo.name ? geo.city : '', geo.state].filter(Boolean).join(', ') || geo.city || geo.name || 'Location detected';
+      $('liveStateGeoChip').textContent = isAdmin ? `${geo.displayName || geo.name}${coordLabel}` : cleanArea;
       $('liveStateGeoChip').classList.remove('hidden');
       showGeoReadout(geo);
       $('headerStoreName').textContent = geo.name || geo.city || 'Location Resolved';

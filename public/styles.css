@@ -538,7 +538,7 @@ input.input-invalid, select.input-invalid, textarea.input-invalid, .phone-input-
   .aside-nav::-webkit-scrollbar { display: none; }
   .aside-btn { white-space: nowrap; }
   .loc-trigger { max-width: 180px; }
-  .toasts { bottom: 76px; right: 12px; }
+  .toasts { top: 72px; bottom: auto; left: 12px; right: 12px; align-items: center; }
   .shell { padding-bottom: 110px; }
 }
 @media (max-width: 760px) {
