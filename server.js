@@ -42,6 +42,7 @@ import {
   assessOtpResponse,
   deepFindValue,
   isSessionAuthError,
+  isMcpTransportSessionError,
   getSessionRouterStats,
   MCP_TOOLS_SPEC
 } from './server/dominosClient.js';
@@ -301,42 +302,63 @@ function isInlineToolError(data) {
 }
 
 async function verifySessionLiveness(acc) {
-  // 1) Try wallet/loyalty balance first (also refreshes balance/points when healthy)
-  let walletErrMsg = '';
-  try {
-    const wResp = await callDominosTool('get-wallet-and-loyalty-balance', {}, acc, { userId: 'admin_bypass', skipStoreCapture: true });
-    const wd = wResp.data && typeof wResp.data === 'object' ? wResp.data : {};
-    if (isSessionAuthError(wd)) {
-      return { ok: false, expired: true, note: String(wd.error || wd.message || 'Session expired.') };
+  const probeOpts = { userId: 'admin_bypass', skipStoreCapture: true, skipAutoExpire: true };
+  let sawAuthErr = false;
+  let lastAuthNote = '';
+  let lastErrNote = '';
+
+  const probes = [
+    { tool: 'get-wallet-and-loyalty-balance', label: 'wallet balance', args: {} },
+    { tool: 'get-saved-addresses', label: 'saved addresses', args: {} },
+    { tool: 'get-combos', label: 'combos', args: {} }
+  ];
+
+  for (const probe of probes) {
+    try {
+      const resp = await callDominosTool(probe.tool, probe.args, acc, probeOpts);
+      const d = resp.data && typeof resp.data === 'object' ? resp.data : {};
+      if (isMcpTransportSessionError(d)) {
+        lastErrNote = String(d.error || d.message || 'MCP transport dropped');
+        continue;
+      }
+      if (isSessionAuthError(d)) {
+        sawAuthErr = true;
+        lastAuthNote = String(d.error || d.message || 'OTP session expired.');
+        continue;
+      }
+      if (!isInlineToolError(d)) {
+        if (probe.tool === 'get-wallet-and-loyalty-balance') {
+          const wb = deepFindValue(d, ['walletBalance', 'balance', 'piggybankBalance'], 3);
+          const lp = deepFindValue(d, ['loyaltyPoints', 'points', 'rewardPoints'], 3);
+          if (wb !== undefined && Number.isFinite(Number(wb))) acc.walletBalance = Number(wb);
+          if (lp !== undefined && Number.isFinite(Number(lp))) acc.loyaltyPoints = Number(lp);
+        }
+        return { ok: true, expired: false, note: `Verified live via ${probe.label}` };
+      }
+      lastErrNote = String(d.error || d.message || `${probe.label} unavailable`);
+    } catch (err) {
+      if (err.code === 'MCP_SESSION_STALE' || isMcpTransportSessionError(err.message)) {
+        lastErrNote = err.message;
+        continue;
+      }
+      if (err.code === 'SESSION_EXPIRED' || isSessionAuthError(err.message)) {
+        sawAuthErr = true;
+        lastAuthNote = err.message;
+        continue;
+      }
+      lastErrNote = String(err.message || `${probe.label} error`);
     }
-    if (!isInlineToolError(wd)) {
-      const wb = deepFindValue(wd, ['walletBalance', 'balance', 'piggybankBalance'], 3);
-      const lp = deepFindValue(wd, ['loyaltyPoints', 'points', 'rewardPoints'], 3);
-      if (wb !== undefined && Number.isFinite(Number(wb))) acc.walletBalance = Number(wb);
-      if (lp !== undefined && Number.isFinite(Number(lp))) acc.loyaltyPoints = Number(lp);
-      return { ok: true, expired: false, note: 'Verified live via wallet balance' };
-    }
-    walletErrMsg = String(wd.error || wd.message || 'Wallet balance unavailable');
-  } catch (err) {
-    if (err.code === 'SESSION_EXPIRED') return { ok: false, expired: true, note: err.message };
-    walletErrMsg = String(err.message || 'Wallet check error');
   }
 
-  // 2) Fallback probe: get-saved-addresses reliably detects expired OTP sessions vs transient wallet errors
-  try {
-    const aResp = await callDominosTool('get-saved-addresses', {}, acc, { userId: 'admin_bypass', skipStoreCapture: true });
-    const ad = aResp.data && typeof aResp.data === 'object' ? aResp.data : {};
-    if (isSessionAuthError(ad)) {
-      return { ok: false, expired: true, note: String(ad.error || ad.message || 'Session expired.') };
-    }
-    if (!isInlineToolError(ad)) {
-      return { ok: true, expired: false, note: 'Verified live via saved addresses' };
-    }
-    return { ok: false, expired: false, note: String(ad.error || ad.message || walletErrMsg || 'Upstream returned an error.') };
-  } catch (err) {
-    if (err.code === 'SESSION_EXPIRED') return { ok: false, expired: true, note: err.message };
-    return { ok: false, expired: false, note: String(err.message || walletErrMsg) };
+  // Only treat as expired when NO probe succeeded AND Domino's explicitly rejected the OTP token!
+  if (sawAuthErr && !lastErrNote) {
+    return { ok: false, expired: true, note: lastAuthNote || 'OTP session expired.' };
   }
+  return {
+    ok: false,
+    expired: sawAuthErr && /otp\s*session\s*required|token\s*expired|invalid\s*session\s*token/i.test(lastAuthNote),
+    note: lastAuthNote || lastErrNote || 'Could not verify session right now.'
+  };
 }
 
 app.get('/api/stream', (req, res) => {
@@ -1605,48 +1627,78 @@ app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
   const acc = store.state.accounts.find((a) => a.id === req.params.id);
   if (!acc || !acc.sessionToken) return res.status(400).json({ error: 'Account has no session token to refresh.' });
   let refreshedToken = false;
-  let message = 'Session refreshed & verified live.';
+  let message = 'Session verified live.';
   try {
-    const resp = await callDominosTool('refresh-auth-token', { sessionToken: acc.sessionToken }, acc, { userId: 'admin_bypass', skipStoreCapture: true });
+    const resp = await callDominosTool(
+      'refresh-auth-token',
+      { sessionToken: acc.sessionToken },
+      acc,
+      { userId: 'admin_bypass', skipStoreCapture: true, skipAutoExpire: true }
+    );
     const rData = resp.data && typeof resp.data === 'object' ? resp.data : {};
-    const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'newSessionToken', 'authToken', 'accessToken', 'token']);
     if (isSessionAuthError(rData)) {
       const msg = String(rData.error || rData.message || 'OTP session expired or invalid.');
       acc.status = 'expired';
       acc.lastError = msg;
       store.save();
-      purgeSessionRuntimeCaches(acc.id, acc.label);
       emitSessionsChanged('expired', { accountId: acc.id });
       return res.status(401).json({ error: `Session expired (${msg}). Re-verify OTP in Admin → Sessions & Live OTP.`, account: store.sanitizeAccountForClient(acc) });
     }
-    if (newTok && typeof newTok === 'string' && newTok.length >= 12) {
+    const newTok = deepFindValue(rData, [
+      'sessionToken',
+      'session_token',
+      'newSessionToken',
+      'newToken',
+      'authToken',
+      'auth_token',
+      'accessToken',
+      'access_token',
+      'jwt',
+      'token'
+    ]);
+    if (newTok && typeof newTok === 'string' && newTok.trim().length >= 8) {
       acc.sessionToken = newTok.trim();
       refreshedToken = true;
-      message = 'Session token renewed & verified live.';
-    } else if (isInlineToolError(rData)) {
-      const inlineErr = String(rData.error || rData.message || 'Refresh rejected by Domino\'s.');
-      acc.status = 'cooldown';
-      acc.lastError = inlineErr;
-      store.save();
-      emitSessionsChanged('refresh_failed', { accountId: acc.id });
-      return res.status(502).json({ error: `Refresh failed: ${inlineErr}`, account: store.sanitizeAccountForClient(acc) });
+      message = 'Session token renewed & active.';
     }
 
-    // Verify liveness reliably (wallet balance → saved addresses fallback; NEVER falsely marks error as active!)
+    // Verify liveness reliably (wallet balance → saved addresses → combos, with skipAutoExpire)
     const liveness = await verifySessionLiveness(acc);
     if (!liveness.ok) {
-      acc.status = liveness.expired ? 'expired' : 'cooldown';
+      if (refreshedToken) {
+        // Domino's just issued a valid renewed token; keep active even if follow-up probe had a transient glitch
+        acc.status = 'active';
+        acc.cooldownUntil = null;
+        acc.lastError = `Token renewed (verify note: ${liveness.note})`;
+        acc.lastRefreshedAt = new Date().toISOString();
+        store.save();
+        emitSessionsChanged('refreshed', { accountId: acc.id });
+        return res.json({ ok: true, live: true, refreshedToken: true, message: `${message} (note: ${liveness.note})`, account: store.sanitizeAccountForClient(acc) });
+      }
+      if (liveness.expired) {
+        acc.status = 'expired';
+        acc.lastError = liveness.note;
+        store.save();
+        emitSessionsChanged('expired', { accountId: acc.id });
+        return res.status(401).json({
+          error: `Session expired (${liveness.note}). Re-verify OTP.`,
+          account: store.sanitizeAccountForClient(acc)
+        });
+      }
+      // Transient/non-auth issue: keep token intact with short auto-recovering cooldown
+      acc.status = 'cooldown';
+      acc.cooldownUntil = new Date(Date.now() + 2 * 60_000).toISOString();
       acc.lastError = liveness.note;
       store.save();
-      if (liveness.expired) purgeSessionRuntimeCaches(acc.id, acc.label);
-      emitSessionsChanged(liveness.expired ? 'expired' : 'refresh_warn', { accountId: acc.id });
-      return res.status(liveness.expired ? 401 : 502).json({
-        error: liveness.expired ? `Session expired (${liveness.note}). Re-verify OTP.` : `Could not verify live session: ${liveness.note}`,
+      emitSessionsChanged('refresh_warn', { accountId: acc.id });
+      return res.status(502).json({
+        error: `Temporary upstream issue (session kept safe): ${liveness.note}`,
         account: store.sanitizeAccountForClient(acc)
       });
     }
 
     acc.status = 'active';
+    acc.cooldownUntil = null;
     acc.lastError = '';
     acc.lastRefreshedAt = new Date().toISOString();
     store.save();
@@ -1654,13 +1706,41 @@ app.post('/api/admin/accounts/:id/refresh', requireAdmin, async (req, res) => {
     emitSessionsChanged('refreshed', { accountId: acc.id });
     res.json({ ok: true, live: true, refreshedToken, message: `${message} (${liveness.note})`, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
+    // If refresh-auth-token errored transiently (429/timeout/transport/5xx), NEVER expire the user's valid session!
+    const isTransient = ['RATE_LIMITED', 'TIMEOUT', 'UPSTREAM_ERROR', 'CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'MCP_SESSION_STALE'].includes(err.code) || isMcpTransportSessionError(err.message);
+    if (isTransient) {
+      acc.status = 'cooldown';
+      acc.cooldownUntil = new Date(Date.now() + 2 * 60_000).toISOString();
+      acc.lastError = err.message;
+      store.save();
+      emitSessionsChanged('refresh_warn', { accountId: acc.id });
+      return res.status(err.status || 502).json({ error: `Temporary error (session kept safe): ${err.message}`, account: store.sanitizeAccountForClient(acc) });
+    }
     const expired = err.code === 'SESSION_EXPIRED' || isSessionAuthError(err.message);
+    if (!expired) {
+      // Ambiguous error (e.g. tool validation): fall back to live probes before ever marking expired!
+      const fallbackLive = await verifySessionLiveness(acc);
+      if (fallbackLive.ok) {
+        acc.status = 'active';
+        acc.cooldownUntil = null;
+        acc.lastError = '';
+        acc.lastRefreshedAt = new Date().toISOString();
+        store.save();
+        emitSessionsChanged('refreshed', { accountId: acc.id });
+        return res.json({ ok: true, live: true, refreshedToken: false, message: `Session still valid (${fallbackLive.note}).`, account: store.sanitizeAccountForClient(acc) });
+      }
+      acc.status = fallbackLive.expired ? 'expired' : 'cooldown';
+      if (!fallbackLive.expired) acc.cooldownUntil = new Date(Date.now() + 2 * 60_000).toISOString();
+      acc.lastError = fallbackLive.note;
+      store.save();
+      emitSessionsChanged(fallbackLive.expired ? 'expired' : 'refresh_warn', { accountId: acc.id });
+      return res.status(fallbackLive.expired ? 401 : 502).json({ error: fallbackLive.note, account: store.sanitizeAccountForClient(acc) });
+    }
     acc.lastError = err.message;
-    acc.status = expired ? 'expired' : 'cooldown';
+    acc.status = 'expired';
     store.save();
-    if (expired) purgeSessionRuntimeCaches(acc.id, acc.label);
-    emitSessionsChanged(expired ? 'expired' : 'refresh_failed', { accountId: acc.id });
-    res.status(err.status || (expired ? 401 : 502)).json({ error: err.message, account: store.sanitizeAccountForClient(acc) });
+    emitSessionsChanged('expired', { accountId: acc.id });
+    res.status(err.status || 401).json({ error: err.message, account: store.sanitizeAccountForClient(acc) });
   }
 });
 
@@ -1675,14 +1755,19 @@ app.post('/api/admin/accounts/health-check', requireAdmin, async (_req, res) => 
     const liveness = await verifySessionLiveness(acc);
     if (liveness.ok) {
       acc.status = 'active';
+      acc.cooldownUntil = null;
       acc.lastRefreshedAt = new Date().toISOString();
       acc.lastError = '';
       report.push({ id: acc.id, label: acc.label, status: 'active', note: liveness.note });
-    } else {
-      acc.status = liveness.expired ? 'expired' : 'cooldown';
+    } else if (liveness.expired) {
+      acc.status = 'expired';
       acc.lastError = liveness.note;
-      if (liveness.expired) purgeSessionRuntimeCaches(acc.id, acc.label);
-      report.push({ id: acc.id, label: acc.label, status: acc.status, note: liveness.note });
+      report.push({ id: acc.id, label: acc.label, status: 'expired', note: liveness.note });
+    } else {
+      acc.status = 'cooldown';
+      acc.cooldownUntil = new Date(Date.now() + 2 * 60_000).toISOString();
+      acc.lastError = liveness.note;
+      report.push({ id: acc.id, label: acc.label, status: 'cooldown', note: liveness.note });
     }
   }
   store.save();

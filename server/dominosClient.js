@@ -230,9 +230,9 @@ export async function mcpJsonRpc(method, params = {}, meta = {}, isNotification 
   if (parsed?.error) {
     const msg = parsed.error.message || 'MCP RPC error';
     const err = new Error(msg);
-    err.code = /mcp-session-id|unknown session|invalid session/i.test(msg)
+    err.code = isMcpTransportSessionError(msg)
       ? 'MCP_SESSION_STALE'
-      : /sessionToken|unauthoriz|expired|401/i.test(msg)
+      : /sessiontoken|otp\s*session\s*required|unauthoriz|token\s*expired|401/i.test(msg)
       ? 'SESSION_EXPIRED'
       : 'MCP_RPC_ERROR';
     err.rpcError = parsed.error;
@@ -756,15 +756,26 @@ function unwrapToolPayload(result) {
   return result;
 }
 
-const SESSION_AUTH_ERR_MSG_RE = /otp\s*session\s*required|session\s*(expired|invalid|not\s*found|required|missing)|token\s*(expired|invalid|required)|re-?login|unauthoriz|please\s*login|auth(?:entication)?\s*required|login\s*required/i;
+const MCP_TRANSPORT_ERR_RE = /mcp-session-id|unknown\s*session|session\s*not\s*found|no\s*session\s*found|invalid\s*session\s*id|transport\s*session|session\s*does\s*not\s*exist/i;
+const SESSION_AUTH_ERR_MSG_RE = /otp\s*session\s*required|session\s*(expired|required|missing)|token\s*(expired|invalid|required)|invalid\s*session\s*token|re-?login|unauthoriz|please\s*login|auth(?:entication)?\s*required|login\s*required/i;
 const SESSION_AUTH_ERR_CODE_RE = /^(SESSION_EXPIRED|SESSION_REQUIRED|OTP_REQUIRED|OTP_SESSION_REQUIRED|TOKEN_EXPIRED|AUTH_EXPIRED|AUTH_REQUIRED|UNAUTHORIZED|401)$/i;
+
+export function isMcpTransportSessionError(payload) {
+  if (!payload) return false;
+  const msg = typeof payload === 'string' ? payload : String(payload.error || payload.message || payload.text || '');
+  return MCP_TRANSPORT_ERR_RE.test(msg);
+}
 
 export function isSessionAuthError(payload) {
   if (!payload) return false;
-  if (typeof payload === 'string') return SESSION_AUTH_ERR_MSG_RE.test(payload);
+  if (typeof payload === 'string') {
+    if (MCP_TRANSPORT_ERR_RE.test(payload)) return false;
+    return SESSION_AUTH_ERR_MSG_RE.test(payload);
+  }
   if (typeof payload !== 'object') return false;
   const msg = String(payload.error || payload.message || payload.text || '');
   const code = String(payload.code || '');
+  if (MCP_TRANSPORT_ERR_RE.test(msg)) return false;
   return SESSION_AUTH_ERR_MSG_RE.test(msg) || SESSION_AUTH_ERR_CODE_RE.test(code);
 }
 
@@ -776,12 +787,14 @@ function assertToolNotError(result, toolName) {
     (typeof payload === 'string' ? payload : `Domino's tool "${toolName}" returned an error.`);
   const msg = String(rawMsg).slice(0, 500);
   const err = new Error(msg);
-  err.code = isSessionAuthError(payload) || SESSION_AUTH_ERR_MSG_RE.test(msg)
+  err.code = isMcpTransportSessionError(msg)
+    ? 'MCP_SESSION_STALE'
+    : isSessionAuthError(payload) || SESSION_AUTH_ERR_MSG_RE.test(msg)
     ? 'SESSION_EXPIRED'
     : /invalid otp|wrong otp|otp/i.test(msg)
     ? 'OTP_ERROR'
     : 'TOOL_ERROR';
-  err.status = err.code === 'SESSION_EXPIRED' ? 401 : 400;
+  err.status = err.code === 'SESSION_EXPIRED' ? 401 : err.code === 'MCP_SESSION_STALE' ? 404 : 400;
   err.data = payload;
   throw err;
 }
@@ -870,6 +883,13 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       responsePreview: JSON.stringify(maskSensitive(unwrapped)).slice(0, 600)
     });
     assertToolNotError(result, toolName);
+    if (isMcpTransportSessionError(unwrapped)) {
+      const staleErr = new Error(String(unwrapped.error || unwrapped.message || 'MCP transport session dropped.'));
+      staleErr.code = 'MCP_SESSION_STALE';
+      staleErr.status = 404;
+      staleErr.data = unwrapped;
+      throw staleErr;
+    }
     const inlineExp =
       toolName !== 'manage-auth-otp' &&
       toolName !== 'refresh-auth-token' &&
@@ -892,12 +912,19 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       args: maskSensitive(finalArgs),
       responsePreview: `${err.code || 'ERR'}: ${err.message}`
     });
-    // Auto-recover ONCE if Domino's invalidated the transport Mcp-Session-Id
-    if (err.code === 'MCP_SESSION_STALE' && !meta._retriedStaleSession) {
+    // Auto-recover ONCE if Domino's invalidated the transport Mcp-Session-Id (never kills user's OTP sessionToken!)
+    if ((err.code === 'MCP_SESSION_STALE' || isMcpTransportSessionError(err.message)) && !meta._retriedStaleSession) {
       closeMcpTransportSession();
       return await callDominosTool(toolName, args, account, { ...meta, _retriedStaleSession: true });
     }
-    if (err.code === 'SESSION_EXPIRED' && account?.sessionToken && toolName !== 'refresh-auth-token' && !meta._retriedRefresh) {
+    if (
+      err.code === 'SESSION_EXPIRED' &&
+      account?.sessionToken &&
+      toolName !== 'refresh-auth-token' &&
+      !meta._retriedRefresh &&
+      !meta.skipAutoExpire
+    ) {
+      let explicitAuthRejected = false;
       try {
         const refreshArgs = adaptArgsToSchema('refresh-auth-token', { sessionToken: account.sessionToken });
         const refreshed = await mcpJsonRpc(
@@ -907,11 +934,27 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
         );
         assertToolNotError(refreshed.result, 'refresh-auth-token');
         const rData = unwrapToolPayload(refreshed.result);
-        if (isSessionAuthError(rData)) {
-          throw new Error(String(rData?.error || rData?.message || 'Refresh rejected: OTP session required.'));
+        if (isMcpTransportSessionError(rData)) {
+          closeMcpTransportSession();
+          throw Object.assign(new Error('MCP transport reset during refresh.'), { code: 'MCP_SESSION_STALE' });
         }
-        const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'newSessionToken', 'authToken', 'accessToken', 'token']);
-        if (newTok && typeof newTok === 'string' && newTok.length >= 12) {
+        if (isSessionAuthError(rData)) {
+          explicitAuthRejected = true;
+          throw new Error(String(rData?.error || rData?.message || 'Refresh rejected: OTP session expired.'));
+        }
+        const newTok = deepFindValue(rData, [
+          'sessionToken',
+          'session_token',
+          'newSessionToken',
+          'newToken',
+          'authToken',
+          'auth_token',
+          'accessToken',
+          'access_token',
+          'jwt',
+          'token'
+        ]);
+        if (newTok && typeof newTok === 'string' && newTok.trim().length >= 8) {
           account.sessionToken = newTok.trim();
           account.lastRefreshedAt = new Date().toISOString();
           account.status = 'active';
@@ -927,22 +970,28 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
           captureSessionContext(account, retryData, meta);
           assertToolNotError(retry.result, toolName);
           if (isSessionAuthError(retryData)) {
+            explicitAuthRejected = true;
             throw new Error(String(retryData?.error || retryData?.message || 'Session still expired after refresh.'));
           }
           return { ok: true, data: retryData, argsSent: maskSensitive(retryArgs), latencyMs: retry.latencyMs, viaProxy: retry.viaProxy, source: 'live_mcp', refreshed: true };
         }
-        throw new Error(String(rData?.error || rData?.message || 'No renewed sessionToken returned.'));
+        // No renewed token string returned and no explicit auth error: keep session intact (don't falsely nuke!)
+        err.message = String(rData?.error || rData?.message || err.message || 'Refresh returned no new token.');
       } catch (refreshErr) {
-        account.status = 'expired';
-        account.lastError = `Token refresh failed: ${refreshErr.message}`;
-        store.save();
-        purgeSessionRuntimeCaches(account.id, account.label);
-        err.message = `Domino's OTP session expired and could not be refreshed (${refreshErr.message}). Verify a fresh OTP in Admin → Sessions & Live OTP.`;
+        const isTransient = ['RATE_LIMITED', 'TIMEOUT', 'UPSTREAM_ERROR', 'CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'MCP_SESSION_STALE'].includes(refreshErr.code);
+        if (explicitAuthRejected || (!isTransient && (refreshErr.code === 'SESSION_EXPIRED' || refreshErr.status === 401))) {
+          account.status = 'expired';
+          account.lastError = `Token refresh rejected: ${refreshErr.message}`;
+          menuLeaseCounts.delete(account.id);
+          store.save();
+          err.message = `Domino's OTP session expired and could not be refreshed (${refreshErr.message}). Verify a fresh OTP in Admin → Sessions & Live OTP.`;
+        } else {
+          // Keep sessionToken & active/cooldown status untouched on transient/inconclusive refresh errors!
+          account.lastError = `Transient refresh note: ${refreshErr.message}`;
+          store.saveSoon();
+          err.message = refreshErr.message || err.message;
+        }
       }
-      account.status = 'expired';
-      account.lastError = err.message;
-      store.save();
-      purgeSessionRuntimeCaches(account.id, account.label);
     }
     throw err;
   }
@@ -1144,6 +1193,16 @@ const routerMetrics = {
 };
 
 function getActiveSessionsOrdered(excludeIds = new Set()) {
+  const now = Date.now();
+  let recovered = false;
+  for (const a of store.state.accounts) {
+    if (a.status === 'cooldown' && a.cooldownUntil && Date.parse(a.cooldownUntil) <= now && a.sessionToken) {
+      a.status = 'active';
+      a.cooldownUntil = null;
+      recovered = true;
+    }
+  }
+  if (recovered) store.saveSoon();
   const active = store.state.accounts.filter(
     (a) => a.status === 'active' && a.sessionToken && !excludeIds.has(a.id)
   );
