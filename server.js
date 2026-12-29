@@ -359,7 +359,12 @@ app.post('/api/location/resolve', async (req, res) => {
 
     let menu;
     try {
-      menu = await syncLiveMenuForStore(resolved.store, {
+      const storeForMenu = {
+        ...resolved.store,
+        ...(resolved.store.lat === null || resolved.store.lat === undefined ? (resolved.geo?.lat != null ? { lat: Number(resolved.geo.lat) } : {}) : {}),
+        ...(resolved.store.lng === null || resolved.store.lng === undefined ? (resolved.geo?.lng != null ? { lng: Number(resolved.geo.lng) } : {}) : {})
+      };
+      menu = await syncLiveMenuForStore(storeForMenu, {
         forceRefresh: Boolean(forceRefresh),
         userId: user?.id || 'guest'
       });

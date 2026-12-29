@@ -116,7 +116,7 @@ export async function captureAndCacheMenuImages(menu, userId = 'system') {
               'User-Agent': 's-dominos-ordering/1.2'
             }
           },
-          { userId, endpoint: `image-capture:${task.safeSku}`, timeoutMs: 10_000 }
+          { userId, endpoint: `image-capture:${task.safeSku}`, timeoutMs: 10_000, skipUserLimit: true }
         );
         const ct = resp.headers.get('content-type') || '';
         if (resp.ok && ct.startsWith('image/') && resp.buffer.byteLength <= 5 * 1024 * 1024) {
@@ -443,9 +443,9 @@ function mapFlatArgsToObjectSchema(schema, sourceArgs = {}, allowExtras = false)
     }
   }
 
-  // Alias mapping
+  // Alias mapping (only when the caller did NOT pass an already-exact schema property!)
   for (const group of ALIAS_GROUPS) {
-    const providedKey = group.find((k) => flatSource[k] !== undefined);
+    const providedKey = group.find((k) => flatSource[k] !== undefined && !propKeys.includes(k));
     if (!providedKey) continue;
     const schemaKey = findKey(group);
     if (schemaKey && out[schemaKey] === undefined) {
@@ -1453,23 +1453,80 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       }
     };
 
-    const callMenuToolSafe = async (toolName, toolArgs) => {
+    const isRateLimitErr = (err) =>
+      Boolean(err && (err.code === 'RATE_LIMITED' || err.status === 429 || /rate limit|429/i.test(String(err.message || ''))));
+
+    let hitRateLimit = false;
+
+    const buildBaseStoreArgs = () => {
+      const base = {};
+      const sid =
+        storeInfo?.storeId ||
+        deepFindValue(session?.selectedStore, ['storeId', 'storeCode', 'store_id', 'store_code'], 4) ||
+        '';
+      const lat =
+        storeInfo?.lat ??
+        deepFindValue(session?.selectedStore, ['latitude', 'lat'], 4) ??
+        deepFindValue(session?.selectedAddress, ['latitude', 'lat'], 4) ??
+        null;
+      const lng =
+        storeInfo?.lng ??
+        deepFindValue(session?.selectedStore, ['longitude', 'lng', 'lon'], 4) ??
+        deepFindValue(session?.selectedAddress, ['longitude', 'lng', 'lon'], 4) ??
+        null;
+      if (sid) base.storeId = String(sid);
+      if (lat !== null && lat !== undefined && String(lat).trim() !== '') base.latitude = String(lat);
+      if (lng !== null && lng !== undefined && String(lng).trim() !== '') base.longitude = String(lng);
+      return base;
+    };
+
+    const callMenuToolSafe = async (toolName, toolArgs = {}) => {
+      const schema = liveToolsMap.get(toolName)?.inputSchema;
+      const schemaHasProps = Boolean(schema?.properties);
+      const rawProps = schema?.properties || {};
+      const wrapperKey = ['request', 'input', 'payload', 'req', 'body'].find((k) => rawProps[k]?.type === 'object' && rawProps[k]?.properties);
+      const targetProps = wrapperKey ? rawProps[wrapperKey].properties : rawProps;
+      const baseArgs = buildBaseStoreArgs();
+      const mergedArgs = { ...toolArgs };
+      // Always inject required storeId/latitude/longitude when schema defines them (or before schema loads)
+      for (const [k, v] of Object.entries(baseArgs)) {
+        if (mergedArgs[k] === undefined && (!schemaHasProps || targetProps[k])) {
+          mergedArgs[k] = v;
+        }
+      }
+      const metaOpts = { userId, skipUserLimit: true };
+      const extractInlineErr = (data) => {
+        if (!data || typeof data !== 'object') return '';
+        if (typeof data.error === 'string' && data.error.trim()) return data.error.trim();
+        if (typeof data.error === 'object' && data.error?.message) return String(data.error.message).trim();
+        if (data.success === false && typeof data.message === 'string' && data.message.trim()) return data.message.trim();
+        return '';
+      };
+
       try {
-        const res = await callDominosTool(toolName, toolArgs, session, { userId });
-        const inlineErr = res.data && typeof res.data === 'object' ? String(res.data.error || '') : '';
+        const res = await callDominosTool(toolName, mergedArgs, session, metaOpts);
+        const inlineErr = extractInlineErr(res.data);
         if (/cartid.*required/i.test(inlineErr) && session) {
-          const discovered = await obtainCartIdForSession(session, { userId });
+          const discovered = await obtainCartIdForSession(session, metaOpts);
           if (discovered.cartId) {
-            return await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
+            const retry = await callDominosTool(toolName, { ...mergedArgs, cartId: discovered.cartId }, session, { ...metaOpts, _forceCartId: true });
+            const retryErr = extractInlineErr(retry.data);
+            if (retryErr) retry.inlineError = retryErr;
+            enrichStoreFromPayload(retry.data);
+            return retry;
           }
         }
+        if (inlineErr) res.inlineError = inlineErr;
         enrichStoreFromPayload(res.data);
         return res;
       } catch (err) {
-        if (/cartid.*required/i.test(err.message || '') && session) {
-          const discovered = await obtainCartIdForSession(session, { userId });
+        if (isRateLimitErr(err)) hitRateLimit = true;
+        if (/cartid.*required/i.test(err.message || '') && session && !isRateLimitErr(err)) {
+          const discovered = await obtainCartIdForSession(session, metaOpts);
           if (discovered.cartId) {
-            const retry = await callDominosTool(toolName, { ...toolArgs, cartId: discovered.cartId }, session, { userId, _forceCartId: true });
+            const retry = await callDominosTool(toolName, { ...mergedArgs, cartId: discovered.cartId }, session, { ...metaOpts, _forceCartId: true });
+            const retryErr = extractInlineErr(retry.data);
+            if (retryErr) retry.inlineError = retryErr;
             enrichStoreFromPayload(retry.data);
             return retry;
           }
@@ -1553,49 +1610,55 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     let winningCategorySpec = null;
     let sampleCategory = null;
 
+    const getBrowseSchemaSummary = () => summarizeSchema(liveToolsMap.get('browse-menu')?.inputSchema);
+
     const buildCategoryCandidates = (cid, isSeeMore = false) => {
+      const liveSummary = getBrowseSchemaSummary();
+      const props = Object.keys(liveSummary?.properties || {});
+      const actionEnum = liveSummary?.properties?.action?.enum || [];
+      const hasAction = props.includes('action');
+      const hasCuratedCat = !props.length || props.includes('curatedCategoryId');
+      const hasCategoryId = !props.length || props.includes('categoryId');
+      const hasShowAll = !props.length || props.includes('showAll');
+      const hasPage = !props.length || props.includes('page');
+      const hasPageSize = !props.length || props.includes('pageSize');
+      const paging = { ...(hasPage ? { page: 1 } : {}), ...(hasPageSize ? { pageSize: 50 } : {}) };
+
       const rawList = [];
       if (isSeeMore) {
-        rawList.push(
-          { label: 'seeMore:action+showAll', build: (id) => ({ action: 'CURATED_CATEGORIES', showAll: true, curatedCategoryId: id }) },
-          { label: 'seeMore:showAll+cat', build: (id) => ({ showAll: true, curatedCategoryId: id }) },
-          { label: 'seeMore:action:ALL', build: () => ({ action: 'ALL_CATEGORIES' }) },
-          { label: 'seeMore:curatedCategoryId', build: (id) => ({ curatedCategoryId: id }) },
-          { label: 'seeMore:categoryId', build: (id) => ({ categoryId: id }) },
-          { label: 'seeMore:skuId', build: (id) => ({ skuId: id }) }
-        );
+        if (hasAction) rawList.push({ label: 'seeMore:action+showAll', build: (id) => ({ action: 'CURATED_CATEGORIES', ...(hasShowAll ? { showAll: true } : {}), ...(hasCuratedCat ? { curatedCategoryId: id } : {}) }) });
+        if (hasShowAll && hasCuratedCat) rawList.push({ label: 'seeMore:showAll+curatedCategoryId', build: (id) => ({ showAll: true, curatedCategoryId: id, ...paging }) });
+        if (hasCuratedCat) rawList.push({ label: 'seeMore:curatedCategoryId', build: (id) => ({ curatedCategoryId: id, ...paging }) });
+        if (hasCategoryId) rawList.push({ label: 'seeMore:categoryId', build: (id) => ({ categoryId: id, ...paging }) });
       } else {
-        rawList.push(
-          { label: 'curatedCategoryId', build: (id) => ({ curatedCategoryId: id }) },
-          { label: 'action:CURATED_PRODUCTS', build: (id) => ({ action: 'CURATED_PRODUCTS', curatedCategoryId: id }) },
-          { label: 'showAll+curatedCategoryId', build: (id) => ({ showAll: true, curatedCategoryId: id }) },
-          { label: 'categoryId', build: (id) => ({ categoryId: id }) },
-          { label: 'category', build: (id) => ({ category: id }) },
-          { label: 'categoryCode', build: (id) => ({ categoryCode: id }) }
-        );
-        if (browsePropKeys.includes('skuId')) {
-          rawList.push({ label: 'skuId', build: (id) => ({ skuId: id }) });
-        }
-        for (const enumVal of browseActionEnum) {
-          if (/PRODUCT|ITEM|CATEGORY|SUB_CAT|MENU/i.test(String(enumVal)) && !/^CURATED_CATEGORIES$/i.test(String(enumVal))) {
-            rawList.push({ label: `enum:${enumVal}`, build: (id) => ({ action: enumVal, curatedCategoryId: id }) });
+        if (hasCuratedCat) rawList.push({ label: 'curatedCategoryId', build: (id) => ({ curatedCategoryId: id, ...paging }) });
+        if (hasCategoryId) rawList.push({ label: 'categoryId', build: (id) => ({ categoryId: id, ...paging }) });
+        if (hasShowAll && hasCuratedCat) rawList.push({ label: 'showAll+curatedCategoryId', build: (id) => ({ showAll: true, curatedCategoryId: id, ...paging }) });
+        if (props.includes('category')) rawList.push({ label: 'category', build: (id) => ({ category: id, ...paging }) });
+        if (props.includes('categoryCode')) rawList.push({ label: 'categoryCode', build: (id) => ({ categoryCode: id, ...paging }) });
+        if (props.includes('skuId')) rawList.push({ label: 'skuId', build: (id) => ({ skuId: id, ...paging }) });
+        if (hasAction) {
+          rawList.push({ label: 'action:CURATED_PRODUCTS', build: (id) => ({ action: 'CURATED_PRODUCTS', curatedCategoryId: id, ...paging }) });
+          for (const enumVal of actionEnum) {
+            if (/PRODUCT|ITEM|CATEGORY|SUB_CAT|MENU/i.test(String(enumVal)) && !/^CURATED_CATEGORIES$/i.test(String(enumVal))) {
+              rawList.push({ label: `enum:${enumVal}`, build: (id) => ({ action: enumVal, curatedCategoryId: id, ...paging }) });
+            }
           }
         }
-        rawList.push({ label: 'action:SUB_CATEGORIES', build: (id) => ({ action: 'SUB_CATEGORIES', curatedCategoryId: id }) });
       }
       // Deduplicate by adapted schema payload so we never fire identical MCP requests twice
       const seenJson = new Set();
       const deduped = [];
       for (const c of rawList) {
         const rawArgs = c.build(cid);
-        const adapted = liveToolsMap.has('browse-menu') ? adaptArgsToSchema('browse-menu', rawArgs) : rawArgs;
+        const adapted = liveToolsMap.has('browse-menu') ? adaptArgsToSchema('browse-menu', { ...buildBaseStoreArgs(), ...rawArgs }) : rawArgs;
         const sig = JSON.stringify(adapted);
         if (!seenJson.has(sig) && Object.keys(adapted).length > 0) {
           seenJson.add(sig);
           deduped.push(c);
         }
       }
-      return deduped.slice(0, isSeeMore ? 4 : 7);
+      return deduped.slice(0, isSeeMore ? 3 : 5);
     };
 
     const MAX_CAT_FETCHES = 28;
@@ -1619,16 +1682,21 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
     const fetchSingleCategory = async (cat, isSeeMore = false) => {
       const cid = extractCategoryNavId(cat);
       const label = String(cat?.name || cat?.title || cat?.displayName || cid).trim();
-      if (!cid || totalCatFetches >= MAX_CAT_FETCHES) return [];
+      if (!cid || totalCatFetches >= MAX_CAT_FETCHES || hitRateLimit) return [];
       const candidates = !isSeeMore && winningCategorySpec ? [winningCategorySpec] : buildCategoryCandidates(cid, isSeeMore);
       const discoveredCats = [];
       for (const cand of candidates) {
-        if (totalCatFetches >= MAX_CAT_FETCHES) break;
+        if (totalCatFetches >= MAX_CAT_FETCHES || hitRateLimit) break;
         totalCatFetches += 1;
         const reqArgs = cand.build(cid);
         try {
           const cRes = await callBrowseSafe(reqArgs);
           const cList = extractList(cRes.data);
+          if (cRes.inlineError && !cList.length) {
+            if (!menuError) menuError = cRes.inlineError;
+            attempts.push({ args: reqArgs, cand: cand.label, ok: false, error: cRes.inlineError });
+            continue;
+          }
           const { products, newSubCats } = classifyResponseItems(cList, isSeeMore ? '' : label);
           attempts.push({ args: reqArgs, cand: cand.label, ok: true, count: cList.length, products: products.length, newCats: newSubCats.length });
           if (products.length) {
@@ -1639,12 +1707,15 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           }
           if (newSubCats.length) {
             for (const sc of newSubCats) discoveredCats.push(sc);
-            if (isSeeMore) break;
-            // Sub-categories discovered; lock format only if no product format wins later
             break;
           }
         } catch (catErr) {
           attempts.push({ args: reqArgs, cand: cand.label, ok: false, error: catErr.message });
+          if (isRateLimitErr(catErr)) {
+            hitRateLimit = true;
+            if (!menuError) menuError = catErr.message;
+            break;
+          }
         }
       }
       return discoveredCats;
@@ -1732,14 +1803,21 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       }
     };
 
-    while (page <= maxPages) {
+    const browsePageSize = 50;
+    while (page <= Math.min(maxPages, 5) && !hitRateLimit) {
+      const pageArgs = { showAll: true, page, pageSize: browsePageSize };
       try {
-        const res = await callBrowseSafe({ showAll: true, page });
+        const res = await callBrowseSafe(pageArgs);
         if (page === 1 && res.data && typeof res.data === 'object') {
           sampleKeys.browsePage1 = Object.keys(res.data).slice(0, 15);
         }
         const list = extractList(res.data);
-        attempts.push({ args: { showAll: true, page }, ok: true, count: list.length });
+        if (res.inlineError && !list.length) {
+          menuError = res.inlineError;
+          attempts.push({ args: pageArgs, ok: false, error: res.inlineError });
+          break;
+        }
+        attempts.push({ args: pageArgs, ok: true, count: list.length });
         if (!list.length) {
           const cats = Array.isArray(res.data?.categories)
             ? res.data.categories
@@ -1763,31 +1841,39 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           break;
         }
         allProducts.push(...list);
-        if (list.length < 15) break;
+        if (list.length < 30) break;
         page += 1;
       } catch (err) {
         menuError = err.message;
-        attempts.push({ args: { showAll: true, page }, ok: false, error: err.message });
+        attempts.push({ args: pageArgs, ok: false, error: err.message });
         break;
       }
     }
 
-    // If primary showAll browse-menu yielded zero items, probe alternate valid browse-menu shapes
-    if (!allProducts.length) {
+    // If primary showAll browse-menu yielded zero items, probe ONLY real schema-supported shapes
+    if (!allProducts.length && !hitRateLimit) {
+      const liveSummary = getBrowseSchemaSummary();
+      const liveProps = Object.keys(liveSummary?.properties || {});
       const fallbacks = [
-        { action: 'CURATED_CATEGORIES' },
-        { action: 'CURATED_PRODUCTS' },
-        { action: 'SUB_CATEGORIES' },
-        ...(storeInfo.storeId ? [{ storeId: storeInfo.storeId }] : []),
-        {}
+        { page: 1, pageSize: browsePageSize },
+        {},
+        ...(liveProps.includes('action')
+          ? [{ action: 'CURATED_CATEGORIES' }, { action: 'CURATED_PRODUCTS' }, { action: 'SUB_CATEGORIES' }]
+          : [])
       ];
       for (const fallbackArgs of fallbacks) {
+        if (hitRateLimit) break;
         try {
           const fbRes = await callBrowseSafe(fallbackArgs);
           if (fbRes.data && typeof fbRes.data === 'object') {
-            sampleKeys[fallbackArgs.action || 'fallback'] = Object.keys(fbRes.data).slice(0, 15);
+            sampleKeys[fallbackArgs.action || (Object.keys(fallbackArgs).length ? 'pagedNoShowAll' : 'baseStoreOnly')] = Object.keys(fbRes.data).slice(0, 15);
           }
           const fbList = extractList(fbRes.data);
+          if (fbRes.inlineError && !fbList.length) {
+            if (!menuError) menuError = fbRes.inlineError;
+            attempts.push({ args: fallbackArgs, ok: false, error: fbRes.inlineError });
+            continue;
+          }
           attempts.push({ args: fallbackArgs, ok: true, count: fbList.length });
           if (fbList.length) {
             const firstCats = fbList.filter((x) => isCategoryNavObject(x) && !hasNestedProducts(x));
@@ -1802,25 +1888,36 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
         } catch (fbErr) {
           attempts.push({ args: fallbackArgs, ok: false, error: fbErr.message });
           if (!menuError) menuError = fbErr.message;
+          if (isRateLimitErr(fbErr)) {
+            hitRateLimit = true;
+            break;
+          }
         }
       }
     }
 
     let combos = [];
     let bestsellers = [];
-    try {
-      const comboRes = await callMenuToolSafe('get-combos', {});
-      if (comboRes.data && typeof comboRes.data === 'object') sampleKeys.combos = Object.keys(comboRes.data).slice(0, 15);
-      combos = extractList(comboRes.data);
-    } catch (cErr) {
-      attempts.push({ tool: 'get-combos', ok: false, error: cErr.message });
+    if (!hitRateLimit) {
+      try {
+        const comboRes = await callMenuToolSafe('get-combos', {});
+        if (comboRes.data && typeof comboRes.data === 'object') sampleKeys.combos = Object.keys(comboRes.data).slice(0, 15);
+        if (comboRes.inlineError) attempts.push({ tool: 'get-combos', ok: false, error: comboRes.inlineError });
+        else combos = extractList(comboRes.data);
+      } catch (cErr) {
+        attempts.push({ tool: 'get-combos', ok: false, error: cErr.message });
+        if (isRateLimitErr(cErr)) hitRateLimit = true;
+      }
     }
-    try {
-      const bestRes = await callMenuToolSafe('get-bestsellers', { type: 'BESTSELLER' });
-      if (bestRes.data && typeof bestRes.data === 'object') sampleKeys.bestsellers = Object.keys(bestRes.data).slice(0, 15);
-      bestsellers = extractList(bestRes.data);
-    } catch (bErr) {
-      attempts.push({ tool: 'get-bestsellers', ok: false, error: bErr.message });
+    if (!hitRateLimit) {
+      try {
+        const bestRes = await callMenuToolSafe('get-bestsellers', { type: 'BESTSELLER' });
+        if (bestRes.data && typeof bestRes.data === 'object') sampleKeys.bestsellers = Object.keys(bestRes.data).slice(0, 15);
+        if (bestRes.inlineError) attempts.push({ tool: 'get-bestsellers', ok: false, error: bestRes.inlineError });
+        else bestsellers = extractList(bestRes.data);
+      } catch (bErr) {
+        attempts.push({ tool: 'get-bestsellers', ok: false, error: bErr.message });
+      }
     }
 
     const firstRawSample = allProducts[0] || combos[0] || bestsellers[0] || null;
@@ -1857,9 +1954,16 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       if (!normalized.items.length) normalized.menuError = menuError;
       else normalized.menuWarning = `Some catalog items could not refresh: ${menuError}`;
     }
+    const finalBase = buildBaseStoreArgs();
     normalized.menuDebug = {
       cacheKey: key,
-      storeId: storeInfo.storeId || '',
+      storeId: storeInfo.storeId || finalBase.storeId || '',
+      baseStoreArgsSent: {
+        storeId: finalBase.storeId || null,
+        hasLat: Boolean(finalBase.latitude),
+        hasLng: Boolean(finalBase.longitude),
+        hasCartId: Boolean(session?.cartId)
+      },
       menuError: menuError || null,
       rawProductsCount: allProducts.length,
       combosCount: combos.length,
@@ -1867,7 +1971,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       winningCategoryParam: winningCategorySpec?.label || null,
       categoriesDiscovered: seenCatIds.size,
       totalCategoryFetches: totalCatFetches,
-      browseSchema: browseSchemaSummary,
+      browseSchema: getBrowseSchemaSummary(),
       sampleCategory,
       sampleItemKeys,
       sampleKeys,

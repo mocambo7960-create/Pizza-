@@ -607,17 +607,30 @@
       if (data.store?.deliverable && data.menu) reconcileCartWithLiveMenu(data.menu);
       renderStoreAndMenu();
       populateProfileBulkSelector();
+      const liveCount = (data.menu?.items || []).length;
+      const mErr = data.menu?.menuError || '';
       if (!forceRefresh) {
-        if (data.store?.deliverable) toast(`Live store connected: ${data.store.name}`, 'success');
-        else toast("Domino's doesn't deliver to this location yet.", 'error');
+        if (!data.store?.deliverable) {
+          toast("Domino's doesn't deliver to this location yet.", 'error');
+        } else if (mErr && !liveCount) {
+          toast(`Store ${data.store.storeId || ''} connected, but menu sync hit an error.`.trim(), 'error');
+        } else {
+          toast(`Live store connected: ${data.store.name}`, 'success');
+        }
       } else if (data.store?.deliverable) {
-        const changes = (data.menu?.priceChanges || []).length;
-        toast(
-          changes
-            ? `Prices refreshed — ${changes} live price change${changes > 1 ? 's' : ''} detected.`
-            : 'Live menu & prices are up to date.',
-          'success'
-        );
+        if (mErr && !liveCount) {
+          toast(state.user?.isAdmin ? mErr : 'Could not refresh live menu right now. Try again shortly.', 'error');
+        } else if (!liveCount) {
+          toast('No live items returned for this store yet. Try again in a moment.', 'error');
+        } else {
+          const changes = (data.menu?.priceChanges || []).length;
+          toast(
+            changes
+              ? `Prices refreshed — ${changes} live price change${changes > 1 ? 's' : ''} detected.`
+              : `Live menu & prices synced (${liveCount} items).`,
+            'success'
+          );
+        }
       }
     } catch (err) {
       const geo = err.data?.geo || null;

@@ -288,7 +288,7 @@ setInterval(() => {
   }
 }, 5 * 60_000).unref?.();
 
-export function checkProxyRateLimit(userId = 'system', endpoint = 'mcp', highLoadBoost = false) {
+export function checkProxyRateLimit(userId = 'system', endpoint = 'mcp', highLoadBoost = false, skipUserLimit = false) {
   const rl = store.state.settings.rateLimits;
   const usage = store.ensureDailyUsage();
   const isAdmin = userId === 'admin_bypass';
@@ -310,7 +310,7 @@ export function checkProxyRateLimit(userId = 'system', endpoint = 'mcp', highLoa
   if (!userBuckets.has(userId)) userBuckets.set(userId, []);
   const uBucket = userBuckets.get(userId);
   pruneBucket(uBucket, 60_000);
-  if (!isAdmin && uBucket.length >= (rl.userPerMinute || 30)) {
+  if (!isAdmin && !skipUserLimit && uBucket.length >= (rl.userPerMinute || 30)) {
     store.addProxyLog({ userId, endpoint, status: 429, bytes: 0, latencyMs: 0, blocked: true, note: 'Per-user rate limit exceeded' });
     return { allowed: false, reason: `Rate limit reached (${rl.userPerMinute} requests/min). Please wait a moment.` };
   }
@@ -401,7 +401,7 @@ export async function proxiedFetch(url, options = {}, meta = {}) {
     throw err;
   }
 
-  const rlCheck = checkProxyRateLimit(userId, endpoint, Boolean(meta.highLoadBoost));
+  const rlCheck = checkProxyRateLimit(userId, endpoint, Boolean(meta.highLoadBoost), Boolean(meta.skipUserLimit));
   if (!rlCheck.allowed) {
     const err = new Error(rlCheck.reason);
     err.code = 'RATE_LIMITED';
