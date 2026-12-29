@@ -193,10 +193,11 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     if (!url) return '';
     if (url.startsWith('/catalog-images/') || url.startsWith('/images/')) return url;
     if (url.startsWith('//')) return `https:${url}`;
-    if (url.startsWith('/')) return `https://images.dominos.co.in${url}`;
+    if (url.startsWith('/nextgen-catalog/')) return `https://cdn.jflimages.co.in${url}`;
+    if (url.startsWith('/')) return `https://cdn.jflimages.co.in${url}`;
     if (/^https?:\/\//i.test(url)) return url;
-    if (/^[\w.-]+\.(jpg|jpeg|png|webp|gif)$/i.test(url) || url.startsWith('nextgen-catalog/')) {
-      return `https://images.dominos.co.in/${url.replace(/^\/+/, '')}`;
+    if (url.startsWith('nextgen-catalog/') || /^[\w.-]+\.(jpg|jpeg|png|webp|gif)$/i.test(url)) {
+      return `https://cdn.jflimages.co.in/${url.replace(/^\/+/, '')}`;
     }
     return '';
   };
@@ -215,10 +216,42 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
     return Number.isFinite(n) ? n : 0;
   };
 
+  const canonicalCategory = (rawCat) => {
+    const c = String(rawCat || '').replace(/\s+/g, ' ').trim();
+    if (!c) return 'Menu';
+    if (/^veg\s+pizzas?$/i.test(c)) return 'Veg Pizzas';
+    if (/^non[-\s]*veg\s+pizzas?$/i.test(c)) return 'Non-Veg Pizzas';
+    if (/^bestsellers?$|^recommended$/i.test(c)) return 'Bestsellers';
+    if (/^garlic\s+breads?\s*(&|and)\s*dips?$/i.test(c)) return 'Garlic Breads & Dips';
+    if (/^garlic\s+breads?\s*(&|and)\s*sides?$/i.test(c)) return 'Garlic Breads & Sides';
+    if (/^tacos?\s*(&|and)\s*parcels?$/i.test(c)) return 'Tacos & Parcels';
+    if (/^pizza\s*mania$/i.test(c)) return 'Pizza Mania';
+    if (/^beverages?$/i.test(c)) return 'Beverages';
+    if (/^desserts?$/i.test(c)) return 'Desserts';
+    if (/^combos?$/i.test(c)) return 'Combos';
+    return c;
+  };
+
+  const CAT_CARD_KEYS = new Set([
+    'id', 'name', 'title', 'displayName', 'image', 'imageUrl', 'image_url', 'count', 'slug', 'param',
+    'categoryId', 'curatedCategoryId', 'category_id', 'categoryCode', 'type', 'nodeType', 'isCategory',
+    '_catLabel', '_paramHint', 'sequence', 'sortOrder', 'order', 'description', 'subtitle'
+  ]);
+
+  const NON_VEG_HINT_RE = /\b(non[-\s]*veg|chicken|pepperoni|keema|mutton|prawn|fish|salami|meat|egg|sausage|barbeque chicken|tikka chicken|bbq chicken)\b/i;
+
   const pushEntry = (raw, menuTypeDefault = 'MAIN', categoryDefault = 'Menu') => {
     if (!raw || typeof raw !== 'object') return;
     // Recursively unwrap category/subCategory container nodes that hold nested product arrays
-    const hasOwnPrice = Boolean(toNum(raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ?? raw.mrp ?? 0) > 0);
+    const hasOwnPrice = Boolean(
+      toNum(
+        raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ??
+        raw.mrp ?? raw.minPrice ?? raw.startingPrice ?? raw.comboPrice ?? raw.discountedPrice ??
+        raw.displayPrice ?? raw.netPrice ?? raw.effectivePrice ??
+        raw.pricing?.price ?? raw.pricing?.finalPrice ?? raw.pricing?.sellingPrice ??
+        raw.priceInfo?.price ?? raw.amount ?? 0
+      ) > 0
+    );
     if (!hasOwnPrice) {
       for (const childKey of ['products', 'curatedProducts', 'productsList', 'items', 'subCategories', 'comboProducts', 'bestsellerProducts']) {
         if (Array.isArray(raw[childKey]) && raw[childKey].length) {
@@ -230,35 +263,56 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       }
     }
 
-    const skuId = String(raw.skuId || raw.sku_id || raw.comboId || raw.combo_id || raw.itemId || raw.productId || raw.id || raw.productCode || raw.code || raw.name || '').trim();
+    const skuId = String(raw.skuId || raw.sku_id || raw.sku || raw.comboId || raw.combo_id || raw.itemId || raw.productId || raw.product_id || raw.id || raw.productCode || raw.code || raw.name || '').trim();
     if (!skuId || seen.has(skuId)) return;
 
     const name = String(raw.name || raw.productName || raw.title || raw.displayName || skuId).trim();
-    const rawSizes = Array.isArray(raw.sizes) ? raw.sizes : Array.isArray(raw.variants) ? raw.variants : Array.isArray(raw.options) ? raw.options : [];
+    const rawSizes = Array.isArray(raw.sizes)
+      ? raw.sizes
+      : Array.isArray(raw.skuSizes)
+      ? raw.skuSizes
+      : Array.isArray(raw.variants)
+      ? raw.variants
+      : Array.isArray(raw.options)
+      ? raw.options
+      : [];
     const sizes = rawSizes
       .map((s, idx) => ({
         sizeId: s.sizeId ?? s.size_id ?? s.id ?? idx + 1,
         name: String(s.name || s.sizeName || s.label || `Option ${idx + 1}`),
-        price: toNum(s.price ?? s.sellingPrice ?? s.finalPrice ?? s.offerPrice ?? s.mrp ?? s.amount ?? raw.price ?? 0),
+        price: toNum(s.price ?? s.sellingPrice ?? s.finalPrice ?? s.offerPrice ?? s.discountedPrice ?? s.mrp ?? s.amount ?? raw.price ?? 0),
         crusts: Array.isArray(s.crusts) ? s.crusts : null
       }))
       .filter((s) => s.price > 0);
 
     const fallbackPrice = toNum(
-      raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ?? raw.mrp ?? raw.startingPrice ?? raw.amount ?? 0
+      raw.price ?? raw.sellingPrice ?? raw.finalPrice ?? raw.offerPrice ?? raw.basePrice ??
+      raw.mrp ?? raw.minPrice ?? raw.startingPrice ?? raw.comboPrice ?? raw.discountedPrice ??
+      raw.displayPrice ?? raw.netPrice ?? raw.effectivePrice ??
+      raw.pricing?.price ?? raw.pricing?.finalPrice ?? raw.pricing?.sellingPrice ??
+      raw.priceInfo?.price ?? raw.amount ?? 0
     );
+    const defaultSizeLabel = String(raw.sizeName || raw.size || raw.defaultSize?.name || raw.defaultSize || 'Standard').trim() || 'Standard';
     const finalSizes = sizes.length
       ? sizes
       : fallbackPrice > 0
-      ? [{ sizeId: Number(raw.sizeId || raw.size_id || 2), name: raw.sizeName || 'Standard', price: fallbackPrice, crusts: null }]
+      ? [{ sizeId: Number(raw.sizeId || raw.size_id || raw.defaultSize?.id || 2), name: defaultSizeLabel, price: fallbackPrice, crusts: null }]
       : [];
 
-    // Do NOT count curated category navigation buttons as "unavailable items"
+    // Do NOT count curated/numeric category navigation cards as "unavailable items"
+    const rawKeys = Object.keys(raw);
+    const isPureCategoryCard =
+      !finalSizes.length &&
+      !raw.skuId && !raw.sku_id && !raw.isVeg && raw.isVeg !== false && raw.veg === undefined &&
+      raw.id !== undefined && raw.name !== undefined &&
+      rawKeys.length <= 7 && rawKeys.every((k) => CAT_CARD_KEYS.has(k));
+
     const isCatNav =
       !finalSizes.length &&
-      (Boolean(raw.curatedCategoryId || raw.categoryId || raw.category_id || raw.categoryCode || raw.isCategory) ||
+      (isPureCategoryCard ||
+        Boolean(raw.curatedCategoryId || raw.categoryId || raw.category_id || raw.categoryCode || raw.isCategory) ||
         String(raw.type || raw.nodeType || '').toUpperCase() === 'CATEGORY' ||
-        /^(BESTSELLERS?|VEG_PIZZAS?|NON_VEG_PIZZAS?|GARLIC_BREADS_SIDES|GARLIC_BREADS?|BEVERAGES_DESSERTS|BEVERAGES|DESSERTS|SIDES|SEE_MORE|SHOW_ALL|MORE|VIEW_ALL|COMBOS?|PIZZA_MANIA|MEALS|PASTA|BURGERS|CHICKEN|WINGS|DIPS|CRUSTS|OFFERS|DEALS|VALUE_MEALS|FEASTS|LUNCH|NEW_LAUNCHES?)$/i.test(skuId) ||
+        /^(BESTSELLERS?|VEG_PIZZAS?|NON_VEG_PIZZAS?|GARLIC_BREADS?_SIDES|GARLIC_BREADS?_DIPS|GARLIC_BREADS?|TACOS?_PARCELS?|BEVERAGES?_DESSERTS|BEVERAGES?|DESSERTS?|SIDES|SEE_MORE|SHOW_ALL|MORE|VIEW_ALL|COMBOS?|PIZZA_MANIA|MEALS|PASTA|BURGERS|CHICKEN|WINGS|DIPS|CRUSTS|OFFERS|DEALS|VALUE_MEALS|FEASTS|LUNCH|NEW_LAUNCHES?)$/i.test(skuId) ||
         /^(show\s*all\s*categories|see\s*more|view\s*all|all\s*categories)$/i.test(name));
     if (isCatNav) return;
 
@@ -306,27 +360,38 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       raw.pic ||
       '';
     const rawImg = normalizeDominosImageUrl(rawImgCandidate);
+    const resolvedCategory = canonicalCategory(raw.categoryName || raw.category || raw._catLabel || categoryDefault);
+    const vegHintStr = `${raw.type || ''} ${raw.foodType || ''} ${raw.categoryName || ''} ${raw.category || ''} ${raw._catLabel || ''} ${categoryDefault || ''} ${name}`;
     const isVeg =
       typeof raw.isVeg === 'boolean'
         ? raw.isVeg
         : typeof raw.veg === 'boolean'
         ? raw.veg
-        : String(raw.type || raw.foodType || raw.categoryName || raw.category || raw._catLabel || categoryDefault || '').toUpperCase().includes('NON')
+        : String(raw.foodType || raw.type || '').toUpperCase() === 'VEG'
+        ? true
+        : NON_VEG_HINT_RE.test(vegHintStr)
         ? false
         : true;
 
-    const crusts = Array.isArray(raw.crusts) && raw.crusts.length
-      ? raw.crusts.map((c) => (typeof c === 'string' ? { name: c, price: 0 } : { name: String(c.name || c.label), price: toNum(c.price || c.surcharge || 0) }))
+    const rawCrusts = Array.isArray(raw.crusts) && raw.crusts.length
+      ? raw.crusts
+      : Array.isArray(raw.crustOptions) && raw.crustOptions.length
+      ? raw.crustOptions
+      : [];
+    const crusts = rawCrusts.length
+      ? rawCrusts.map((c) => (typeof c === 'string' ? { name: c, price: 0 } : { name: String(c.name || c.crustName || c.label), price: toNum(c.price || c.surcharge || 0) }))
+      : raw.defaultCrust || raw.crustName
+      ? [{ name: String(raw.defaultCrust?.name || raw.defaultCrust || raw.crustName), price: 0 }]
       : [];
 
     items.push({
       skuId,
       name,
-      category: String(raw.categoryName || raw.category || raw._catLabel || categoryDefault),
+      category: resolvedCategory,
       menuType: String(raw.menuType || menuTypeDefault),
       isVeg,
-      isBestseller: Boolean(raw.isBestseller || bestsellerIds.has(skuId)),
-      description: String(raw.description || raw.shortDescription || '').slice(0, 260),
+      isBestseller: Boolean(raw.isBestseller || bestsellerIds.has(skuId) || resolvedCategory === 'Bestsellers'),
+      description: String(raw.description || raw.shortDescription || raw.shortDesc || raw.desc || '').slice(0, 260),
       image: proxyImage(rawImg),
       rawImageUrl: rawImg || null,
       basePrice: Math.min(...finalSizes.map((s) => s.price)),
@@ -342,7 +407,35 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
   for (const p of extractList(rawProducts)) pushEntry(p, 'MAIN', p.categoryName || p.category || p._catLabel || 'Menu');
   for (const b of extractList(rawBestsellers)) pushEntry(b, 'MAIN', b.categoryName || b.category || b._catLabel || 'Bestsellers');
 
-  const categories = [...new Set(items.map((i) => i.category))];
+  const CAT_ORDER = [
+    'Bestsellers',
+    'Veg Pizzas',
+    'Non-Veg Pizzas',
+    'Cheese Burst Pizza',
+    'Cheese Volcano',
+    'Cheese Lava',
+    'Pizza Mania',
+    'Garlic Breads & Dips',
+    'Garlic Breads & Sides',
+    'Tacos & Parcels',
+    'Combos',
+    'Deals',
+    'Meals Under 99',
+    'Lunch Feast',
+    'New Launches',
+    'Big Big Pizza',
+    'Paneer Maxxx',
+    'Chicken Maxxx',
+    'Chicken Feast',
+    'Beverages',
+    'Desserts',
+    'Beverages & Desserts'
+  ];
+  const orderIdx = (cat) => {
+    const i = CAT_ORDER.findIndex((x) => x.toLowerCase() === String(cat).toLowerCase());
+    return i === -1 ? 999 : i;
+  };
+  const categories = [...new Set(items.map((i) => i.category))].sort((a, b) => orderIdx(a) - orderIdx(b) || a.localeCompare(b));
   return {
     source: 'live_mcp',
     store,

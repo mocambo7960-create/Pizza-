@@ -883,10 +883,16 @@
                </div>
              </div>`
           : `<button class="btn btn-primary btn-sm" data-add-sku="${esc(it.skuId)}" type="button">${sizeCount > 1 ? 'Customize' : '+ Add'}</button>`;
+        const isCutout = /beverage|drink|coke|cola|sprite|fanta|thums|water|coffee|juice|cake|dip/i.test(`${it.category || ''} ${it.name || ''}`);
+        const imgSrc = it.image || '';
+        const imgHtml = imgSrc
+          ? `<img src="${esc(imgSrc)}" alt="${esc(it.name)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid'" />
+             <div class="mc-img-fallback" style="display:none"><img src="/images/logo.jpg" alt="" /><span>${esc(it.name)}</span></div>`
+          : `<div class="mc-img-fallback"><img src="/images/logo.jpg" alt="" /><span>${esc(it.name)}</span></div>`;
         return `
       <article class="menu-card">
-        <div class="mc-img">
-          <img src="${esc(it.image || '/images/margherita.jpg')}" alt="${esc(it.name)}" loading="lazy" onerror="this.onerror=null;this.src='/images/margherita.jpg'" />
+        <div class="mc-img${isCutout ? ' is-contain' : ''}">
+          ${imgHtml}
           <span class="veg-dot ${it.isVeg ? '' : 'nv'}" title="${it.isVeg ? 'Veg' : 'Non-Veg'}"></span>
           ${it.isBestseller ? '<span class="best-tag">Bestseller</span>' : ''}
           ${sizeCount > 1 ? `<span class="size-pill">${sizeCount} sizes</span>` : ''}
@@ -920,7 +926,11 @@
     if (!item) return;
     state.customItem = item;
     $('custItemName').textContent = item.name;
-    $('custItemImg').src = item.image || '/images/margherita.jpg';
+    $('custItemImg').src = item.image || '/images/logo.jpg';
+    $('custItemImg').onerror = () => {
+      $('custItemImg').onerror = null;
+      $('custItemImg').src = '/images/logo.jpg';
+    };
     $('custItemDesc').textContent = item.description || '';
     $('custSizeSelect').innerHTML = (item.sizes || [])
       .map((s) => `<option value="${esc(s.sizeId)}" data-price="${Number(s.price || 0)}">${esc(s.name)} — ${inr(s.price)}</option>`)

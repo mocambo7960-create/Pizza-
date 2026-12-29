@@ -241,7 +241,7 @@ app.get('/api/stream', (req, res) => {
 app.get('/api/image-proxy', async (req, res) => {
   let rawUrl = String(req.query.url || '').trim();
   if (rawUrl.startsWith('//')) rawUrl = `https:${rawUrl}`;
-  else if (rawUrl.startsWith('/')) rawUrl = `https://images.dominos.co.in${rawUrl}`;
+  else if (rawUrl.startsWith('/')) rawUrl = `https://cdn.jflimages.co.in${rawUrl}`;
   if (!isAllowedImageUrl(rawUrl)) return res.status(400).json({ error: 'Image domain not allowed.' });
   const user = getAuthUser(req);
   try {
@@ -262,7 +262,7 @@ app.get('/api/image-proxy', async (req, res) => {
       return res.status(502).end();
     }
     res.setHeader('Content-Type', ct);
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
     res.send(resp.buffer);
   } catch {
     res.status(502).end();

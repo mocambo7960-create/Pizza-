@@ -69,6 +69,10 @@ function defaultState() {
         logoutHeadersJson: '{}'
       },
       imageProxyAllowedDomains: [
+        'jflimages.co.in',
+        'cdn.jflimages.co.in',
+        'images.jflimages.co.in',
+        'static.jflimages.co.in',
         'dominos.co.in',
         'images.dominos.co.in',
         'static.dominos.co.in',
