@@ -393,13 +393,34 @@
   function showGeoReadout(geo) {
     const el = $('heroGeoReadout');
     if (!geo) {
-      el.classList.add('hidden');
+      el?.classList.add('hidden');
+      $('modalLocCoords')?.classList.add('hidden');
       return;
     }
     const hasCoords = Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng)) && geo.lat !== null && geo.lng !== null;
-    const coordStr = hasCoords ? ` (${Number(geo.lat).toFixed(5)}, ${Number(geo.lng).toFixed(5)})` : '';
-    el.textContent = `Resolved: ${geo.name || geo.city || 'Location'}${coordStr}${geo.pincode ? ` · ${geo.pincode}` : ''}`;
-    el.classList.remove('hidden');
+    const coordStr = hasCoords ? `${Number(geo.lat).toFixed(5)}, ${Number(geo.lng).toFixed(5)}` : '';
+    const title = geo.name || geo.suburb || geo.city || 'Current location detected';
+    const sub = geo.displayName || [geo.city, geo.state, geo.pincode].filter(Boolean).join(', ') || 'Live GPS coordinates captured';
+
+    if (el) {
+      el.textContent = coordStr ? `GPS: ${coordStr}` : `Location: ${title}`;
+      el.classList.remove('hidden');
+    }
+    const card = $('gpsLocatorCard');
+    if (card) {
+      card.classList.remove('locating');
+      card.classList.add('ready');
+    }
+    if ($('gpsStatusTitle')) $('gpsStatusTitle').textContent = title;
+    if ($('gpsStatusSub')) $('gpsStatusSub').textContent = sub;
+    if ($('useGpsBtnLabel')) $('useGpsBtnLabel').textContent = 'Re-detect Location';
+    if ($('gpsErrorTip')) $('gpsErrorTip').classList.add('hidden');
+    if ($('modalLocStatus')) $('modalLocStatus').textContent = title;
+    if ($('modalLocSub')) $('modalLocSub').textContent = sub;
+    if ($('modalLocCoords')) {
+      $('modalLocCoords').textContent = coordStr ? `GPS: ${coordStr}` : title;
+      $('modalLocCoords').classList.remove('hidden');
+    }
     if (geo.city && !$('addrCity').value) $('addrCity').value = geo.city;
     if (geo.pincode && !$('addrPincode').value) $('addrPincode').value = geo.pincode;
     if (geo.road && !$('addrStreet').value) $('addrStreet').value = geo.road;
@@ -559,15 +580,59 @@
     }
   }
 
+  function setGpsLocating(isLocating, statusTitle = 'Detecting your current location…', statusSub = 'Hold tight while your device reads live GPS coordinates.') {
+    const card = $('gpsLocatorCard');
+    const btn = $('useGpsBtn');
+    const label = $('useGpsBtnLabel');
+    if (card) {
+      card.classList.toggle('locating', isLocating);
+      if (isLocating) card.classList.remove('ready');
+    }
+    if (btn) btn.disabled = isLocating;
+    if (label) label.textContent = isLocating ? 'Detecting GPS…' : state.lastResolvePayload ? 'Re-detect Location' : 'Detect My Current Location';
+    if (isLocating) {
+      if ($('gpsStatusTitle')) $('gpsStatusTitle').textContent = statusTitle;
+      if ($('gpsStatusSub')) $('gpsStatusSub').textContent = statusSub;
+      $('gpsErrorTip')?.classList.add('hidden');
+    }
+  }
+
+  function showGpsError(msg) {
+    const tip = $('gpsErrorTip');
+    if (tip) {
+      tip.textContent = msg;
+      tip.classList.remove('hidden');
+    }
+    if ($('gpsStatusTitle')) $('gpsStatusTitle').textContent = 'Location access needed';
+    if ($('gpsStatusSub')) $('gpsStatusSub').textContent = 'Enable Location permission and tap Detect again.';
+    toast(msg, 'error');
+  }
+
   function requestGpsLocation() {
     if (!navigator.geolocation) {
-      return toast('GPS unavailable in this browser. Search your landmark or pincode.', 'error');
+      return showGpsError('Your browser does not support GPS location. Open this site in Chrome/Safari with HTTPS.');
     }
-    toast('Reading your live GPS coordinates...');
+    setGpsLocating(true);
     navigator.geolocation.getCurrentPosition(
-      (pos) => resolveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-      () => toast('Location access denied — type your landmark or pincode instead.', 'error'),
-      { enableHighAccuracy: true, timeout: 10000 }
+      async (pos) => {
+        try {
+          if ($('gpsStatusTitle')) $('gpsStatusTitle').textContent = 'Checking nearest Domino\'s store…';
+          await resolveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        } finally {
+          setGpsLocating(false);
+        }
+      },
+      (err) => {
+        setGpsLocating(false);
+        if (err?.code === 1) {
+          showGpsError('Location permission was denied. Click the lock/site-settings icon in your browser bar, allow Location, and tap Detect again.');
+        } else if (err?.code === 3) {
+          showGpsError('GPS timed out. Move near a window or enable High Accuracy Location, then try again.');
+        } else {
+          showGpsError('Could not read GPS right now. Ensure device Location/GPS is turned on and retry.');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 }
     );
   }
 
@@ -2005,49 +2070,15 @@
     $('brandBtn').addEventListener('click', () => switchView('menu'));
     $('locationPill').addEventListener('click', () => openModal('locationModal'));
 
-    $('heroResolveBtn').addEventListener('click', () => {
-      const q = $('heroLocationInput').value.trim();
-      if (!q) return toast('Enter a 6-digit Indian pincode or landmark first.', 'info');
-      $('heroAutoMenu').classList.add('hidden');
-      resolveLocation({ searchQuery: q });
-    });
-    $('heroLocationInput').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') $('heroResolveBtn').click();
-    });
-    $('modalResolveBtn').addEventListener('click', () => {
-      const q = $('modalLocInput').value.trim();
-      if (!q) return;
-      closeModal('locationModal');
-      resolveLocation({ searchQuery: q });
-    });
-    $('modalLocInput').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') $('modalResolveBtn').click();
-    });
     $('useGpsBtn').addEventListener('click', requestGpsLocation);
     $('modalGpsBtn').addEventListener('click', () => {
       closeModal('locationModal');
       requestGpsLocation();
     });
 
-    attachAutocomplete('heroLocationInput', 'heroAutoMenu', (place) => {
-      const payload =
-        Number.isFinite(Number(place.lat)) && place.lat !== null
-          ? { lat: place.lat, lng: place.lng, searchQuery: place.name }
-          : { searchQuery: place.pincode || place.name };
-      resolveLocation(payload);
-    });
-    attachAutocomplete('modalLocInput', 'modalAutoMenu', (place) => {
-      closeModal('locationModal');
-      const payload =
-        Number.isFinite(Number(place.lat)) && place.lat !== null
-          ? { lat: place.lat, lng: place.lng, searchQuery: place.name }
-          : { searchQuery: place.pincode || place.name };
-      resolveLocation(payload);
-    });
-
     $('liveStateRetryBtn').addEventListener('click', () => {
-      if (state.lastResolvePayload) resolveLocation(state.lastResolvePayload);
-      else $('heroLocationInput').focus();
+      if (state.lastResolvePayload?.lat !== undefined) resolveLocation(state.lastResolvePayload);
+      else requestGpsLocation();
     });
     $('liveStateAdminBtn').addEventListener('click', () => {
       switchView('admin');
@@ -2076,13 +2107,7 @@
     }
     $('quickProxyApplyBtn').addEventListener('click', () => runQuickProxyOptIn('proxy'));
     $('quickProxyDirectBtn').addEventListener('click', () => runQuickProxyOptIn('direct'));
-    $('unservRetryBtn').addEventListener('click', () => {
-      const q = $('unservRetryInput').value.trim();
-      if (q) resolveLocation({ searchQuery: q });
-    });
-    $('unservRetryInput').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') $('unservRetryBtn').click();
-    });
+    $('unservRetryBtn').addEventListener('click', requestGpsLocation);
 
     $('vegOnlyBtn').addEventListener('click', () => {
       state.vegOnly = !state.vegOnly;
@@ -2276,11 +2301,27 @@
 
     function showOtpRaw(obj) {
       const el = $('otpRawResponseBox');
+      const bar = $('otpRawToolbar');
       if (!el) return;
-      if (!obj) { el.classList.add('hidden'); return; }
+      if (!obj) {
+        el.classList.add('hidden');
+        bar?.classList.add('hidden');
+        return;
+      }
       el.textContent = JSON.stringify(obj, null, 2);
       el.classList.remove('hidden');
+      bar?.classList.remove('hidden');
     }
+    $('otpCopyRawBtn')?.addEventListener('click', async () => {
+      const text = $('otpRawResponseBox')?.textContent || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('Raw JSON copied!', 'success');
+      } catch {
+        toast('Could not copy automatically — long-press inside the black box.', 'info');
+      }
+    });
 
     initOtpBoxes();
     $('otpOnboardSendForm').addEventListener('submit', async (e) => {
@@ -2309,7 +2350,7 @@
         $('otpOnbAccountId').value = r.account.id;
         $('otpOnbTargetPhone').textContent = `+91 ${r.account.phone}`;
         $('otpOnbHint').textContent = r.message || 'Check raw response below for Domino\'s exact reply.';
-        showOtpRaw({ argsSent: r.argsSent, verifiedSent: r.verifiedSent, response: r.data });
+        showOtpRaw({ argsSent: r.argsSent, verifiedSent: r.verifiedSent, attempts: r.attempts, toolSchemaInfo: r.toolSchemaInfo, response: r.data });
         clearOtpBoxes();
         $('otpOnbVerifyDrawer').classList.remove('hidden');
         document.querySelector('#onboardOtpBoxes .otp-box')?.focus();
@@ -2321,8 +2362,14 @@
           ['CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'INVALID_PROXY_URL', 'PROXY_UNREACHABLE'].includes(err.data?.code) ||
           String(err.message).includes('403');
         showOtpTrace(`HTTP ${err.status || 'ERR'} · ${err.message}`, needsProxy);
-        if (err.data?.data || err.data?.argsSent) {
-          showOtpRaw({ argsSent: err.data.argsSent, error: err.message, response: err.data.data });
+        if (err.data?.data || err.data?.argsSent || err.data?.attempts || err.data?.toolSchemaInfo) {
+          showOtpRaw({
+            argsSent: err.data.argsSent,
+            error: err.message,
+            attempts: err.data.attempts,
+            toolSchemaInfo: err.data.toolSchemaInfo,
+            response: err.data.data
+          });
         }
         toast(err.message, 'error');
         loadAdminAccounts();
@@ -2339,7 +2386,7 @@
       try {
         const r = await api(`/api/admin/accounts/${accId}/otp-verify`, { method: 'POST', body: { otp } });
         toast('OTP verified & real session saved!', 'success');
-        showOtpRaw({ verified: true, response: r.data });
+        showOtpRaw({ verified: true, argsSent: r.argsSent, toolSchemaInfo: r.toolSchemaInfo, response: r.data });
         clearOtpBoxes();
         $('otpOnbVerifyDrawer').classList.add('hidden');
         $('otpOnboardSendForm').reset();
@@ -2349,8 +2396,14 @@
       } catch (err) {
         const needsProxy = [403, 407].includes(err.status) || ['CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'INVALID_PROXY_URL'].includes(err.data?.code);
         showOtpTrace(`VERIFY HTTP ${err.status || 'ERR'} · ${err.message}`, needsProxy);
-        if (err.data?.data || err.data?.argsSent) {
-          showOtpRaw({ argsSent: err.data.argsSent, error: err.message, response: err.data.data });
+        if (err.data?.data || err.data?.argsSent || err.data?.attempts || err.data?.toolSchemaInfo) {
+          showOtpRaw({
+            argsSent: err.data.argsSent,
+            error: err.message,
+            attempts: err.data.attempts,
+            toolSchemaInfo: err.data.toolSchemaInfo,
+            response: err.data.data
+          });
         }
         toast(err.message, 'error');
       }
@@ -2660,17 +2713,14 @@
     bindEvents();
     try {
       const saved = JSON.parse(localStorage.getItem('sdo_last_loc') || 'null');
-      if (saved?.label) {
-        $('heroLocationInput').value = saved.label;
-        state.lastResolvePayload = saved.payload || { searchQuery: saved.label };
-        if (saved.lat !== null && saved.lng !== null && Number.isFinite(Number(saved.lat))) {
-          showGeoReadout({
-            name: saved.label,
-            pincode: saved.pincode || '',
-            lat: Number(saved.lat),
-            lng: Number(saved.lng)
-          });
-        }
+      if (saved && saved.lat !== null && saved.lng !== null && Number.isFinite(Number(saved.lat)) && Number.isFinite(Number(saved.lng))) {
+        state.lastResolvePayload = { lat: Number(saved.lat), lng: Number(saved.lng) };
+        showGeoReadout({
+          name: saved.label || 'Last detected location',
+          pincode: saved.pincode || '',
+          lat: Number(saved.lat),
+          lng: Number(saved.lng)
+        });
       }
     } catch {
       // ignore invalid saved location

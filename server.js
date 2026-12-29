@@ -32,6 +32,8 @@ import {
   getLiveToolsSpec,
   hasLiveToolsSchema,
   getMcpDebugLog,
+  getToolDebugInfo,
+  sendOrVerifyOtpSmart,
   assessOtpResponse,
   deepFindValue,
   MCP_TOOLS_SPEC
@@ -904,23 +906,23 @@ app.post('/api/admin/accounts/otp-onboard', requireAdmin, async (req, res) => {
     acc.dailyOrderCap = dailyOrderCap;
   }
   try {
-    const resp = await callDominosTool('manage-auth-otp', { action: 'SEND', mobile: phone }, null, { userId: 'admin_bypass' });
+    const resp = await sendOrVerifyOtpSmart({ action: 'SEND', phone }, { userId: 'admin_bypass' });
     const assessment = assessOtpResponse(resp.data, 'SEND');
     if (!assessment.ok) {
       acc.otpPending = false;
       acc.lastError = assessment.message;
       store.save();
-      return res.status(400).json({ error: assessment.message, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent, account: store.sanitizeAccountForClient(acc) });
+      return res.status(400).json({ error: assessment.message, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent, attempts: resp.attempts || [], toolSchemaInfo: resp.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
     }
     acc.otpPending = true;
     if (!acc.sessionToken) acc.status = 'needs_otp';
     acc.lastError = '';
     store.save();
-    res.json({ ok: true, live: true, verifiedSent: Boolean(assessment.verifiedSent), message: assessment.message, data: resp.data, argsSent: resp.argsSent, account: store.sanitizeAccountForClient(acc) });
+    res.json({ ok: true, live: true, verifiedSent: Boolean(assessment.verifiedSent), message: assessment.message, data: resp.data, argsSent: resp.argsSent, attempts: resp.attempts || [], toolSchemaInfo: resp.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', data: err.data || null, argsSent: err.argsSent || null, account: store.sanitizeAccountForClient(acc) });
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', data: err.data || null, argsSent: err.argsSent || null, attempts: err.attempts || [], toolSchemaInfo: err.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
   }
 });
 
@@ -930,23 +932,23 @@ app.post('/api/admin/accounts/:id/otp-send', requireAdmin, async (req, res) => {
   const phone = normalizeIndianMobile(acc.phone);
   if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Saved phone number must be a valid 10-digit Indian mobile (starts with 6–9).' });
   try {
-    const resp = await callDominosTool('manage-auth-otp', { action: 'SEND', mobile: phone }, null, { userId: 'admin_bypass' });
+    const resp = await sendOrVerifyOtpSmart({ action: 'SEND', phone }, { userId: 'admin_bypass' });
     const assessment = assessOtpResponse(resp.data, 'SEND');
     if (!assessment.ok) {
       acc.otpPending = false;
       acc.lastError = assessment.message;
       store.save();
-      return res.status(400).json({ error: assessment.message, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent });
+      return res.status(400).json({ error: assessment.message, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent, attempts: resp.attempts || [], toolSchemaInfo: resp.toolSchemaInfo || null });
     }
     acc.otpPending = true;
     if (!acc.sessionToken) acc.status = 'needs_otp';
     acc.lastError = '';
     store.save();
-    res.json({ ok: true, live: true, verifiedSent: Boolean(assessment.verifiedSent), message: assessment.message, data: resp.data, argsSent: resp.argsSent, account: store.sanitizeAccountForClient(acc) });
+    res.json({ ok: true, live: true, verifiedSent: Boolean(assessment.verifiedSent), message: assessment.message, data: resp.data, argsSent: resp.argsSent, attempts: resp.attempts || [], toolSchemaInfo: resp.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', data: err.data || null, argsSent: err.argsSent || null });
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', data: err.data || null, argsSent: err.argsSent || null, attempts: err.attempts || [], toolSchemaInfo: err.toolSchemaInfo || null });
   }
 });
 
@@ -957,12 +959,12 @@ app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) =>
   if (!/^\d{6}$/.test(otp)) return res.status(400).json({ error: 'Enter the exact 6-digit Domino\'s SMS OTP.' });
   const phone = normalizeIndianMobile(acc.phone);
   try {
-    const resp = await callDominosTool('manage-auth-otp', { action: 'VERIFY', mobile: phone, otp }, null, { userId: 'admin_bypass' });
+    const resp = await sendOrVerifyOtpSmart({ action: 'VERIFY', phone, otp }, { userId: 'admin_bypass' });
     const assessment = assessOtpResponse(resp.data, 'VERIFY');
     if (!assessment.ok || !assessment.sessionToken) {
       acc.lastError = assessment.message;
       store.save();
-      return res.status(400).json({ error: assessment.message, code: 'OTP_VERIFY_REJECTED', data: resp.data, argsSent: resp.argsSent });
+      return res.status(400).json({ error: assessment.message, code: 'OTP_VERIFY_REJECTED', data: resp.data, argsSent: resp.argsSent, attempts: resp.attempts || [], toolSchemaInfo: resp.toolSchemaInfo || null });
     }
     acc.sessionToken = String(assessment.sessionToken);
     acc.status = 'active';
@@ -970,11 +972,11 @@ app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) =>
     acc.lastRefreshedAt = new Date().toISOString();
     acc.lastError = '';
     store.save();
-    res.json({ ok: true, live: true, message: assessment.message, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+    res.json({ ok: true, live: true, message: assessment.message, data: resp.data, argsSent: resp.argsSent, toolSchemaInfo: resp.toolSchemaInfo || null, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_VERIFY_FAILED', data: err.data || null, argsSent: err.argsSent || null });
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_VERIFY_FAILED', data: err.data || null, argsSent: err.argsSent || null, attempts: err.attempts || [], toolSchemaInfo: err.toolSchemaInfo || null });
   }
 });
 

@@ -247,7 +247,20 @@ export async function ensureMcpInitialized(meta = {}) {
 
 let liveToolsList = [];
 let liveToolsMap = new Map();
+let lastToolsListError = '';
 const mcpDebugLog = [];
+
+export function getToolDebugInfo(toolName) {
+  const t = liveToolsMap.get(toolName);
+  return {
+    liveSchemaLoaded: liveToolsList.length > 0,
+    toolsCount: liveToolsList.length,
+    lastToolsListError: lastToolsListError || null,
+    toolFound: Boolean(t),
+    description: t?.description || null,
+    inputSchema: t?.inputSchema || null
+  };
+}
 
 function maskSensitive(obj) {
   if (!obj || typeof obj !== 'object') return obj;
@@ -330,10 +343,14 @@ async function fetchAndCacheLiveTools(meta = {}) {
     if (liveTools.length) {
       liveToolsList = liveTools;
       liveToolsMap = new Map(liveTools.map((t) => [t.name, t]));
+      lastToolsListError = '';
+    } else {
+      lastToolsListError = `tools/list returned 0 tools (keys: ${Object.keys(toolsResp.result || toolsResp || {}).join(', ')})`;
     }
     return { liveTools, latencyMs: toolsResp.latencyMs, viaProxy: toolsResp.viaProxy };
-  } catch {
-    return { liveTools: [], latencyMs: 0, viaProxy: false };
+  } catch (err) {
+    lastToolsListError = err.message || 'tools/list failed';
+    return { liveTools: [], latencyMs: 0, viaProxy: false, error: lastToolsListError };
   }
 }
 
@@ -697,6 +714,66 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
     }
     throw err;
   }
+}
+
+export async function sendOrVerifyOtpSmart({ action = 'SEND', phone, otp }, meta = {}) {
+  const act = String(action || 'SEND').toUpperCase();
+  const base = act === 'VERIFY' ? { action: 'VERIFY', mobile: phone, otp } : { action: 'SEND', mobile: phone };
+  const candidates = [
+    { args: base, raw: false },
+    { args: { ...base, action: act.toLowerCase() }, raw: true },
+    { args: { ...base, mobileNumber: phone, phoneNumber: phone, phone }, raw: true },
+    { args: { ...base, mobile: `91${phone}` }, raw: true },
+    { args: { ...base, mobile: `+91${phone}` }, raw: true }
+  ];
+
+  // If live schema actually lists required keys, also prepend a schema-driven candidate
+  await ensureMcpInitialized(meta);
+  if (!liveToolsList.length) await fetchAndCacheLiveTools(meta);
+  const schema = liveToolsMap.get('manage-auth-otp')?.inputSchema;
+  if (schema?.properties && typeof schema.properties === 'object') {
+    const props = schema.properties;
+    const auto = {};
+    for (const [k, spec] of Object.entries(props)) {
+      if (/action|type|mode|step|operation/i.test(k)) {
+        if (Array.isArray(spec?.enum)) {
+          const m = spec.enum.find((e) => String(e).toUpperCase().includes(act));
+          auto[k] = m !== undefined ? m : act;
+        } else {
+          auto[k] = act;
+        }
+      } else if (/mobile|phone|contact|msisdn|number/i.test(k)) {
+        auto[k] = spec?.type === 'number' || spec?.type === 'integer' ? Number(phone) : String(phone);
+      } else if (act === 'VERIFY' && /otp|code|pin/i.test(k)) {
+        auto[k] = spec?.type === 'number' || spec?.type === 'integer' ? Number(otp) : String(otp);
+      }
+    }
+    if (Object.keys(auto).length >= 2) candidates.unshift({ args: auto, raw: true });
+  }
+
+  const attempts = [];
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      const resp = await callDominosTool('manage-auth-otp', cand.args, null, { ...meta, _rawArgs: cand.raw, _skipSchemaRefresh: true });
+      return { ...resp, attempts, toolSchemaInfo: getToolDebugInfo('manage-auth-otp') };
+    } catch (err) {
+      lastErr = err;
+      attempts.push({
+        argsSent: err.argsSent || maskSensitive(cand.args),
+        error: err.message
+      });
+      // ONLY continue retrying on harmless validation errors (no SMS was dispatched!)
+      const isValidationOnly = /mobile.*required|action.*required|invalid action|missing.*mobile|missing.*action/i.test(err.message || '');
+      if (!isValidationOnly) break;
+    }
+  }
+  if (lastErr) {
+    lastErr.attempts = attempts;
+    lastErr.toolSchemaInfo = getToolDebugInfo('manage-auth-otp');
+    throw lastErr;
+  }
+  throw new Error('OTP call failed without response.');
 }
 
 function getAnyActiveSession() {

@@ -33,8 +33,8 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
         </span>
         <span class="loc-copy">
-          <strong id="headerStoreName">Choose Delivery Location</strong>
-          <small id="headerStoreMeta">Enter pincode, landmark, or GPS</small>
+          <strong id="headerStoreName">Use Current Location</strong>
+          <small id="headerStoreMeta">Tap to detect live GPS</small>
         </span>
         <span class="loc-chev" aria-hidden="true">▾</span>
       </button>
@@ -64,26 +64,32 @@
     <section class="view active" id="viewMenu">
       <div class="hero">
         <div class="hero-left">
-          <div class="hero-eyebrow"><span class="pulse-dot" id="heroDot"></span><span id="heroEyebrowText">Live Domino's Store &amp; Pincode Resolver</span></div>
+          <div class="hero-eyebrow"><span class="pulse-dot" id="heroDot"></span><span id="heroEyebrowText">Live Current Location Store Check</span></div>
           <h1>Fresh from your nearest Domino's, priced in real time.</h1>
-          <p class="hero-sub">Enter any 6-digit Indian pincode, search a landmark, or tap GPS. We resolve exact coordinates and pull the store's live menu, pricing, and stock automatically.</p>
+          <p class="hero-sub">Tap once to share your current location. We detect your exact GPS coordinates, check live store delivery, and load the store's real menu and prices automatically.</p>
 
-          <div class="resolver-card">
-            <div class="ac-wrap">
-              <div class="resolver-row">
-                <svg class="search-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input id="heroLocationInput" type="text" autocomplete="off" placeholder="Pincode (110001) or landmark..." />
-                <button class="btn btn-primary" id="heroResolveBtn" type="button">Check Store</button>
+          <div class="gps-card" id="gpsLocatorCard">
+            <div class="gps-card-top">
+              <div class="gps-radar" id="gpsRadarIcon" aria-hidden="true">
+                <span class="radar-ring"></span>
+                <span class="radar-ring r2"></span>
+                <span class="radar-core">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/></svg>
+                </span>
               </div>
-              <div class="ac-menu hidden" id="heroAutoMenu"></div>
+              <div class="gps-copy">
+                <strong id="gpsStatusTitle">Share your current location</strong>
+                <small id="gpsStatusSub">Instant GPS detection finds your nearest deliverable Domino's store.</small>
+              </div>
             </div>
-            <div class="resolver-foot">
-              <button class="btn-link" id="useGpsBtn" type="button">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-                Use current GPS location
+            <div class="gps-actions">
+              <button class="btn btn-primary btn-gps" id="useGpsBtn" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+                <span id="useGpsBtnLabel">Detect My Current Location</span>
               </button>
               <span class="geo-tag hidden" id="heroGeoReadout"></span>
             </div>
+            <div class="gps-tip hidden" id="gpsErrorTip"></div>
           </div>
         </div>
 
@@ -106,14 +112,14 @@
         <div class="sync-bar-l">
           <span class="status-led warn" id="syncLed"></span>
           <div>
-            <strong id="syncStoreTitle">Waiting for your delivery location</strong>
-            <small id="syncStoreDetail">Live pincode &amp; coordinate resolution powered by India Post, OpenStreetMap &amp; Open-Meteo.</small>
+            <strong id="syncStoreTitle">Waiting for your current location</strong>
+            <small id="syncStoreDetail">Tap &ldquo;Detect My Current Location&rdquo; above to check live delivery &amp; pricing.</small>
           </div>
         </div>
         <div class="sync-bar-r">
           <span class="pill-tag hidden" id="syncStatsPill"></span>
           <button class="btn btn-outline btn-sm hidden" id="syncRefreshBtn" type="button">↻ Refresh Prices</button>
-          <span class="sync-chip warn" id="syncChip">Enter location</span>
+          <span class="sync-chip warn" id="syncChip">Tap GPS</span>
         </div>
       </div>
 
@@ -121,11 +127,11 @@
       <div class="trust-strip" id="trustStrip">
         <div class="trust-item">
           <span class="trust-ico red" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
           </span>
           <div>
-            <strong>Exact Pincode &amp; GPS Lookup</strong>
-            <small>Checks real store serviceability, removes out-of-stock items automatically, and syncs live prices.</small>
+            <strong>One-Tap Current Location</strong>
+            <small>Reads your live GPS coordinates, checks real store serviceability, removes out-of-stock items automatically, and syncs live prices.</small>
           </div>
         </div>
         <div class="trust-item">
@@ -203,10 +209,9 @@
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
         </div>
         <h3>Domino's doesn't deliver to <span id="unserviceableQueryLabel">this area</span></h3>
-        <p class="muted" id="unserviceableDetail">Try another nearby landmark or 6-digit pincode to find a store delivering near you.</p>
-        <div class="retry-row mt-16">
-          <input id="unservRetryInput" type="text" placeholder="Enter another pincode or landmark" />
-          <button class="btn btn-primary" id="unservRetryBtn" type="button">Check Area</button>
+        <p class="muted" id="unserviceableDetail">Try moving slightly or re-detecting your current location to find the nearest Domino's store.</p>
+        <div class="btn-row center-row mt-16">
+          <button class="btn btn-primary" id="unservRetryBtn" type="button">Re-detect Current Location</button>
         </div>
       </div>
 
@@ -389,7 +394,7 @@
           <h3>Quick Answers</h3>
           <details open>
             <summary>How are prices and availability checked?</summary>
-            <p>Once you enter a pincode, landmark, or GPS location, we query the nearest Domino's store directly and hide any out-of-stock items automatically.</p>
+            <p>Tap <strong>Detect My Current Location</strong> to share your live GPS coordinates. We query the nearest Domino's store directly, hide any out-of-stock items automatically, and sync live pricing.</p>
           </details>
           <details>
             <summary>Where is the Bulk Order option?</summary>
@@ -535,7 +540,13 @@
                 <span id="otpLiveTraceText"></span>
                 <button class="btn btn-dark btn-sm hidden" id="otpFixProxyBtn" type="button">Configure Indian Proxy →</button>
               </div>
-              <pre class="console-out hidden mt-12" id="otpRawResponseBox"></pre>
+              <div class="row-between hidden mt-12" id="otpRawToolbar">
+                <small class="muted"><strong>Raw Domino's MCP Response &amp; Schema</strong></small>
+                <div class="btn-row">
+                  <button class="btn btn-outline btn-sm" id="otpCopyRawBtn" type="button">Copy JSON</button>
+                </div>
+              </div>
+              <pre class="console-out hidden mt-8" id="otpRawResponseBox"></pre>
             </div>
 
             <div class="surface mt-16">
@@ -891,16 +902,22 @@
 
   <div class="modal-bg hidden" id="locationModal">
     <div class="modal">
-      <div class="modal-hd"><h3>Delivery Location</h3><button class="x-btn" data-close="locationModal" type="button">&times;</button></div>
-      <div class="modal-bd">
-        <div class="ac-wrap">
-          <div class="inline-row">
-            <input id="modalLocInput" type="text" autocomplete="off" placeholder="6-digit pincode or landmark" />
-            <button class="btn btn-primary" id="modalResolveBtn" type="button">Check</button>
-          </div>
-          <div class="ac-menu hidden" id="modalAutoMenu"></div>
+      <div class="modal-hd"><h3>Current Location</h3><button class="x-btn" data-close="locationModal" type="button">&times;</button></div>
+      <div class="modal-bd center-col">
+        <div class="gps-radar" aria-hidden="true">
+          <span class="radar-ring"></span>
+          <span class="radar-ring r2"></span>
+          <span class="radar-core">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="8" stroke-dasharray="3 3"/></svg>
+          </span>
         </div>
-        <button class="btn btn-outline btn-block mt-12" id="modalGpsBtn" type="button">Use Current GPS Coordinates</button>
+        <strong id="modalLocStatus">No location detected yet</strong>
+        <p class="muted small" id="modalLocSub">Allow location permission in your browser so we can match your nearest Domino's store and live prices.</p>
+        <span class="geo-tag hidden" id="modalLocCoords"></span>
+        <button class="btn btn-primary btn-block mt-12" id="modalGpsBtn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+          <span>Use My Current Location</span>
+        </button>
       </div>
     </div>
   </div>
