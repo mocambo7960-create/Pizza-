@@ -199,7 +199,7 @@
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
         </div>
         <h3>Domino's doesn't deliver to <span id="unserviceableQueryLabel">this area</span></h3>
-        <p class="muted">Try another nearby landmark or 6-digit pincode to find a store delivering near you.</p>
+        <p class="muted" id="unserviceableDetail">Try another nearby landmark or 6-digit pincode to find a store delivering near you.</p>
         <div class="retry-row mt-16">
           <input id="unservRetryInput" type="text" placeholder="Enter another pincode or landmark" />
           <button class="btn btn-primary" id="unservRetryBtn" type="button">Check Area</button>
@@ -524,6 +524,7 @@
                 <span id="otpLiveTraceText"></span>
                 <button class="btn btn-dark btn-sm hidden" id="otpFixProxyBtn" type="button">Configure Indian Proxy →</button>
               </div>
+              <pre class="console-out hidden mt-12" id="otpRawResponseBox"></pre>
             </div>
 
             <div class="surface mt-16">
@@ -602,12 +603,16 @@
 
               <div class="stack-col">
                 <div class="surface">
-                  <h3>Official 16 Domino's MCP Tools</h3>
+                  <div class="row-between">
+                    <h3>Official 16 Domino's MCP Tools</h3>
+                    <span class="pill-tag" id="liveSchemaPill">Static spec</span>
+                  </div>
                   <div class="stack-form mt-12">
                     <div class="two-col-gap">
                       <select id="runnerToolSelect"></select>
                       <select id="runnerAccountSelect"></select>
                     </div>
+                    <pre class="console-out hidden" id="runnerSchemaBox"></pre>
                     <textarea id="runnerArgsInput" rows="3" spellcheck="false">{}</textarea>
                     <button class="btn btn-dark btn-sm" id="runMcpToolBtn" type="button">Run Tool</button>
                     <pre class="console-out" id="runnerOutput">Ready...</pre>

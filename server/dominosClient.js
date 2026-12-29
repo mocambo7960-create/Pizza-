@@ -245,13 +245,306 @@ export async function ensureMcpInitialized(meta = {}) {
   }
 }
 
+let liveToolsList = [];
+let liveToolsMap = new Map();
+const mcpDebugLog = [];
+
+function maskSensitive(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.slice(0, 12).map(maskSensitive);
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (/token|authorization|pin|otp|secret/i.test(k) && typeof v === 'string' && v.length > 4) {
+      out[k] = `***${v.slice(-4)}`;
+    } else if (typeof v === 'object' && v !== null) {
+      out[k] = maskSensitive(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function recordMcpDebug(entry) {
+  mcpDebugLog.unshift({
+    at: new Date().toISOString(),
+    ...entry
+  });
+  if (mcpDebugLog.length > 20) mcpDebugLog.length = 20;
+}
+
+export function getMcpDebugLog() {
+  return mcpDebugLog;
+}
+
+export function buildSampleArgsFromSchema(schema) {
+  if (!schema?.properties || typeof schema.properties !== 'object') return {};
+  const out = {};
+  for (const [key, prop] of Object.entries(schema.properties)) {
+    if (key === 'sessionToken') continue;
+    if (prop?.default !== undefined) { out[key] = prop.default; continue; }
+    if (Array.isArray(prop?.enum) && prop.enum.length) { out[key] = prop.enum[0]; continue; }
+    if (prop?.type === 'number' || prop?.type === 'integer') out[key] = 0;
+    else if (prop?.type === 'boolean') out[key] = false;
+    else if (prop?.type === 'array') out[key] = [];
+    else out[key] = '';
+  }
+  return out;
+}
+
+export function getLiveToolsSpec() {
+  if (liveToolsList.length) {
+    return liveToolsList.map((t) => {
+      const staticMatch = MCP_TOOLS_SPEC.find((s) => s.name === t.name);
+      return {
+        name: t.name,
+        category: staticMatch?.category || 'Live MCP',
+        safety: t.annotations?.destructiveHint
+          ? 'destructive'
+          : t.annotations?.readOnlyHint
+          ? 'read-only'
+          : staticMatch?.safety || 'mutating',
+        requiresSession: Boolean(t.inputSchema?.properties?.sessionToken || staticMatch?.requiresSession),
+        description: t.description || staticMatch?.description || '',
+        inputSchema: t.inputSchema || null,
+        sampleArgs: staticMatch?.sampleArgs || buildSampleArgsFromSchema(t.inputSchema),
+        fromLiveServer: true
+      };
+    });
+  }
+  return MCP_TOOLS_SPEC.map((s) => ({ ...s, inputSchema: null, fromLiveServer: false }));
+}
+
+export function hasLiveToolsSchema() {
+  return liveToolsList.length > 0;
+}
+
+async function fetchAndCacheLiveTools(meta = {}) {
+  try {
+    const toolsResp = await mcpJsonRpc('tools/list', {}, meta);
+    const liveTools = Array.isArray(toolsResp.result?.tools) ? toolsResp.result.tools : [];
+    if (liveTools.length) {
+      liveToolsList = liveTools;
+      liveToolsMap = new Map(liveTools.map((t) => [t.name, t]));
+    }
+    return { liveTools, latencyMs: toolsResp.latencyMs, viaProxy: toolsResp.viaProxy };
+  } catch {
+    return { liveTools: [], latencyMs: 0, viaProxy: false };
+  }
+}
+
+export function adaptArgsToSchema(toolName, rawArgs = {}) {
+  const tool = liveToolsMap.get(toolName);
+  const props = tool?.inputSchema?.properties;
+  if (!props || typeof props !== 'object') return { ...rawArgs };
+
+  const propKeys = Object.keys(props);
+  const findKey = (candidates) => candidates.find((c) => propKeys.includes(c));
+  const out = {};
+
+  const aliasGroups = [
+    ['mobileNumber', 'mobile', 'phone', 'phoneNumber', 'mobile_number', 'contactNumber'],
+    ['otp', 'code', 'otpCode', 'verificationCode'],
+    ['latitude', 'lat'],
+    ['longitude', 'lng', 'lon', 'long'],
+    ['sessionToken', 'session_token', 'token', 'authToken'],
+    ['searchQuery', 'query', 'search', 'address', 'landmark', 'location'],
+    ['placeId', 'place_id']
+  ];
+
+  // Copy exact matches first
+  for (const [k, v] of Object.entries(rawArgs)) {
+    if (v === undefined) continue;
+    if (propKeys.includes(k)) {
+      let val = v;
+      const spec = props[k];
+      if (Array.isArray(spec?.enum) && typeof val === 'string') {
+        const matchEnum = spec.enum.find((e) => String(e).toLowerCase() === val.toLowerCase());
+        if (matchEnum !== undefined) val = matchEnum;
+      }
+      if ((spec?.type === 'number' || spec?.type === 'integer') && typeof val === 'string' && val.trim() !== '' && !Number.isNaN(Number(val))) {
+        val = Number(val);
+      }
+      out[k] = val;
+    }
+  }
+
+  // Map aliases if target schema uses a different key name
+  for (const group of aliasGroups) {
+    const providedKey = group.find((k) => rawArgs[k] !== undefined);
+    if (!providedKey) continue;
+    const schemaKey = findKey(group);
+    if (schemaKey && out[schemaKey] === undefined) {
+      let val = rawArgs[providedKey];
+      const spec = props[schemaKey];
+      if ((spec?.type === 'number' || spec?.type === 'integer') && typeof val === 'string' && val.trim() !== '' && !Number.isNaN(Number(val))) {
+        val = Number(val);
+      } else if (spec?.type === 'string' && typeof val === 'number') {
+        val = String(val);
+      }
+      out[schemaKey] = val;
+    }
+  }
+
+  // Preserve extra keys only if schema explicitly permits additionalProperties
+  if (tool.inputSchema.additionalProperties !== false) {
+    for (const [k, v] of Object.entries(rawArgs)) {
+      if (v === undefined || out[k] !== undefined) continue;
+      if (aliasGroups.some((g) => g.includes(k) && findKey(g))) continue;
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function deepFindValue(obj, candidateKeys = [], maxDepth = 5) {
+  if (!obj || typeof obj !== 'object' || maxDepth < 0) return undefined;
+  for (const k of candidateKeys) {
+    if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
+  }
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const found = deepFindValue(val, candidateKeys, maxDepth - 1);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function extractReadableText(payload) {
+  if (!payload) return '';
+  if (typeof payload === 'string') return payload;
+  for (const k of ['message', 'error', 'detail', 'reason', 'text', 'msg', 'description']) {
+    if (typeof payload[k] === 'string' && payload[k].trim()) return payload[k].trim();
+  }
+  if (payload.data && typeof payload.data === 'object') return extractReadableText(payload.data);
+  return '';
+}
+
+export function assessOtpResponse(data, action = 'SEND') {
+  const text = extractReadableText(data) || (typeof data === 'string' ? data : JSON.stringify(data || {}));
+  const sessionToken = deepFindValue(data, ['sessionToken', 'session_token', 'authToken', 'accessToken']);
+  const explicitFail =
+    data?.ok === false ||
+    data?.success === false ||
+    ['error', 'fail', 'failed', 'failure', 'invalid', 'rejected'].includes(String(data?.status || '').toLowerCase()) ||
+    Boolean(data?.error && typeof data.error === 'string') ||
+    (data?.error && data.error !== false && typeof data.error === 'object');
+
+  const textLooksFail = /\b(fail(ed)?|invalid|error|exceeded|rate.?limit|blocked|unauthoriz|missing|required|not sent|unable|try again|expired|incorrect|wrong|denied|not valid|not registered)\b/i.test(text);
+
+  if (action === 'VERIFY') {
+    if (sessionToken && typeof sessionToken === 'string' && sessionToken.length >= 6) {
+      return { ok: true, sessionToken, message: text || 'OTP verified successfully.' };
+    }
+    return {
+      ok: false,
+      sessionToken: null,
+      message: text || "Domino's did not return a sessionToken. Double-check the 6-digit SMS code and raw response."
+    };
+  }
+
+  // SEND
+  const explicitSuccess =
+    data?.ok === true ||
+    data?.success === true ||
+    ['ok', 'success', 'sent', 'otp_sent'].includes(String(data?.status || '').toLowerCase()) ||
+    /\b(otp\s*(has been\s*)?sent|sent\s*(successfully|to)|code\s*sent|dispatched)\b/i.test(text);
+
+  if (explicitFail || (textLooksFail && !explicitSuccess)) {
+    return { ok: false, message: text || 'Domino\'s rejected the OTP send request.' };
+  }
+  return {
+    ok: true,
+    verifiedSent: explicitSuccess,
+    message: text || 'Request accepted by Domino\'s MCP (check raw response below if SMS does not arrive).'
+  };
+}
+
+export function extractStoreFromPayload(payload, geo = null) {
+  const raw = payload || {};
+  const text = extractReadableText(raw);
+
+  // First check if Domino's returned an auth/error/parameter message instead of a store lookup result
+  const explicitErr =
+    raw?.ok === false ||
+    raw?.success === false ||
+    Boolean(raw?.error) ||
+    ['error', 'fail', 'failed', 'unauthorized'].includes(String(raw?.status || '').toLowerCase());
+  const authText = /\b(session\s*token|login\s*required|unauthoriz|not\s*logged\s*in|authenticate|expired|invalid\s*session|missing\s*token)\b/i.test(text);
+
+  if (authText) {
+    return { kind: 'session_required', message: text || "Domino's MCP requires an OTP-verified session token to look up stores." };
+  }
+  if (explicitErr && !deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code'])) {
+    return { kind: 'error', message: text || 'Domino\'s store lookup returned an error.' };
+  }
+
+  // Extract store object whether flat or nested
+  const storeObj =
+    raw.store || raw.storeDetails || raw.nearestStore || raw.deliveryStore || raw.data?.store || raw.data || raw;
+
+  let storeId = deepFindValue(storeObj, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId']);
+  if (!storeId && storeObj !== raw) {
+    storeId = deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId']);
+  }
+  if (!storeId && storeObj?.id && (storeObj?.storeName || storeObj?.address || storeObj?.city || storeObj?.etaMinutes || storeObj?.isOpen !== undefined)) {
+    storeId = storeObj.id;
+  }
+  if (!storeId && typeof text === 'string' && text) {
+    const m = text.match(/\bstore(?:\s*(?:id|code|no|number))?\s*[:#-]?\s*([A-Z0-9]{4,8})\b/i);
+    if (m && !/^(is|at|for|not|the|with|from|none)$/i.test(m[1])) storeId = m[1];
+  }
+
+  const predictions = Array.isArray(raw.predictions)
+    ? raw.predictions
+    : Array.isArray(raw.data?.predictions)
+    ? raw.data.predictions
+    : [];
+
+  const deliverableFlag = deepFindValue(storeObj, ['deliverable', 'isServiceable', 'serviceable', 'isDeliverable']);
+  const deliverable =
+    deliverableFlag === false
+      ? false
+      : deliverableFlag === true && Boolean(storeId)
+      ? true
+      : Boolean(storeId);
+
+  return {
+    kind: 'store',
+    store: {
+      storeId: storeId ? String(storeId) : '',
+      name: String(
+        deepFindValue(storeObj, ['storeName', 'outletName', 'branchName', 'name']) ||
+        (deliverable ? `Domino's Store ${storeId}` : 'No nearby store')
+      ),
+      city: String(deepFindValue(storeObj, ['city', 'storeCity']) || geo?.city || ''),
+      pincode: String(deepFindValue(storeObj, ['pincode', 'postalCode', 'zip']) || geo?.pincode || ''),
+      address: String(deepFindValue(storeObj, ['address', 'storeAddress', 'formattedAddress']) || geo?.displayName || ''),
+      lat: geo?.lat !== null && geo?.lat !== undefined ? Number(geo.lat) : (Number(deepFindValue(storeObj, ['latitude', 'lat'])) || null),
+      lng: geo?.lng !== null && geo?.lng !== undefined ? Number(geo.lng) : (Number(deepFindValue(storeObj, ['longitude', 'lng', 'lon'])) || null),
+      isOpen: deepFindValue(storeObj, ['isOpen', 'open']) !== false,
+      deliverable,
+      etaMinutes: Number(deepFindValue(storeObj, ['etaMinutes', 'deliveryEta', 'eta'])) || null,
+      predictions,
+      source: 'live_mcp',
+      rawMessage: text || '',
+      raw
+    }
+  };
+}
+
 export async function probeConnection(userId = 'admin_bypass') {
   const started = Date.now();
   try {
     closeMcpTransportSession();
     await ensureMcpInitialized({ userId });
     const toolsResp = await mcpJsonRpc('tools/list', {}, { userId });
-    const liveTools = toolsResp.result?.tools || [];
+    const liveTools = Array.isArray(toolsResp.result?.tools) ? toolsResp.result.tools : [];
+    if (liveTools.length) {
+      liveToolsList = liveTools;
+      liveToolsMap = new Map(liveTools.map((t) => [t.name, t]));
+    }
     lastProbeResult = {
       ok: true,
       mode: 'live_mcp',
@@ -261,9 +554,11 @@ export async function probeConnection(userId = 'admin_bypass') {
       proxy: maskProxyUrl(store.state.settings.proxyUrl),
       toolCount: liveTools.length,
       tools: liveTools.map((t) => t.name),
+      liveSchemaLoaded: liveTools.length > 0,
       checkedAt: new Date().toISOString(),
-      message: `Connected live to Domino's India MCP (${liveTools.length} tools verified).`
+      message: `Connected live to Domino's India MCP (${liveTools.length} tools & schemas loaded).`
     };
+    recordMcpDebug({ tool: 'tools/list', ok: true, latencyMs: lastProbeResult.latencyMs, args: {}, responsePreview: `${liveTools.length} live tools loaded: ${liveTools.map((t) => t.name).join(', ')}` });
   } catch (err) {
     lastProbeResult = {
       ok: false,
@@ -274,10 +569,12 @@ export async function probeConnection(userId = 'admin_bypass') {
       latencyMs: Date.now() - started,
       viaProxy: Boolean(store.state.settings.proxyEnabled && store.state.settings.proxyUrl),
       proxy: maskProxyUrl(store.state.settings.proxyUrl),
-      toolCount: MCP_TOOLS_SPEC.length,
+      toolCount: liveToolsList.length || MCP_TOOLS_SPEC.length,
+      liveSchemaLoaded: liveToolsList.length > 0,
       checkedAt: new Date().toISOString(),
       message: err.message
     };
+    recordMcpDebug({ tool: 'probe', ok: false, latencyMs: lastProbeResult.latencyMs, args: {}, responsePreview: err.message });
   }
   return lastProbeResult;
 }
@@ -288,17 +585,19 @@ export function getLastProbeResult() {
 
 function unwrapToolPayload(result) {
   if (!result) return null;
+  if (result.structuredContent) return result.structuredContent;
   if (Array.isArray(result.content)) {
-    const textPart = result.content.find((c) => c.type === 'text' && c.text);
-    if (textPart) {
+    const textParts = result.content.filter((c) => c.type === 'text' && c.text).map((c) => c.text);
+    for (const part of textParts) {
       try {
-        return JSON.parse(textPart.text);
+        return JSON.parse(part);
       } catch {
-        return { text: textPart.text };
+        // continue checking other blocks
       }
     }
+    if (textParts.length) return { text: textParts.join('\n') };
   }
-  return result.structuredContent || result;
+  return result;
 }
 
 function assertToolNotError(result, toolName) {
@@ -307,7 +606,7 @@ function assertToolNotError(result, toolName) {
   const rawMsg =
     (typeof payload === 'object' && (payload?.error || payload?.message || payload?.text)) ||
     (typeof payload === 'string' ? payload : `Domino's tool "${toolName}" returned an error.`);
-  const msg = String(rawMsg).slice(0, 400);
+  const msg = String(rawMsg).slice(0, 500);
   const err = new Error(msg);
   err.code = /sessionToken|unauthoriz|expired|login required|401/i.test(msg)
     ? 'SESSION_EXPIRED'
@@ -321,10 +620,14 @@ function assertToolNotError(result, toolName) {
 
 export async function callDominosTool(toolName, args = {}, account = null, meta = {}) {
   await ensureMcpInitialized(meta);
-  const finalArgs = { ...args };
-  if (account?.sessionToken && toolName !== 'manage-auth-otp') {
-    finalArgs.sessionToken = account.sessionToken;
+  if (!liveToolsList.length && !meta._skipSchemaRefresh) {
+    await fetchAndCacheLiveTools(meta);
   }
+  const rawWithSession = { ...args };
+  if (account?.sessionToken && toolName !== 'manage-auth-otp') {
+    rawWithSession.sessionToken = account.sessionToken;
+  }
+  const finalArgs = meta._rawArgs ? rawWithSession : adaptArgsToSchema(toolName, rawWithSession);
 
   try {
     const { result, latencyMs, viaProxy } = await mcpJsonRpc(
@@ -332,9 +635,25 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       { name: toolName, arguments: finalArgs },
       meta
     );
+    const unwrapped = unwrapToolPayload(result);
+    recordMcpDebug({
+      tool: toolName,
+      ok: result?.isError !== true,
+      latencyMs,
+      viaProxy,
+      args: maskSensitive(finalArgs),
+      responsePreview: JSON.stringify(maskSensitive(unwrapped)).slice(0, 600)
+    });
     assertToolNotError(result, toolName);
-    return { ok: true, data: unwrapToolPayload(result), latencyMs, viaProxy, source: 'live_mcp' };
+    return { ok: true, data: unwrapped, argsSent: maskSensitive(finalArgs), latencyMs, viaProxy, source: 'live_mcp' };
   } catch (err) {
+    recordMcpDebug({
+      tool: toolName,
+      ok: false,
+      latencyMs: err.latencyMs || 0,
+      args: maskSensitive(finalArgs),
+      responsePreview: `${err.code || 'ERR'}: ${err.message}`
+    });
     // Auto-recover ONCE if Domino's invalidated the transport Mcp-Session-Id
     if (err.code === 'MCP_SESSION_STALE' && !meta._retriedStaleSession) {
       closeMcpTransportSession();
@@ -342,21 +661,23 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
     }
     if (err.code === 'SESSION_EXPIRED' && account?.sessionToken && toolName !== 'refresh-auth-token') {
       try {
+        const refreshArgs = adaptArgsToSchema('refresh-auth-token', { sessionToken: account.sessionToken });
         const refreshed = await mcpJsonRpc(
           'tools/call',
-          { name: 'refresh-auth-token', arguments: { sessionToken: account.sessionToken } },
+          { name: 'refresh-auth-token', arguments: refreshArgs },
           meta
         );
         assertToolNotError(refreshed.result, 'refresh-auth-token');
         const rData = unwrapToolPayload(refreshed.result);
-        if (rData?.sessionToken) {
-          account.sessionToken = rData.sessionToken;
+        const newTok = deepFindValue(rData, ['sessionToken', 'session_token', 'authToken', 'accessToken']);
+        if (newTok) {
+          account.sessionToken = String(newTok);
           account.lastRefreshedAt = new Date().toISOString();
           account.status = 'active';
           account.lastError = '';
           store.saveSoon();
-          finalArgs.sessionToken = rData.sessionToken;
-          const retry = await mcpJsonRpc('tools/call', { name: toolName, arguments: finalArgs }, meta);
+          const retryArgs = adaptArgsToSchema(toolName, { ...args, sessionToken: account.sessionToken });
+          const retry = await mcpJsonRpc('tools/call', { name: toolName, arguments: retryArgs }, meta);
           assertToolNotError(retry.result, toolName);
           return { ok: true, data: unwrapToolPayload(retry.result), latencyMs: retry.latencyMs, viaProxy: retry.viaProxy, source: 'live_mcp', refreshed: true };
         }
@@ -427,30 +748,30 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId }, userI
 
   try {
     const resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true });
-    const d = resp.data || {};
-    const deliverable = d.deliverable !== false && d.isServiceable !== false && Boolean(d.storeId || d.storeCode || d.id);
-    const storeInfo = {
-      storeId: String(d.storeId || d.storeCode || d.id || ''),
-      name: d.storeName || d.name || (deliverable ? "Domino's Store" : 'No nearby store'),
-      city: d.city || geo?.city || '',
-      pincode: d.pincode || geo?.pincode || '',
-      address: d.address || d.storeAddress || geo?.displayName || '',
-      lat: hasRealCoords ? Number(geo.lat) : (d.latitude ?? null),
-      lng: hasRealCoords ? Number(geo.lng) : (d.longitude ?? null),
-      isOpen: d.isOpen !== false,
-      deliverable,
-      etaMinutes: Number(d.etaMinutes || d.deliveryEta || 0) || null,
-      predictions: Array.isArray(d.predictions) ? d.predictions : [],
-      source: 'live_mcp',
-      raw: d
-    };
-    return { source: 'live_mcp', geo, store: storeInfo };
-  } catch (err) {
-    err.geo = geo;
-    if (!session && err.code === 'MCP_RPC_ERROR') {
+    const parsed = extractStoreFromPayload(resp.data, geo);
+    if (parsed.kind === 'session_required') {
+      const err = new Error(parsed.message);
       err.code = 'SESSION_REQUIRED';
       err.status = 401;
-      err.message = "Domino's MCP requires an OTP-verified Domino's session token to query store delivery. Add one in Admin Panel → Sessions & Live OTP.";
+      err.geo = geo;
+      err.rawData = resp.data;
+      throw err;
+    }
+    if (parsed.kind === 'error') {
+      const err = new Error(parsed.message);
+      err.code = 'MCP_RPC_ERROR';
+      err.status = 502;
+      err.geo = geo;
+      err.rawData = resp.data;
+      throw err;
+    }
+    return { source: 'live_mcp', geo, store: parsed.store };
+  } catch (err) {
+    err.geo = geo;
+    if (!session && (err.code === 'MCP_RPC_ERROR' || /sessionToken|unauthoriz|login/i.test(err.message || ''))) {
+      err.code = 'SESSION_REQUIRED';
+      err.status = 401;
+      err.message = "Domino's MCP requires an OTP-verified Domino's session token to check delivery stores. Add one in Admin Panel → Sessions & Live OTP.";
     }
     throw err;
   }

@@ -511,6 +511,9 @@
       $('heroEtaLabel').textContent = deliverable && s.etaMinutes ? `${s.etaMinutes} min ETA` : 'Live Store Sync';
       $('heroStoreBadge').textContent = deliverable ? `Store ${s.storeId}` : 'Unavailable';
       $('unserviceableQueryLabel').textContent = state.lastQuery || s.city || 'this area';
+      $('unserviceableDetail').textContent = s.rawMessage
+        ? `Domino's returned: ${s.rawMessage}`
+        : 'Try another nearby landmark or 6-digit pincode to find a store delivering near you.';
     }
 
     $('unserviceableBox').classList.toggle('hidden', deliverable);
@@ -1515,6 +1518,10 @@
       const prevTool = $('runnerToolSelect').value;
       const prevArgs = $('runnerArgsInput').value;
       state.mcpTools = data.mcpTools || [];
+      if ($('liveSchemaPill')) {
+        $('liveSchemaPill').className = data.liveSchemaLoaded ? 'pill-tag cobalt' : 'pill-tag';
+        $('liveSchemaPill').textContent = data.liveSchemaLoaded ? `Live schema (${state.mcpTools.length})` : 'Static spec (click Test Live MCP)';
+      }
       $('runnerToolSelect').innerHTML = state.mcpTools
         .map((t) => `<option value="${esc(t.name)}">${esc(t.name)} [${esc(t.safety)}]</option>`)
         .join('');
@@ -1524,8 +1531,20 @@
       } else if (state.mcpTools[0]) {
         $('runnerArgsInput').value = JSON.stringify(state.mcpTools[0].sampleArgs || {}, null, 2);
       }
+      const activeToolObj = state.mcpTools.find((t) => t.name === $('runnerToolSelect').value);
+      if ($('runnerSchemaBox')) {
+        if (activeToolObj?.inputSchema) {
+          $('runnerSchemaBox').textContent = JSON.stringify(activeToolObj.inputSchema, null, 2);
+          $('runnerSchemaBox').classList.remove('hidden');
+        } else {
+          $('runnerSchemaBox').classList.add('hidden');
+        }
+      }
       if (data.lastProbe) {
         $('probeResultBox').textContent = `[${data.lastProbe.mode}] ${data.lastProbe.message} (${data.lastProbe.latencyMs}ms)`;
+      }
+      if (Array.isArray(data.mcpDebugLog) && data.mcpDebugLog.length && $('runnerOutput').textContent === 'Ready...') {
+        $('runnerOutput').textContent = JSON.stringify(data.mcpDebugLog.slice(0, 5), null, 2);
       }
 
       $('adminProxyLogsBody').innerHTML = (data.logs || []).length
@@ -2020,10 +2039,19 @@
     $('runHealthCheckBtn').addEventListener('click', loadAdminHealthCheck);
     $('otpFixProxyBtn').addEventListener('click', () => switchAdminTab('connections'));
 
+    function showOtpRaw(obj) {
+      const el = $('otpRawResponseBox');
+      if (!el) return;
+      if (!obj) { el.classList.add('hidden'); return; }
+      el.textContent = JSON.stringify(obj, null, 2);
+      el.classList.remove('hidden');
+    }
+
     initOtpBoxes();
     $('otpOnboardSendForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       hideOtpTrace();
+      showOtpRaw(null);
       let phone = $('otpOnbPhone').value.replace(/\D/g, '');
       if (phone.length === 12 && phone.startsWith('91')) phone = phone.slice(2);
       if (phone.length === 11 && phone.startsWith('0')) phone = phone.slice(1);
@@ -2045,11 +2073,12 @@
         });
         $('otpOnbAccountId').value = r.account.id;
         $('otpOnbTargetPhone').textContent = `+91 ${r.account.phone}`;
-        $('otpOnbHint').textContent = r.message || 'Enter the 6-digit SMS code received on your device.';
+        $('otpOnbHint').textContent = r.message || 'Check raw response below for Domino\'s exact reply.';
+        showOtpRaw({ argsSent: r.argsSent, verifiedSent: r.verifiedSent, response: r.data });
         clearOtpBoxes();
         $('otpOnbVerifyDrawer').classList.remove('hidden');
         document.querySelector('#onboardOtpBoxes .otp-box')?.focus();
-        toast("Real SMS OTP sent via Domino's MCP!", 'success');
+        toast(r.verifiedSent ? "Domino's confirmed OTP sent!" : "Domino's MCP responded — check raw output below.", r.verifiedSent ? 'success' : 'info');
         loadAdminAccounts();
       } catch (err) {
         const needsProxy =
@@ -2057,6 +2086,9 @@
           ['CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'INVALID_PROXY_URL', 'PROXY_UNREACHABLE'].includes(err.data?.code) ||
           String(err.message).includes('403');
         showOtpTrace(`HTTP ${err.status || 'ERR'} · ${err.message}`, needsProxy);
+        if (err.data?.data || err.data?.argsSent) {
+          showOtpRaw({ argsSent: err.data.argsSent, error: err.message, response: err.data.data });
+        }
         toast(err.message, 'error');
         loadAdminAccounts();
       } finally {
@@ -2070,8 +2102,9 @@
       const otp = getOtpBoxesValue();
       if (!/^\d{6}$/.test(otp)) return toast("Enter all 6 digits of the Domino's SMS OTP.", 'error');
       try {
-        await api(`/api/admin/accounts/${accId}/otp-verify`, { method: 'POST', body: { otp } });
+        const r = await api(`/api/admin/accounts/${accId}/otp-verify`, { method: 'POST', body: { otp } });
         toast('OTP verified & real session saved!', 'success');
+        showOtpRaw({ verified: true, response: r.data });
         clearOtpBoxes();
         $('otpOnbVerifyDrawer').classList.add('hidden');
         $('otpOnboardSendForm').reset();
@@ -2081,6 +2114,9 @@
       } catch (err) {
         const needsProxy = [403, 407].includes(err.status) || ['CLOUDFRONT_BLOCKED', 'PROXY_AUTH_FAILED', 'INVALID_PROXY_URL'].includes(err.data?.code);
         showOtpTrace(`VERIFY HTTP ${err.status || 'ERR'} · ${err.message}`, needsProxy);
+        if (err.data?.data || err.data?.argsSent) {
+          showOtpRaw({ argsSent: err.data.argsSent, error: err.message, response: err.data.data });
+        }
         toast(err.message, 'error');
       }
     });
@@ -2247,6 +2283,14 @@
     $('runnerToolSelect').addEventListener('change', () => {
       const t = state.mcpTools.find((x) => x.name === $('runnerToolSelect').value);
       if (t) $('runnerArgsInput').value = JSON.stringify(t.sampleArgs || {}, null, 2);
+      if ($('runnerSchemaBox')) {
+        if (t?.inputSchema) {
+          $('runnerSchemaBox').textContent = JSON.stringify(t.inputSchema, null, 2);
+          $('runnerSchemaBox').classList.remove('hidden');
+        } else {
+          $('runnerSchemaBox').classList.add('hidden');
+        }
+      }
     });
     $('runMcpToolBtn').addEventListener('click', async () => {
       try {

@@ -29,6 +29,11 @@ import {
   startMenuAutoSyncScheduler,
   runGiftCardAdapter,
   runLogoutAdapter,
+  getLiveToolsSpec,
+  hasLiveToolsSchema,
+  getMcpDebugLog,
+  assessOtpResponse,
+  deepFindValue,
   MCP_TOOLS_SPEC
 } from './server/dominosClient.js';
 import {
@@ -886,15 +891,22 @@ app.post('/api/admin/accounts/otp-onboard', requireAdmin, async (req, res) => {
   }
   try {
     const resp = await callDominosTool('manage-auth-otp', { action: 'SEND', mobileNumber: phone }, null, { userId: 'admin_bypass' });
+    const assessment = assessOtpResponse(resp.data, 'SEND');
+    if (!assessment.ok) {
+      acc.otpPending = false;
+      acc.lastError = assessment.message;
+      store.save();
+      return res.status(400).json({ error: assessment.message, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent, account: store.sanitizeAccountForClient(acc) });
+    }
     acc.otpPending = true;
     if (!acc.sessionToken) acc.status = 'needs_otp';
     acc.lastError = '';
     store.save();
-    res.json({ ok: true, live: true, message: `Live SMS OTP sent to ${phone}`, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+    res.json({ ok: true, live: true, verifiedSent: Boolean(assessment.verifiedSent), message: assessment.message, data: resp.data, argsSent: resp.argsSent, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', account: store.sanitizeAccountForClient(acc) });
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', data: err.data || null, account: store.sanitizeAccountForClient(acc) });
   }
 });
 
@@ -905,15 +917,22 @@ app.post('/api/admin/accounts/:id/otp-send', requireAdmin, async (req, res) => {
   if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Saved phone number must be a valid 10-digit Indian mobile (starts with 6–9).' });
   try {
     const resp = await callDominosTool('manage-auth-otp', { action: 'SEND', mobileNumber: phone }, null, { userId: 'admin_bypass' });
+    const assessment = assessOtpResponse(resp.data, 'SEND');
+    if (!assessment.ok) {
+      acc.otpPending = false;
+      acc.lastError = assessment.message;
+      store.save();
+      return res.status(400).json({ error: assessment.message, code: 'OTP_REJECTED', data: resp.data, argsSent: resp.argsSent });
+    }
     acc.otpPending = true;
     if (!acc.sessionToken) acc.status = 'needs_otp';
     acc.lastError = '';
     store.save();
-    res.json({ ok: true, live: true, message: `Live SMS OTP sent to ${phone}`, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+    res.json({ ok: true, live: true, verifiedSent: Boolean(assessment.verifiedSent), message: assessment.message, data: resp.data, argsSent: resp.argsSent, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED' });
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_SEND_FAILED', data: err.data || null });
   }
 });
 
@@ -925,20 +944,23 @@ app.post('/api/admin/accounts/:id/otp-verify', requireAdmin, async (req, res) =>
   const phone = normalizeIndianMobile(acc.phone);
   try {
     const resp = await callDominosTool('manage-auth-otp', { action: 'VERIFY', mobileNumber: phone, otp }, null, { userId: 'admin_bypass' });
-    if (!resp.data?.sessionToken) {
-      return res.status(400).json({ error: 'Domino\'s did not return a sessionToken. Double-check the 6-digit SMS code and try again.', data: resp.data });
+    const assessment = assessOtpResponse(resp.data, 'VERIFY');
+    if (!assessment.ok || !assessment.sessionToken) {
+      acc.lastError = assessment.message;
+      store.save();
+      return res.status(400).json({ error: assessment.message, code: 'OTP_VERIFY_REJECTED', data: resp.data, argsSent: resp.argsSent });
     }
-    acc.sessionToken = resp.data.sessionToken;
+    acc.sessionToken = String(assessment.sessionToken);
     acc.status = 'active';
     acc.otpPending = false;
     acc.lastRefreshedAt = new Date().toISOString();
     acc.lastError = '';
     store.save();
-    res.json({ ok: true, live: true, data: resp.data, account: store.sanitizeAccountForClient(acc) });
+    res.json({ ok: true, live: true, message: assessment.message, data: resp.data, account: store.sanitizeAccountForClient(acc) });
   } catch (err) {
     acc.lastError = err.message;
     store.save();
-    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_VERIFY_FAILED' });
+    res.status(err.status || 502).json({ error: err.message, code: err.code || 'OTP_VERIFY_FAILED', data: err.data || null });
   }
 });
 
@@ -1150,7 +1172,9 @@ app.get('/api/admin/connections', requireAdmin, (_req, res) => {
       bulkDefaults: s.bulkDefaults,
       webAdapters: s.webAdapters
     },
-    mcpTools: MCP_TOOLS_SPEC,
+    mcpTools: getLiveToolsSpec(),
+    liveSchemaLoaded: hasLiveToolsSchema(),
+    mcpDebugLog: getMcpDebugLog(),
     lastProbe: getLastProbeResult(),
     usage: store.ensureDailyUsage(),
     rateLimit: getRateLimitSnapshot(),
@@ -1275,6 +1299,9 @@ app.get('/api/admin/health-check', requireAdmin, (_req, res) => {
   const engine = getEngineTelemetry();
   const autoSync = getAutoSyncStatus();
   const lastProbe = getLastProbeResult();
+  const debugLog = getMcpDebugLog();
+  const lastCall = debugLog[0] || null;
+  const schemaLoaded = hasLiveToolsSchema();
   const accs = store.state.accounts;
   const activeCount = accs.filter((a) => a.status === 'active' && a.sessionToken).length;
   const sp = rl.speed || {};
@@ -1297,12 +1324,13 @@ app.get('/api/admin/health-check', requireAdmin, (_req, res) => {
       detail: rl.proxyEnabled
         ? `Proxy active (${rl.proxyPreview}) · ${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit} reqs · ${rl.dailyMBUsed}/${rl.dailyMBLimit} MB`
         : lastProbe?.ok
-        ? `Direct Indian IP verified (no proxy needed) · ${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit} reqs · ${rl.dailyMBUsed}/${rl.dailyMBLimit} MB`
+        ? `Direct IP verified (no proxy needed) · ${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit} reqs · ${rl.dailyMBUsed}/${rl.dailyMBLimit} MB`
         : lastProbe?.mode === 'cloudfront_blocked'
-        ? 'Direct IP blocked by Domino\'s CloudFront (HTTP 403). Run on an Indian IP or enable an Indian HTTP/HTTPS proxy.'
+        ? `Direct IP blocked by Domino's CloudFront (HTTP 403${lastProbe?.cfPop ? `, POP ${lastProbe.cfPop}` : ''}).`
         : 'Direct mode (no proxy). Click Test Live MCP to check whether this IP reaches Domino\'s directly.'
     },
-    { name: "Domino's MCP Connector", status: lastProbe?.ok ? 'healthy' : lastProbe?.mode === 'cloudfront_blocked' ? 'error' : 'warn', detail: lastProbe ? `[${lastProbe.mode}] ${lastProbe.message} (${lastProbe.latencyMs}ms)` : 'Not probed yet — click Test Live MCP Connection.' },
+    { name: "Domino's MCP Connector", status: lastProbe?.ok ? 'healthy' : lastProbe?.mode === 'cloudfront_blocked' ? 'error' : 'warn', detail: `${lastProbe ? `[${lastProbe.mode}] ${lastProbe.message} (${lastProbe.latencyMs}ms)` : 'Not probed yet — click Test Live MCP.'} · Live schemas: ${schemaLoaded ? 'LOADED' : 'not loaded'}` },
+    { name: 'Last Live MCP Exchange', status: lastCall ? (lastCall.ok ? 'healthy' : 'warn') : 'warn', detail: lastCall ? `${lastCall.tool} (${lastCall.ok ? 'ok' : 'err'}, ${lastCall.latencyMs}ms): ${String(lastCall.responsePreview || '').slice(0, 140)}` : 'No live MCP tool calls recorded yet.' },
     { name: 'Menu & Price Auto-Sync', status: autoSync.enabled ? 'healthy' : 'warn', detail: `${autoSync.enabled ? 'Active' : 'Paused'} · Every ${autoSync.intervalSeconds}s · ${Object.keys(store.state.menuCache || {}).length} live store(s) cached` },
     { name: 'Storage & Image Cache', status: checkDir(UPLOAD_DIR) && checkDir(CATALOG_IMG_DIR) ? 'healthy' : 'error', detail: `uploads/ & catalog/ writable · UPI configured: ${store.state.settings.upiId ? 'yes' : 'no'}` }
   ];
