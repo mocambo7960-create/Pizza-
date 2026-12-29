@@ -11,6 +11,9 @@ import {
   isAllowedImageUrl,
   checkSupportRateLimit,
   getRateLimitSnapshot,
+  getSpeedTelemetry,
+  resetSpeedTelemetry,
+  getRecommendedDispatchTuning,
   maskProxyUrl,
   resetProxyAgent
 } from './server/proxy.js';
@@ -1180,6 +1183,7 @@ app.get('/api/admin/connections', requireAdmin, (_req, res) => {
       proxyUrlPreview: maskProxyUrl(s.proxyUrl),
       proxyConfigured: Boolean(s.proxyUrl),
       proxyEnabled: s.proxyEnabled,
+      speedMode: s.speedMode || 'auto',
       menuAutoSync: s.menuAutoSync !== false,
       menuTtlSeconds: s.menuTtlSeconds,
       upiId: s.upiId,
@@ -1194,8 +1198,29 @@ app.get('/api/admin/connections', requireAdmin, (_req, res) => {
     lastProbe: getLastProbeResult(),
     usage: store.ensureDailyUsage(),
     rateLimit: getRateLimitSnapshot(),
+    speed: getSpeedTelemetry(),
+    tuning: getRecommendedDispatchTuning(),
     logs: store.state.proxyLogs.slice(0, 60)
   });
+});
+
+app.get('/api/admin/speed-stats', requireAdmin, (_req, res) => {
+  res.json({ ok: true, speed: getSpeedTelemetry(), tuning: getRecommendedDispatchTuning() });
+});
+
+app.put('/api/admin/speed-mode', requireAdmin, (req, res) => {
+  const mode = String(req.body?.speedMode || '').toLowerCase();
+  if (!['auto', 'turbo', 'balanced', 'safe'].includes(mode)) {
+    return res.status(400).json({ error: 'speedMode must be auto, turbo, balanced, or safe.' });
+  }
+  store.state.settings.speedMode = mode;
+  store.save();
+  res.json({ ok: true, speedMode: mode, speed: getSpeedTelemetry(), tuning: getRecommendedDispatchTuning() });
+});
+
+app.post('/api/admin/speed-stats/reset', requireAdmin, (_req, res) => {
+  const speed = resetSpeedTelemetry();
+  res.json({ ok: true, speed, tuning: getRecommendedDispatchTuning() });
 });
 
 app.put('/api/admin/settings', requireAdmin, (req, res) => {
@@ -1223,6 +1248,9 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     }
   }
   if (b.proxyEnabled !== undefined) s.proxyEnabled = Boolean(b.proxyEnabled);
+  if (b.speedMode !== undefined && ['auto', 'turbo', 'balanced', 'safe'].includes(String(b.speedMode))) {
+    s.speedMode = String(b.speedMode);
+  }
   if (b.menuAutoSync !== undefined) s.menuAutoSync = Boolean(b.menuAutoSync);
   if (b.menuTtlSeconds !== undefined) s.menuTtlSeconds = Math.max(60, Math.min(3600, Number(b.menuTtlSeconds)));
   if (b.upiId !== undefined) s.upiId = String(b.upiId).trim();
@@ -1254,7 +1282,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   resetProxyAgent();
   closeMcpTransportSession();
   store.save();
-  res.json({ ok: true, settings: { ...s, proxyUrl: undefined, proxyUrlPreview: maskProxyUrl(s.proxyUrl) } });
+  res.json({ ok: true, settings: { ...s, proxyUrl: undefined, proxyUrlPreview: maskProxyUrl(s.proxyUrl) }, speed: getSpeedTelemetry(), tuning: getRecommendedDispatchTuning() });
 });
 
 app.post('/api/admin/connections/probe', requireAdmin, async (_req, res) => res.json(await probeConnection('admin_bypass')));

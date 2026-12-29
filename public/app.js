@@ -1420,6 +1420,69 @@
     ]);
   }
 
+  function renderSpeedCard(title, stats, isActive, poolSockets) {
+    const s = stats || {};
+    const avg = s.avgMs !== null && s.avgMs !== undefined ? `${s.avgMs}ms` : '—';
+    const p95 = s.p95Ms !== null && s.p95Ms !== undefined ? `${s.p95Ms}ms` : '—';
+    const okPct = s.successRate !== null && s.successRate !== undefined ? `${s.successRate}%` : '—';
+    const cState = String(s.circuitState || 'closed').toUpperCase();
+    const badgeCls = cState === 'OPEN' ? 'b-red' : cState === 'DEGRADED' ? 'b-amber' : 'b-green';
+    const samples = Array.isArray(s.samples) ? s.samples : [];
+    const maxSample = Math.max(100, ...samples);
+    const sparkHtml = samples.length
+      ? samples
+          .map((ms) => {
+            const pct = Math.max(12, Math.round((ms / maxSample) * 100));
+            const cls = ms > 2500 ? 'bad' : ms > 900 ? 'slow' : '';
+            return `<span class="spark-bar ${cls}" style="height:${pct}%" title="${ms} ms"></span>`;
+          })
+          .join('')
+      : '<span class="spark-empty">Waiting for live requests…</span>';
+
+    return `
+      <div class="speed-card ${isActive ? 'active-route' : ''}">
+        <div class="speed-card-hd">
+          <strong>${esc(title)}</strong>
+          <div class="btn-row">
+            ${isActive ? '<span class="badge b-blue">ACTIVE</span>' : ''}
+            <span class="badge ${badgeCls}">${esc(cState)}</span>
+          </div>
+        </div>
+        <div class="speed-metrics">
+          <div class="sm-cell"><small>Avg</small><strong>${esc(avg)}</strong></div>
+          <div class="sm-cell"><small>P95</small><strong>${esc(p95)}</strong></div>
+          <div class="sm-cell"><small>Success</small><strong>${esc(okPct)}</strong></div>
+          <div class="sm-cell"><small>Pool / Live</small><strong>${poolSockets} / ${s.inFlight || 0}</strong></div>
+        </div>
+        <div class="spark-row">${sparkHtml}</div>
+        <small class="muted">${s.count || 0} req(s) · ${((s.bytes || 0) / 1024).toFixed(1)} KB${s.lastErrorMsg ? ` · Last err: ${esc(String(s.lastErrorMsg).slice(0, 40))}` : ''}</small>
+      </div>`;
+  }
+
+  function renderSpeedTelemetry(speed, tuning) {
+    if (!speed) return;
+    const mode = String(tuning?.mode || speed.speedMode || 'auto');
+    const routeLabel = speed.activeRoute === 'proxy' ? 'Proxy' : 'Direct';
+    const modeCap = mode[0].toUpperCase() + mode.slice(1);
+    if ($('adminModePill')) {
+      $('adminModePill').textContent = `${routeLabel} · ${modeCap}`;
+      $('adminModePill').className = speed.activeRoute === 'proxy' ? 'pill-tag cobalt full-w center-pill' : 'pill-tag full-w center-pill';
+    }
+    const note = tuning
+      ? `${tuning.reason} (c=${tuning.concurrency}, delay=${tuning.delayMs}ms, burst=${tuning.burstMultiplier}×)`
+      : `Active route: ${routeLabel} · Profile: ${modeCap}`;
+    if ($('speedTuningNote')) $('speedTuningNote').textContent = note;
+    if ($('overviewSpeedNote')) $('overviewSpeedNote').textContent = note;
+    document.querySelectorAll('#speedModeSeg .seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.speedMode === mode);
+    });
+    const html =
+      renderSpeedCard('Direct Mode (No Proxy)', speed.direct, speed.activeRoute === 'direct', 64) +
+      renderSpeedCard('Proxy Mode', speed.proxy, speed.activeRoute === 'proxy', 32);
+    if ($('overviewSpeedGrid')) $('overviewSpeedGrid').innerHTML = html;
+    if ($('labSpeedGrid')) $('labSpeedGrid').innerHTML = html;
+  }
+
   async function loadAdminOverview() {
     try {
       const data = await api('/api/admin/overview');
@@ -1432,11 +1495,12 @@
         ['Live Sessions', `${m.activeAccounts}/${m.totalAccounts}`],
         ['Hidden Promos', m.activePromos],
         ['GC Vault', inr(m.availableGiftBalance)],
-        ['Proxy Reqs', `${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit}`],
+        ['Requests', `${rl.dailyRequestsUsed}/${rl.dailyRequestsLimit}`],
         ['Open Tickets', m.openSupportThreads]
       ]
         .map(([lbl, val]) => `<div class="kpi-card"><small>${esc(lbl)}</small><strong>${esc(val)}</strong></div>`)
         .join('');
+      if (rl?.speed) renderSpeedTelemetry(rl.speed, null);
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -1779,6 +1843,7 @@
         pill.textContent = state.proxyEnabled ? 'Proxy Enabled' : 'Direct Mode (No Proxy)';
       }
       refreshEgressPill();
+      if (data.speed) renderSpeedTelemetry(data.speed, data.tuning);
 
       $('cfgMcpEndpoint').value = s.mcpEndpoint || '';
       $('cfgProxyUrl').value = s.proxyUrlPreview || '';
@@ -2551,6 +2616,29 @@
         toast('Settings & proxy pool updated!', 'success');
         loadAdminConnections();
         loadAdminHealthCheck();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    $('overviewOpenSpeedBtn')?.addEventListener('click', () => switchAdminTab('connections'));
+    document.querySelectorAll('#speedModeSeg .seg-btn').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        const mode = btn.dataset.speedMode;
+        try {
+          const r = await api('/api/admin/speed-mode', { method: 'PUT', body: { speedMode: mode } });
+          renderSpeedTelemetry(r.speed, r.tuning);
+          toast(`Speed profile set to ${mode.toUpperCase()} (${r.tuning.viaProxy ? 'Proxy' : 'Direct'}).`, 'success');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      })
+    );
+    $('speedResetBtn')?.addEventListener('click', async () => {
+      try {
+        const r = await api('/api/admin/speed-stats/reset', { method: 'POST' });
+        renderSpeedTelemetry(r.speed, r.tuning);
+        toast('Speed telemetry reset.', 'info');
       } catch (err) {
         toast(err.message, 'error');
       }

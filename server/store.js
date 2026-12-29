@@ -27,6 +27,7 @@ function defaultState() {
       mcpEndpoint: process.env.DOMINOS_MCP_URL || 'https://genai-prod-ext.dominos.co.in/order-mcp/mcp',
       proxyUrl: process.env.DOMINOS_PROXY_URL || '',
       proxyEnabled: Boolean(process.env.DOMINOS_PROXY_URL),
+      speedMode: 'auto', // auto | turbo | balanced | safe
       menuAutoSync: true,
       menuTtlSeconds: 180,
       upiId: process.env.MERCHANT_UPI_ID || '',

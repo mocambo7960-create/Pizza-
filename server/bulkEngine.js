@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { store, uid } from './store.js';
+import { getRecommendedDispatchTuning } from './proxy.js';
 import { callDominosTool, runGiftCardAdapter, closeMcpTransportSession } from './dominosClient.js';
 
 export const engineEvents = new EventEmitter();
@@ -428,8 +429,9 @@ export async function dispatchOrderBatch(orderId, options = {}) {
   pausedBatches.delete(orderId);
   activeBatches.add(orderId);
 
-  const concurrency = Math.max(1, Math.min(10, Number(options.concurrency || store.state.settings.bulkDefaults.concurrency || 3)));
-  const delayMs = Math.max(0, Math.min(5000, Number(options.delayMs ?? store.state.settings.bulkDefaults.delayMs ?? 450)));
+  const tuning = getRecommendedDispatchTuning();
+  const concurrency = Math.max(1, Math.min(10, Number(options.concurrency || tuning.concurrency || 3)));
+  const delayMs = Math.max(0, Math.min(5000, Number(options.delayMs ?? tuning.delayMs ?? 450)));
   const usedAccountIds = new Set(order.legs.map((l) => l.assignedAccountId).filter(Boolean));
 
   order.status = 'PROCESSING';
@@ -440,7 +442,7 @@ export async function dispatchOrderBatch(orderId, options = {}) {
   );
   queuedLegsCount += pendingLegs.length;
   for (const leg of pendingLegs) {
-    pushLegLog(leg, 'QUEUED', 'Queued for live Domino\'s dispatch', 'Order queued for store confirmation');
+    pushLegLog(leg, 'QUEUED', `Queued (${tuning.viaProxy ? 'Proxy' : 'Direct'} · ${tuning.mode}, c=${concurrency}, ${delayMs}ms)`, 'Order queued for store confirmation');
   }
   emitOrderUpdate(order, 'batch_queued');
 
@@ -468,7 +470,7 @@ export async function dispatchOrderBatch(orderId, options = {}) {
     activeBatches.delete(orderId);
   });
 
-  return { started: true, concurrency, delayMs, queuedLegs: pendingLegs.length };
+  return { started: true, concurrency, delayMs, queuedLegs: pendingLegs.length, tuning };
 }
 
 export function pauseBatch(orderId) {

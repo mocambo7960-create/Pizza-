@@ -4,8 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>S Domino's Ordering — Live Store Delivery</title>
-  <meta name="description" content="Real-time Domino's India ordering with live pincode & coordinate resolution, automatic store menu & pricing sync, wallet UPI QR, live rider tracking, Profile bulk orders, and support chat." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='6' fill='%23E11D2E'/%3E%3Cpath d='M5 12H19' stroke='%23fff' stroke-width='2'/%3E%3Ccircle cx='9' cy='7.8' r='1.7' fill='%23fff'/%3E%3Ccircle cx='15' cy='7.8' r='1.7' fill='%23fff'/%3E%3Ccircle cx='12' cy='16.2' r='1.9' fill='%23fff'/%3E%3C/svg%3E" />
+  <meta name="description" content="Real-time Domino's India ordering with one-tap live Current Location GPS check, automatic store menu & pricing sync, wallet UPI QR, live rider tracking, Profile bulk orders, and support chat." />
+  <link rel="icon" type="image/jpeg" href="/images/logo.jpg" />
+  <link rel="apple-touch-icon" href="/images/logo.jpg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,14 +14,8 @@
   <header class="hdr" id="hdr">
     <div class="hdr-inner">
       <button class="brand" id="brandBtn" type="button" aria-label="S Domino's Ordering Home">
-        <span class="brand-tile" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-            <rect x="2" y="2" width="20" height="20" rx="6" fill="#E11D2E"/>
-            <path d="M5 12H19" stroke="#fff" stroke-width="2"/>
-            <circle cx="9" cy="7.8" r="1.7" fill="#fff"/>
-            <circle cx="15" cy="7.8" r="1.7" fill="#fff"/>
-            <circle cx="12" cy="16.2" r="1.9" fill="#fff"/>
-          </svg>
+        <span class="brand-tile brand-logo-ring" aria-hidden="true">
+          <img src="/images/logo.jpg" alt="S Domino's Ordering logo" />
         </span>
         <span class="brand-copy">
           <strong>S Domino's Ordering</strong>
@@ -437,9 +432,15 @@
     <section class="view" id="viewAdmin">
       <div class="admin-shell">
         <aside class="admin-side">
-          <div class="aside-head">
-            <strong>Ops Console</strong>
-            <small>S Domino's Ordering</small>
+          <div class="aside-head aside-brand-row">
+            <span class="aside-logo-ring" aria-hidden="true"><img src="/images/logo.jpg" alt="" /></span>
+            <div>
+              <strong>Ops Console</strong>
+              <small>S Domino's Ordering</small>
+            </div>
+          </div>
+          <div class="aside-mode-row">
+            <span class="pill-tag cobalt full-w center-pill" id="adminModePill">Direct · Auto</span>
           </div>
           <nav class="aside-nav" id="adminSubnav">
             <button class="aside-btn active" data-atab="health" type="button">Overview &amp; Health</button>
@@ -458,6 +459,16 @@
           <!-- Admin: Overview & Health -->
           <div class="atab-pane active" id="atabHealth">
             <div class="kpi-grid" id="adminKpiRow"></div>
+            <div class="surface mt-16">
+              <div class="row-between">
+                <div>
+                  <h3>Live Transport Speed (Direct vs Proxy)</h3>
+                  <small class="muted" id="overviewSpeedNote">Adaptive concurrency &amp; keep-alive connection pool management.</small>
+                </div>
+                <button class="btn btn-outline btn-sm" id="overviewOpenSpeedBtn" type="button">Manage Speed →</button>
+              </div>
+              <div class="speed-duo mt-12" id="overviewSpeedGrid"></div>
+            </div>
             <div class="surface mt-16">
               <div class="row-between">
                 <div>
@@ -587,6 +598,24 @@
 
           <!-- Admin: Proxy & MCP Lab -->
           <div class="atab-pane" id="atabConnections">
+            <div class="surface speed-panel mb-16" id="speedControlPanel">
+              <div class="row-between">
+                <div>
+                  <h3>Speed &amp; Transport Manager (Direct &amp; Proxy)</h3>
+                  <small class="muted" id="speedTuningNote">Adaptive keep-alive pools (64 Direct sockets / 32 Proxy sockets) with live circuit protection.</small>
+                </div>
+                <div class="btn-row">
+                  <div class="seg-group" id="speedModeSeg" role="group" aria-label="Speed profile">
+                    <button class="seg-btn active" data-speed-mode="auto" type="button">Auto</button>
+                    <button class="seg-btn" data-speed-mode="turbo" type="button">Turbo</button>
+                    <button class="seg-btn" data-speed-mode="balanced" type="button">Balanced</button>
+                    <button class="seg-btn" data-speed-mode="safe" type="button">Safe</button>
+                  </div>
+                  <button class="btn btn-outline btn-sm" id="speedResetBtn" type="button">Reset Stats</button>
+                </div>
+              </div>
+              <div class="speed-duo mt-12" id="labSpeedGrid"></div>
+            </div>
             <div class="two-col-eq">
               <div class="surface">
                 <h3>Proxy, Speed &amp; Rate Limits</h3>
@@ -892,7 +921,11 @@
     <div class="modal">
       <div class="modal-hd"><h3>Sign in with Google</h3><button class="x-btn" data-close="authModal" type="button">&times;</button></div>
       <form id="customGoogleLoginForm" class="modal-bd stack-form">
-        <p class="muted small">Enter your Google account email to access Wallet, Orders, Profile Bulk Orders, and Admin tools.</p>
+        <div class="auth-logo-wrap">
+          <img src="/images/logo.jpg" alt="S Domino's Ordering" class="auth-logo-img" />
+          <strong>S Domino's Ordering</strong>
+        </div>
+        <p class="muted small" style="text-align:center">Enter your Google account email to access Wallet, Orders, Profile Bulk Orders, and Admin tools.</p>
         <label>Google Email<input id="loginEmailInput" type="email" placeholder="you@gmail.com" required /></label>
         <label>Full Name<input id="loginNameInput" type="text" placeholder="Your Name" /></label>
         <button class="btn btn-primary" type="submit">Continue</button>

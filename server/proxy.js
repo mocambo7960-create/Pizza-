@@ -7,26 +7,111 @@ const globalBucket = [];
 const supportMsgBuckets = new Map();
 const supportImgBuckets = new Map();
 
-// High-speed keep-alive HTTP connection pools for BOTH direct (no proxy) and proxied traffic
+// High-speed keep-alive HTTP connection pools: Direct (no proxy) uses 64 sockets for zero-hop throughput; Proxy uses 32.
 const directPool = new Agent({
-  connections: 32,
+  connections: 64,
   pipelining: 1,
-  keepAliveTimeout: 30_000,
-  keepAliveMaxTimeout: 60_000
+  keepAliveTimeout: 35_000,
+  keepAliveMaxTimeout: 90_000
 });
 
 let cachedAgentUrl = '';
 let cachedProxyPool = null;
 
-// Live latency & throughput telemetry comparing Direct vs Proxy speed
-const speedStats = {
-  directCount: 0,
-  directTotalMs: 0,
-  proxyCount: 0,
-  proxyTotalMs: 0,
-  lastDirectMs: null,
-  lastProxyMs: null
+function createRouteBucket() {
+  return {
+    count: 0,
+    successCount: 0,
+    errorCount: 0,
+    totalMs: 0,
+    lastMs: null,
+    minMs: null,
+    maxMs: null,
+    bytes: 0,
+    inFlight: 0,
+    consecutiveErrors: 0,
+    lastErrorAt: null,
+    lastErrorMsg: '',
+    retryAfterUntil: 0,
+    samples: [] // rolling last 40 latency readings (ms)
+  };
+}
+
+const routeStats = {
+  direct: createRouteBucket(),
+  proxy: createRouteBucket()
 };
+
+function recordRouteStart(viaProxy) {
+  const b = viaProxy ? routeStats.proxy : routeStats.direct;
+  b.inFlight += 1;
+}
+
+function recordRouteEnd(viaProxy, latencyMs, { ok = true, bytes = 0, status = 200, errorMsg = '', retryAfterMs = 0 } = {}) {
+  const b = viaProxy ? routeStats.proxy : routeStats.direct;
+  b.inFlight = Math.max(0, b.inFlight - 1);
+  b.count += 1;
+  b.totalMs += latencyMs;
+  b.lastMs = latencyMs;
+  b.minMs = b.minMs === null ? latencyMs : Math.min(b.minMs, latencyMs);
+  b.maxMs = b.maxMs === null ? latencyMs : Math.max(b.maxMs, latencyMs);
+  b.bytes += bytes;
+  b.samples.push(Math.max(1, Math.round(latencyMs)));
+  if (b.samples.length > 40) b.samples.shift();
+
+  if (ok && status < 429 && status < 500) {
+    b.successCount += 1;
+    b.consecutiveErrors = 0;
+  } else {
+    b.errorCount += 1;
+    if (status === 429 || status >= 500 || status === 0) {
+      b.consecutiveErrors += 1;
+      b.lastErrorAt = new Date().toISOString();
+      b.lastErrorMsg = errorMsg || `HTTP ${status}`;
+    }
+    if (retryAfterMs > 0) {
+      b.retryAfterUntil = Math.max(b.retryAfterUntil, Date.now() + Math.min(60_000, retryAfterMs));
+    }
+  }
+}
+
+function summarizeBucket(b) {
+  const sorted = [...b.samples].sort((x, y) => x - y);
+  const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
+  const avgMs = b.count ? Math.round(b.totalMs / b.count) : null;
+  const successRate = b.count ? Math.round((b.successCount / b.count) * 100) : null;
+  const inCooldown = b.retryAfterUntil > Date.now();
+  const circuitState = inCooldown || b.consecutiveErrors >= 5
+    ? 'open'
+    : b.consecutiveErrors >= 2 || (p95 !== null && p95 > 2800)
+    ? 'degraded'
+    : 'closed';
+  return {
+    count: b.count,
+    successCount: b.successCount,
+    errorCount: b.errorCount,
+    avgMs,
+    p95Ms: p95,
+    minMs: b.minMs,
+    maxMs: b.maxMs,
+    lastMs: b.lastMs,
+    bytes: b.bytes,
+    inFlight: b.inFlight,
+    successRate,
+    consecutiveErrors: b.consecutiveErrors,
+    lastErrorAt: b.lastErrorAt,
+    lastErrorMsg: b.lastErrorMsg,
+    circuitState,
+    cooldownSec: inCooldown ? Math.ceil((b.retryAfterUntil - Date.now()) / 1000) : 0,
+    samples: b.samples.slice(-24)
+  };
+}
+
+export function resetSpeedTelemetry() {
+  routeStats.direct = createRouteBucket();
+  routeStats.proxy = createRouteBucket();
+  return getSpeedTelemetry();
+}
 
 export function resetProxyAgent() {
   if (cachedProxyPool) {
@@ -90,13 +175,100 @@ export function getProxyDispatcher() {
 }
 
 export function getSpeedTelemetry() {
+  const direct = summarizeBucket(routeStats.direct);
+  const proxy = summarizeBucket(routeStats.proxy);
+  const viaProxy = Boolean(store.state.settings.proxyEnabled && store.state.settings.proxyUrl);
   return {
-    directCount: speedStats.directCount,
-    directAvgMs: speedStats.directCount ? Math.round(speedStats.directTotalMs / speedStats.directCount) : null,
-    lastDirectMs: speedStats.lastDirectMs,
-    proxyCount: speedStats.proxyCount,
-    proxyAvgMs: speedStats.proxyCount ? Math.round(speedStats.proxyTotalMs / speedStats.proxyCount) : null,
-    lastProxyMs: speedStats.lastProxyMs
+    activeRoute: viaProxy ? 'proxy' : 'direct',
+    speedMode: store.state.settings.speedMode || 'auto',
+    directCount: direct.count,
+    directAvgMs: direct.avgMs,
+    lastDirectMs: direct.lastMs,
+    proxyCount: proxy.count,
+    proxyAvgMs: proxy.avgMs,
+    lastProxyMs: proxy.lastMs,
+    direct,
+    proxy
+  };
+}
+
+export function getRecommendedDispatchTuning() {
+  const mode = store.state.settings.speedMode || 'auto';
+  const viaProxy = Boolean(store.state.settings.proxyEnabled && store.state.settings.proxyUrl);
+  const bucket = viaProxy ? summarizeBucket(routeStats.proxy) : summarizeBucket(routeStats.direct);
+  const baseConc = Math.max(1, Math.min(10, Number(store.state.settings.bulkDefaults?.concurrency || 3)));
+  const baseDelay = Math.max(0, Math.min(5000, Number(store.state.settings.bulkDefaults?.delayMs ?? 450)));
+
+  if (mode === 'turbo') {
+    return {
+      mode,
+      viaProxy,
+      concurrency: viaProxy ? Math.min(6, Math.max(baseConc, 4)) : Math.min(10, Math.max(baseConc, 6)),
+      delayMs: viaProxy ? 180 : 90,
+      burstMultiplier: 2.2,
+      poolSockets: viaProxy ? 32 : 64,
+      reason: viaProxy ? 'Turbo profile over Proxy' : 'Turbo zero-hop Direct pool (64 sockets)'
+    };
+  }
+  if (mode === 'safe') {
+    return {
+      mode,
+      viaProxy,
+      concurrency: Math.min(2, baseConc),
+      delayMs: Math.max(900, baseDelay),
+      burstMultiplier: 1.0,
+      poolSockets: viaProxy ? 32 : 64,
+      reason: 'Conservative pacing to prevent rate limits'
+    };
+  }
+  if (mode === 'balanced') {
+    return {
+      mode,
+      viaProxy,
+      concurrency: baseConc,
+      delayMs: baseDelay,
+      burstMultiplier: 1.5,
+      poolSockets: viaProxy ? 32 : 64,
+      reason: 'Manual configured concurrency & delay'
+    };
+  }
+
+  // auto adaptive tuning based on live route health & latency
+  if (bucket.circuitState === 'open') {
+    return {
+      mode: 'auto',
+      viaProxy,
+      concurrency: 1,
+      delayMs: 2200,
+      burstMultiplier: 0.75,
+      poolSockets: viaProxy ? 32 : 64,
+      reason: `Circuit open / rate-limited — cooling down (${bucket.cooldownSec || 15}s)`
+    };
+  }
+  if (bucket.circuitState === 'degraded') {
+    return {
+      mode: 'auto',
+      viaProxy,
+      concurrency: Math.max(1, Math.min(2, baseConc)),
+      delayMs: Math.max(1100, baseDelay * 2),
+      burstMultiplier: 1.1,
+      poolSockets: viaProxy ? 32 : 64,
+      reason: `Latency degraded (p95 ${bucket.p95Ms ?? '—'}ms) — auto throttling`
+    };
+  }
+  const fastDirect = !viaProxy && (bucket.avgMs === null || bucket.avgMs < 750);
+  return {
+    mode: 'auto',
+    viaProxy,
+    concurrency: fastDirect ? Math.min(8, Math.max(baseConc, 5)) : Math.min(6, Math.max(baseConc, viaProxy ? 3 : 4)),
+    delayMs: fastDirect ? Math.min(baseDelay, 200) : viaProxy ? Math.max(320, baseDelay) : Math.min(baseDelay, 320),
+    burstMultiplier: fastDirect ? 2.0 : 1.5,
+    poolSockets: viaProxy ? 32 : 64,
+    reason: fastDirect
+      ? 'Healthy Direct mode (zero proxy hop) — high throughput active'
+      : viaProxy
+      ? 'Healthy Proxy mode — balanced concurrency'
+      : 'Healthy Direct mode — adaptive pacing'
   };
 }
 
@@ -121,9 +293,13 @@ export function checkProxyRateLimit(userId = 'system', endpoint = 'mcp', highLoa
   const usage = store.ensureDailyUsage();
   const isAdmin = userId === 'admin_bypass';
 
-  // Adaptive burst scaling: expand global burst smoothly during heavy bulk dispatch or admin ops
+  // Adaptive burst scaling: expand global burst smoothly for healthy Direct mode or admin ops, throttle when degraded/open
   const baseGlobal = rl.globalPerMinute || 180;
-  const globalCap = isAdmin ? Math.ceil(baseGlobal * 2) : highLoadBoost ? Math.ceil(baseGlobal * 1.5) : baseGlobal;
+  const adaptiveMult = getRecommendedDispatchTuning().burstMultiplier;
+  const globalCap = Math.max(
+    10,
+    Math.ceil(baseGlobal * (isAdmin ? Math.max(2, adaptiveMult) : highLoadBoost ? adaptiveMult : Math.min(1.5, adaptiveMult)))
+  );
 
   pruneBucket(globalBucket, 60_000);
   if (globalBucket.length >= globalCap) {
@@ -238,6 +414,7 @@ export async function proxiedFetch(url, options = {}, meta = {}) {
   const controller = new AbortController();
   const timeoutMs = meta.timeoutMs || 15_000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  recordRouteStart(viaProxy);
 
   try {
     const res = await undiciFetch(targetUrl.toString(), {
@@ -248,17 +425,21 @@ export async function proxiedFetch(url, options = {}, meta = {}) {
     const buf = Buffer.from(await res.arrayBuffer());
     const latencyMs = Date.now() - started;
 
-    if (viaProxy) {
-      speedStats.proxyCount += 1;
-      speedStats.proxyTotalMs += latencyMs;
-      speedStats.lastProxyMs = latencyMs;
-    } else {
-      speedStats.directCount += 1;
-      speedStats.directTotalMs += latencyMs;
-      speedStats.lastDirectMs = latencyMs;
+    const retryHeader = res.headers.get('retry-after');
+    let retryAfterMs = 0;
+    if (res.status === 429 && retryHeader) {
+      const secs = Number(retryHeader);
+      retryAfterMs = Number.isFinite(secs) ? secs * 1000 : Math.max(0, Date.parse(retryHeader) - Date.now()) || 0;
     }
 
     const isBlocked = res.status === 403 || res.status === 429 || res.status === 407;
+    recordRouteEnd(viaProxy, latencyMs, {
+      ok: res.ok,
+      bytes: buf.byteLength,
+      status: res.status,
+      retryAfterMs,
+      errorMsg: isBlocked ? `HTTP ${res.status}` : ''
+    });
     store.addProxyLog({
       userId,
       endpoint,
@@ -293,6 +474,7 @@ export async function proxiedFetch(url, options = {}, meta = {}) {
     wrapped.status = isTimeout ? 504 : 502;
     wrapped.viaProxy = viaProxy;
     wrapped.latencyMs = latencyMs;
+    recordRouteEnd(viaProxy, latencyMs, { ok: false, bytes: 0, status: wrapped.status, errorMsg: wrapped.message });
     store.addProxyLog({
       userId,
       endpoint,
