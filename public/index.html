@@ -110,7 +110,11 @@
             <small id="syncStoreDetail">Live pincode &amp; coordinate resolution powered by India Post, OpenStreetMap &amp; Open-Meteo.</small>
           </div>
         </div>
-        <span class="sync-chip warn" id="syncChip">Enter location</span>
+        <div class="sync-bar-r">
+          <span class="pill-tag hidden" id="syncStatsPill"></span>
+          <button class="btn btn-outline btn-sm hidden" id="syncRefreshBtn" type="button">↻ Refresh Prices</button>
+          <span class="sync-chip warn" id="syncChip">Enter location</span>
+        </div>
       </div>
 
       <!-- Compact Capability Strip (purely informational, zero mock items) -->
@@ -468,39 +472,46 @@
               <div class="row-between">
                 <div>
                   <h3>Live Domino's SMS OTP Studio</h3>
-                  <small class="muted">Step 1: Enter a 10-digit Indian mobile number and send the real Domino's SMS OTP. Step 2: Enter the 6-digit SMS code to verify and save the session.</small>
+                  <small class="muted">Real 2-step OTP onboarding directly against Domino's India MCP — displays Domino's exact server response.</small>
                 </div>
-                <span class="pill-tag" id="otpProxyStatusPill">Checking proxy...</span>
+                <div class="btn-row">
+                  <span class="pill-tag" id="otpProxyStatusPill">Checking exit IP...</span>
+                  <button class="btn btn-outline btn-sm" id="otpRefreshEgressBtn" type="button" title="Refresh detected exit IP">↻</button>
+                </div>
               </div>
 
-              <form id="otpOnboardSendForm" class="otp-form mt-16">
-                <label>Indian Mobile Number
-                  <div class="phone-input-group">
-                    <span class="cc-prefix">+91</span>
-                    <input id="otpOnbPhone" type="tel" maxlength="14" placeholder="9876543210" required />
-                  </div>
-                </label>
-                <label>Category
-                  <select id="otpOnbCategory">
-                    <option value="fresh">Fresh</option>
-                    <option value="used">Used</option>
-                    <option value="old">Old</option>
-                  </select>
-                </label>
-                <label>Label
-                  <input id="otpOnbLabel" type="text" placeholder="Optional label" />
-                </label>
-                <label>Daily Cap
-                  <input id="otpOnbCap" type="number" min="1" max="50" value="5" />
-                </label>
-                <button class="btn btn-primary" id="otpOnbSendBtn" type="submit">Send Real SMS OTP</button>
-              </form>
+              <div class="otp-step-panel mt-16">
+                <span class="step-kicker">STEP 1 · SEND SMS CODE</span>
+                <form id="otpOnboardSendForm" class="otp-form mt-8">
+                  <label>Indian Mobile Number
+                    <div class="phone-input-group">
+                      <span class="cc-prefix">+91</span>
+                      <input id="otpOnbPhone" type="tel" maxlength="14" placeholder="9876543210" required />
+                    </div>
+                  </label>
+                  <label>Category
+                    <select id="otpOnbCategory">
+                      <option value="fresh">Fresh</option>
+                      <option value="used">Used</option>
+                      <option value="old">Old</option>
+                    </select>
+                  </label>
+                  <label>Label
+                    <input id="otpOnbLabel" type="text" placeholder="Optional label" />
+                  </label>
+                  <label>Daily Cap
+                    <input id="otpOnbCap" type="number" min="1" max="50" value="5" />
+                  </label>
+                  <button class="btn btn-primary" id="otpOnbSendBtn" type="submit">Send Real SMS OTP</button>
+                </form>
+              </div>
 
               <!-- Step 2: 6-Box OTP Code Input -->
-              <div class="otp-step2 hidden mt-16" id="otpOnbVerifyDrawer">
+              <div class="otp-step2 hidden mt-12" id="otpOnbVerifyDrawer">
                 <div class="row-between">
                   <div>
-                    <strong>Enter 6-digit Domino's SMS OTP sent to <code id="otpOnbTargetPhone">—</code></strong>
+                    <span class="step-kicker emerald">STEP 2 · VERIFY 6-DIGIT CODE</span>
+                    <div class="mt-8"><strong>Code sent to <code id="otpOnbTargetPhone">—</code></strong></div>
                     <small class="muted" id="otpOnbHint"></small>
                   </div>
                   <button class="btn btn-ghost btn-sm" id="otpOnbCancelBtn" type="button">Cancel</button>
@@ -529,10 +540,13 @@
 
             <div class="surface mt-16">
               <div class="row-between">
-                <h3>Active Session Pool</h3>
+                <div>
+                  <h3>Active Session Pool</h3>
+                  <div class="pool-stats mt-8" id="sessionPoolStats"></div>
+                </div>
                 <div class="btn-row">
-                  <button class="btn btn-outline btn-sm" id="closeIdleSessionsBtn" type="button">Close Idle Sessions</button>
-                  <button class="btn btn-cobalt btn-sm" id="checkAllSessionsBtn" type="button">Check All Sessions</button>
+                  <button class="btn btn-outline btn-sm" id="closeIdleSessionsBtn" type="button">Close Idle</button>
+                  <button class="btn btn-cobalt btn-sm" id="checkAllSessionsBtn" type="button">Check All</button>
                 </div>
               </div>
               <div class="tbl-wrap mt-12">
@@ -749,14 +763,38 @@
     </section>
   </main>
 
+  <!-- ==================== FLOATING CART BAR ==================== -->
+  <button class="floating-cart hidden" id="floatingCartBar" type="button">
+    <span class="fc-left"><strong id="fcCount">0 items</strong><small id="fcTotal">₹0</small></span>
+    <span class="fc-cta">View Cart →</span>
+  </button>
+
   <!-- ==================== MOBILE BOTTOM NAV ==================== -->
   <nav class="mob-nav" aria-label="Mobile navigation">
-    <button class="mob-btn active" data-view="menu" type="button">Order</button>
-    <button class="mob-btn" data-view="wallet" type="button">Wallet</button>
-    <button class="mob-btn" data-view="orders" type="button">Track</button>
-    <button class="mob-btn" data-view="profile" type="button">Profile</button>
-    <button class="mob-btn" data-view="support" type="button">Support</button>
-    <button class="mob-btn mob-admin hidden" data-view="admin" type="button">Admin</button>
+    <button class="mob-btn active" data-view="menu" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3v9l6 3"/></svg>
+      <span>Order</span>
+    </button>
+    <button class="mob-btn" data-view="wallet" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+      <span>Wallet</span>
+    </button>
+    <button class="mob-btn" data-view="orders" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>Track</span>
+    </button>
+    <button class="mob-btn" data-view="profile" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 14.5-4 16 0"/></svg>
+      <span>Profile</span>
+    </button>
+    <button class="mob-btn" data-view="support" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <span>Support</span>
+    </button>
+    <button class="mob-btn mob-admin hidden" data-view="admin" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Admin</span>
+    </button>
   </nav>
 
   <!-- ==================== MODALS ==================== -->

@@ -336,10 +336,24 @@ app.post('/api/location/resolve', async (req, res) => {
       });
     }
 
-    const menu = await syncLiveMenuForStore(resolved.store, {
-      forceRefresh: Boolean(forceRefresh),
-      userId: user?.id || 'guest'
-    });
+    let menu;
+    try {
+      menu = await syncLiveMenuForStore(resolved.store, {
+        forceRefresh: Boolean(forceRefresh),
+        userId: user?.id || 'guest'
+      });
+    } catch (menuErr) {
+      menu = {
+        source: 'live_mcp',
+        store: resolved.store,
+        items: [],
+        removedUnavailable: [],
+        priceChanges: [],
+        categories: [],
+        menuError: menuErr.message,
+        syncedAt: new Date().toISOString()
+      };
+    }
     res.json({
       connected: true,
       source: 'live_mcp',

@@ -803,16 +803,36 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
 
   const job = (async () => {
     const session = getAnyActiveSession();
+    const prevPrices = new Map((cached?.items || []).map((i) => [i.skuId, i.basePrice]));
     const allProducts = [];
+    let menuError = null;
     let page = 1;
     const maxPages = 8;
     while (page <= maxPages) {
-      const res = await callDominosTool('browse-menu', { showAll: true, page }, session, { userId });
-      const list = extractList(res.data);
-      if (!list.length) break;
-      allProducts.push(...list);
-      if (list.length < 15) break;
-      page += 1;
+      try {
+        const res = await callDominosTool('browse-menu', { showAll: true, page }, session, { userId });
+        const list = extractList(res.data);
+        if (!list.length) {
+          // If showAll page 1 returned categories instead of products, probe first few curatedCategoryIds
+          if (page === 1 && Array.isArray(res.data?.categories)) {
+            for (const cat of res.data.categories.slice(0, 8)) {
+              const cid = cat.curatedCategoryId || cat.categoryId || cat.id;
+              if (!cid) continue;
+              try {
+                const cRes = await callDominosTool('browse-menu', { curatedCategoryId: cid }, session, { userId });
+                allProducts.push(...extractList(cRes.data));
+              } catch {}
+            }
+          }
+          break;
+        }
+        allProducts.push(...list);
+        if (list.length < 15) break;
+        page += 1;
+      } catch (err) {
+        menuError = err.message;
+        break;
+      }
     }
 
     let combos = [];
@@ -832,9 +852,23 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
       rawCombos: combos,
       rawBestsellers: bestsellers
     });
+
+    // Track real-time price updates since previous store sync
+    const priceChanges = [];
+    for (const it of normalized.items) {
+      const oldPrice = prevPrices.get(it.skuId);
+      if (oldPrice !== undefined && oldPrice !== it.basePrice) {
+        priceChanges.push({ skuId: it.skuId, name: it.name, oldPrice, newPrice: it.basePrice });
+      }
+    }
+    normalized.priceChanges = priceChanges;
+    if (menuError && !normalized.items.length) normalized.menuError = menuError;
+
     await captureAndCacheMenuImages(normalized, userId);
-    store.state.menuCache[key] = normalized;
-    store.saveSoon();
+    if (normalized.items.length > 0 || !cached?.items?.length) {
+      store.state.menuCache[key] = normalized;
+      store.saveSoon();
+    }
     return { ...normalized, fromCache: false };
   })();
 

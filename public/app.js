@@ -181,6 +181,7 @@
     if (name === 'profile') loadProfile();
     if (name === 'support') loadSupportThreads(false);
     if (name === 'admin') loadAdminAll();
+    updateCartBadge();
   }
 
   function switchAdminTab(tabKey) {
@@ -401,6 +402,8 @@
     $('menuGrid').innerHTML = '';
     $('menuFilterBar').classList.add('hidden');
     $('unserviceableBox').classList.add('hidden');
+    $('syncStatsPill')?.classList.add('hidden');
+    $('syncRefreshBtn')?.classList.add('hidden');
     $('liveConnectState').classList.remove('hidden');
 
     const isCf = code === 'CLOUDFRONT_BLOCKED' || String(msg || '').includes('403');
@@ -440,6 +443,68 @@
     setConnBadge(isCf ? '403 · PROXY' : 'OFFLINE', false);
   }
 
+  function saveLastLocation(payload, geo) {
+    try {
+      const label = geo?.name || geo?.city || payload?.searchQuery || '';
+      localStorage.setItem(
+        'sdo_last_loc',
+        JSON.stringify({
+          payload,
+          label,
+          pincode: geo?.pincode || '',
+          lat: geo?.lat ?? payload?.lat ?? null,
+          lng: geo?.lng ?? payload?.lng ?? null,
+          savedAt: new Date().toISOString()
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function reconcileCartWithLiveMenu(menu) {
+    if (!state.cart.length || !menu || menu.menuError) return;
+    const liveItems = menu.items || [];
+    if (!liveItems.length) return;
+    const bySku = new Map(liveItems.map((i) => [String(i.skuId), i]));
+    let removedCount = 0;
+    let updatedCount = 0;
+    const nextCart = [];
+
+    for (const c of state.cart) {
+      const live = bySku.get(String(c.skuId));
+      if (!live) {
+        removedCount += 1;
+        continue;
+      }
+      const sizes = live.sizes || [];
+      const matchSize = sizes.find((s) => String(s.sizeId) === String(c.sizeId)) || sizes[0];
+      const crusts = live.crusts || [];
+      const matchCrust = crusts.find((cr) => getCrustName(cr) === c.crust);
+      const nextPrice = Number(matchSize?.price ?? live.basePrice ?? c.unitPrice) + getCrustPrice(matchCrust);
+      if (Math.abs(nextPrice - Number(c.unitPrice || 0)) > 0.001) {
+        updatedCount += 1;
+      }
+      nextCart.push({
+        ...c,
+        name: live.name || c.name,
+        image: live.image || c.image,
+        sizeId: matchSize ? matchSize.sizeId : c.sizeId,
+        sizeName: matchSize?.name || c.sizeName,
+        unitPrice: nextPrice
+      });
+    }
+
+    if (removedCount || updatedCount) {
+      state.cart = nextCart;
+      updateCartBadge();
+      const parts = [];
+      if (updatedCount) parts.push(`${updatedCount} item price${updatedCount > 1 ? 's' : ''} updated`);
+      if (removedCount) parts.push(`${removedCount} unavailable item${removedCount > 1 ? 's' : ''} removed`);
+      toast(`Live store sync: ${parts.join(', ')}.`, removedCount ? 'error' : 'info');
+    }
+  }
+
   async function resolveLocation(payload, forceRefresh = false) {
     if (payload?.searchQuery) state.lastQuery = payload.searchQuery;
     state.lastResolvePayload = payload;
@@ -453,16 +518,27 @@
       state.store = data.store;
       state.menu = data.menu;
       state.source = data.source;
+      saveLastLocation(payload, data.geo);
       if (data.geo) showGeoReadout(data.geo);
+      if (data.store?.deliverable && data.menu) reconcileCartWithLiveMenu(data.menu);
       renderStoreAndMenu();
       populateProfileBulkSelector();
       if (!forceRefresh) {
         if (data.store?.deliverable) toast(`Live store connected: ${data.store.name}`, 'success');
         else toast("Domino's doesn't deliver to this location yet.", 'error');
+      } else if (data.store?.deliverable) {
+        const changes = (data.menu?.priceChanges || []).length;
+        toast(
+          changes
+            ? `Prices refreshed — ${changes} live price change${changes > 1 ? 's' : ''} detected.`
+            : 'Live menu & prices are up to date.',
+          'success'
+        );
       }
     } catch (err) {
       const geo = err.data?.geo || null;
       const code = err.data?.code || (String(err.message).includes('403') ? 'CLOUDFRONT_BLOCKED' : 'OFFLINE');
+      saveLastLocation(payload, geo);
       renderLiveConnectionError(err.message, geo, code);
       if (!forceRefresh) toast(err.message, 'error');
     }
@@ -487,6 +563,41 @@
     return typeof c === 'object' ? Number(c?.price || 0) : 0;
   }
 
+  function changeSkuCartQty(skuId, delta) {
+    const item = (state.menu?.items || []).find((i) => String(i.skuId) === String(skuId));
+    if (delta < 0) {
+      for (let i = state.cart.length - 1; i >= 0; i -= 1) {
+        if (String(state.cart[i].skuId) === String(skuId)) {
+          state.cart[i].quantity -= 1;
+          if (state.cart[i].quantity <= 0) state.cart.splice(i, 1);
+          break;
+        }
+      }
+    } else if (delta > 0 && item) {
+      const existing = state.cart.find((c) => String(c.skuId) === String(skuId));
+      if (existing) {
+        existing.quantity = Math.min(20, existing.quantity + 1);
+      } else {
+        const sz = (item.sizes || [])[0];
+        const cr = (item.crusts || [])[0];
+        state.bulkDraftLegs = null;
+        state.cart.push({
+          skuId: item.skuId,
+          name: item.name,
+          menuType: item.menuType,
+          sizeId: sz?.sizeId || '',
+          sizeName: sz?.name || 'Standard',
+          crust: getCrustName(cr),
+          quantity: 1,
+          unitPrice: Number(sz?.price ?? item.basePrice ?? 0) + getCrustPrice(cr),
+          image: item.image
+        });
+      }
+    }
+    updateCartBadge();
+    renderStoreAndMenu();
+  }
+
   function renderStoreAndMenu() {
     const s = state.store;
     const m = state.menu;
@@ -494,9 +605,27 @@
     const deliverable = Boolean(s?.deliverable);
 
     setConnBadge(deliverable ? 'LIVE STORE' : 'NO DELIVERY', deliverable);
-    $('syncLed').className = deliverable ? 'status-led' : 'status-led err';
-    $('syncChip').className = deliverable ? 'sync-chip' : 'sync-chip warn';
-    $('syncChip').textContent = deliverable ? 'Live auto-sync' : 'Unavailable';
+    $('syncLed').className = deliverable ? (m?.menuError && !(m?.items || []).length ? 'status-led warn' : 'status-led') : 'status-led err';
+    $('syncChip').className = deliverable ? (m?.menuError && !(m?.items || []).length ? 'sync-chip warn' : 'sync-chip') : 'sync-chip warn';
+    $('syncChip').textContent = deliverable ? (m?.menuError && !(m?.items || []).length ? 'Menu error' : 'Live auto-sync') : 'Unavailable';
+    $('syncRefreshBtn')?.classList.toggle('hidden', !deliverable);
+
+    const statsPill = $('syncStatsPill');
+    if (statsPill) {
+      const hiddenCount = (m?.removedUnavailable || []).length;
+      const priceDeltas = (m?.priceChanges || []).length;
+      const parts = [];
+      if (hiddenCount) parts.push(`${hiddenCount} unavailable hidden`);
+      if (priceDeltas) parts.push(`${priceDeltas} price update${priceDeltas > 1 ? 's' : ''}`);
+      if (deliverable && parts.length) {
+        statsPill.textContent = parts.join(' · ');
+        statsPill.className = priceDeltas ? 'pill-tag cobalt' : 'pill-tag';
+        statsPill.classList.remove('hidden');
+      } else {
+        statsPill.classList.add('hidden');
+      }
+    }
+
     $('openCartBtn').disabled = !deliverable && state.cart.length === 0;
 
     if (s) {
@@ -506,7 +635,9 @@
         : 'Not deliverable here';
       $('syncStoreTitle').textContent = deliverable ? s.name : 'Delivery unavailable at this location';
       $('syncStoreDetail').textContent = deliverable
-        ? `Showing ${m?.items?.length || 0} live available items · Prices & stock sync automatically (${fmtTime(m?.syncedAt)})`
+        ? m?.menuError && !(m?.items || []).length
+          ? `Store connected, but live menu fetch returned an error: ${m.menuError}`
+          : `Showing ${m?.items?.length || 0} live available items · Prices & stock sync automatically (${fmtTime(m?.syncedAt)})`
         : 'Try searching another nearby landmark or 6-digit pincode.';
       $('heroEtaLabel').textContent = deliverable && s.etaMinutes ? `${s.etaMinutes} min ETA` : 'Live Store Sync';
       $('heroStoreBadge').textContent = deliverable ? `Store ${s.storeId}` : 'Unavailable';
@@ -517,9 +648,23 @@
     }
 
     $('unserviceableBox').classList.toggle('hidden', deliverable);
-    $('menuFilterBar').classList.toggle('hidden', !deliverable);
+    $('menuFilterBar').classList.toggle('hidden', !deliverable || !(m?.items || []).length);
     if (!deliverable) {
       $('menuGrid').innerHTML = '';
+      return;
+    }
+
+    if (!(m?.items || []).length && m?.menuError) {
+      $('menuGrid').innerHTML = `
+        <div class="surface empty-card menu-grid-span">
+          <span class="setup-badge">MENU SYNC ERROR</span>
+          <h3>Store ${esc(s.storeId)} is deliverable, but the live menu couldn't load</h3>
+          <p class="muted">${esc(m.menuError)}</p>
+          <button class="btn btn-primary mt-12" id="menuErrorRetryBtn" type="button">↻ Retry Menu Sync</button>
+        </div>`;
+      $('menuErrorRetryBtn')?.addEventListener('click', () =>
+        resolveLocation(state.lastResolvePayload || { searchQuery: s.storeId }, true)
+      );
       return;
     }
 
@@ -549,34 +694,63 @@
     });
 
     if (!items.length) {
-      $('menuGrid').innerHTML = `<div class="surface"><p class="muted">No items match your search at this store.</p></div>`;
+      $('menuGrid').innerHTML = `<div class="surface menu-grid-span"><p class="muted">${
+        (m?.items || []).length
+          ? 'No items match your filter at this store.'
+          : 'This store returned zero available items right now. Try refreshing prices in a moment.'
+      }</p></div>`;
       return;
     }
 
+    const qtyBySku = new Map();
+    for (const c of state.cart) {
+      const k = String(c.skuId);
+      qtyBySku.set(k, (qtyBySku.get(k) || 0) + Number(c.quantity || 0));
+    }
+
     $('menuGrid').innerHTML = items
-      .map(
-        (it) => `
+      .map((it) => {
+        const sizeCount = (it.sizes || []).length;
+        const inCartQty = qtyBySku.get(String(it.skuId)) || 0;
+        const actionHtml = inCartQty
+          ? `<div class="mc-actions">
+               ${sizeCount > 1 ? `<button class="btn btn-outline btn-sm" data-add-sku="${esc(it.skuId)}" type="button" title="Choose another size or crust">Options</button>` : ''}
+               <div class="qty-stepper">
+                 <button type="button" data-qty-dec="${esc(it.skuId)}" aria-label="Remove one">−</button>
+                 <span>${inCartQty}</span>
+                 <button type="button" data-qty-inc="${esc(it.skuId)}" aria-label="Add one">+</button>
+               </div>
+             </div>`
+          : `<button class="btn btn-primary btn-sm" data-add-sku="${esc(it.skuId)}" type="button">${sizeCount > 1 ? 'Customize' : '+ Add'}</button>`;
+        return `
       <article class="menu-card">
         <div class="mc-img">
           <img src="${esc(it.image || '/images/margherita.jpg')}" alt="${esc(it.name)}" loading="lazy" onerror="this.src='/images/margherita.jpg'" />
           <span class="veg-dot ${it.isVeg ? '' : 'nv'}" title="${it.isVeg ? 'Veg' : 'Non-Veg'}"></span>
           ${it.isBestseller ? '<span class="best-tag">Bestseller</span>' : ''}
+          ${sizeCount > 1 ? `<span class="size-pill">${sizeCount} sizes</span>` : ''}
         </div>
         <div class="mc-body">
           <h3>${esc(it.name)}</h3>
           <p>${esc(it.description || '')}</p>
           <div class="mc-foot">
             <span class="price">${inr(it.basePrice)}</span>
-            <button class="btn btn-primary btn-sm" data-add-sku="${esc(it.skuId)}" type="button">${(it.sizes || []).length > 1 ? 'Customize' : '+ Add'}</button>
+            ${actionHtml}
           </div>
         </div>
-      </article>`
-      )
+      </article>`;
+      })
       .join('');
 
     $('menuGrid')
       .querySelectorAll('[data-add-sku]')
       .forEach((btn) => btn.addEventListener('click', () => openCustomizer(btn.dataset.addSku)));
+    $('menuGrid')
+      .querySelectorAll('[data-qty-dec]')
+      .forEach((btn) => btn.addEventListener('click', () => changeSkuCartQty(btn.dataset.qtyDec, -1)));
+    $('menuGrid')
+      .querySelectorAll('[data-qty-inc]')
+      .forEach((btn) => btn.addEventListener('click', () => changeSkuCartQty(btn.dataset.qtyInc, 1)));
   }
 
   // ---------- Customizer & Cart ----------
@@ -633,14 +807,23 @@
       image: item.image
     });
     updateCartBadge();
+    if (state.store?.deliverable) renderStoreAndMenu();
     closeModal('customizeModal');
     toast(`Added ${qty}× ${item.name} to cart`, 'success');
   }
 
   function updateCartBadge() {
     const count = state.cart.reduce((s, i) => s + i.quantity, 0);
+    const total = state.cart.reduce((s, i) => s + i.unitPrice * i.quantity, 0);
     $('cartCountLabel').textContent = String(count);
     $('openCartBtn').disabled = !state.store?.deliverable && count === 0;
+    const fc = $('floatingCartBar');
+    if (fc) {
+      const onAdmin = $('viewAdmin')?.classList.contains('active');
+      fc.classList.toggle('hidden', count === 0 || Boolean(onAdmin));
+      if ($('fcCount')) $('fcCount').textContent = `${count} item${count === 1 ? '' : 's'}`;
+      if ($('fcTotal')) $('fcTotal').textContent = inr(total);
+    }
   }
 
   // ---------- Profile & Bulk Order Option ----------
@@ -781,6 +964,7 @@
           b.addEventListener('click', () => {
             state.cart.splice(Number(b.dataset.rmCart), 1);
             updateCartBadge();
+            if (state.store?.deliverable) renderStoreAndMenu();
             renderCheckoutModal();
           })
         );
@@ -1205,6 +1389,22 @@
     try {
       const data = await api('/api/admin/accounts');
       const accs = data.accounts || [];
+      const statsEl = $('sessionPoolStats');
+      if (statsEl) {
+        const countBy = (fn) => accs.filter(fn).length;
+        const activeN = countBy((a) => a.status === 'active');
+        const needsOtpN = countBy((a) => ['pending_otp', 'needs_otp', 'otp_sent', 'logged_out'].includes(String(a.status || '').toLowerCase()));
+        const expiredN = countBy((a) => String(a.status || '').toLowerCase() === 'expired');
+        const coolN = countBy((a) => ['cooldown', 'busy', 'locked'].includes(String(a.status || '').toLowerCase()));
+        const pills = [
+          `<span class="pool-pill active">${activeN} Active</span>`,
+          `<span class="pool-pill warn">${needsOtpN} Needs OTP</span>`,
+          expiredN ? `<span class="pool-pill err">${expiredN} Expired</span>` : '',
+          coolN ? `<span class="pool-pill warn">${coolN} Cooldown/Busy</span>` : '',
+          `<span class="pool-pill">${accs.length} Total</span>`
+        ].filter(Boolean);
+        statsEl.innerHTML = pills.join('');
+      }
       $('runnerAccountSelect').innerHTML =
         `<option value="">(No session)</option>` +
         accs.map((a) => `<option value="${esc(a.id)}">${esc(a.label)} — ${esc(a.phone)}</option>`).join('');
@@ -1494,10 +1694,11 @@
       state.proxyConfigured = Boolean(s.proxyConfigured);
 
       const pill = $('otpProxyStatusPill');
-      if (pill) {
+      if (pill && !String(pill.textContent || '').startsWith('Exit:')) {
         pill.className = state.proxyEnabled ? 'pill-tag cobalt' : 'pill-tag';
         pill.textContent = state.proxyEnabled ? 'Proxy Enabled' : 'Direct Mode (No Proxy)';
       }
+      refreshEgressPill();
 
       $('cfgMcpEndpoint').value = s.mcpEndpoint || '';
       $('cfgProxyUrl').value = s.proxyUrlPreview || '';
@@ -1888,6 +2089,15 @@
       renderCheckoutModal();
       openModal('checkoutModal');
     });
+    $('floatingCartBar')?.addEventListener('click', () => {
+      state.bulkDraftLegs = null;
+      renderCheckoutModal();
+      openModal('checkoutModal');
+    });
+    $('syncRefreshBtn')?.addEventListener('click', () => {
+      const target = state.lastResolvePayload || (state.store?.storeId ? { searchQuery: state.store.storeId } : null);
+      if (target) resolveLocation(target, true);
+    });
     $('clearBulkDraftBtn').addEventListener('click', () => {
       state.bulkDraftLegs = null;
       renderCheckoutModal();
@@ -2038,6 +2248,16 @@
     $('adminRefreshAllBtn').addEventListener('click', loadAdminAll);
     $('runHealthCheckBtn').addEventListener('click', loadAdminHealthCheck);
     $('otpFixProxyBtn').addEventListener('click', () => switchAdminTab('connections'));
+    $('otpRefreshEgressBtn')?.addEventListener('click', async () => {
+      const btn = $('otpRefreshEgressBtn');
+      btn.disabled = true;
+      try {
+        await refreshEgressPill(true);
+        toast('Exit IP refreshed.', 'info');
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     function showOtpRaw(obj) {
       const el = $('otpRawResponseBox');
@@ -2423,13 +2643,30 @@
   // ---------- Boot ----------
   async function init() {
     bindEvents();
+    try {
+      const saved = JSON.parse(localStorage.getItem('sdo_last_loc') || 'null');
+      if (saved?.label) {
+        $('heroLocationInput').value = saved.label;
+        state.lastResolvePayload = saved.payload || { searchQuery: saved.label };
+        if (saved.lat !== null && saved.lng !== null && Number.isFinite(Number(saved.lat))) {
+          showGeoReadout({
+            name: saved.label,
+            pincode: saved.pincode || '',
+            lat: Number(saved.lat),
+            lng: Number(saved.lng)
+          });
+        }
+      }
+    } catch {
+      // ignore invalid saved location
+    }
     await loadSession();
     try {
       const h = await api('/api/health');
-      if (h.proxyEnabled && h.activeSessions > 0) {
+      if (h.activeSessions > 0) {
         $('syncLed').className = 'status-led';
         $('syncChip').className = 'sync-chip';
-        $('syncChip').textContent = 'Ready · Live MCP';
+        $('syncChip').textContent = h.proxyEnabled ? 'Ready · Proxy MCP' : 'Ready · Live MCP';
         setConnBadge('READY', true);
       } else {
         setConnBadge(h.proxyEnabled ? 'ADD OTP' : 'DIRECT', false);
