@@ -49,6 +49,8 @@ import {
   dispatchOrderBatch,
   pauseBatch,
   retryLeg,
+  buildCartForLeg,
+  applyManualGiftCardToLeg,
   syncLiveOrderTracking,
   isBatchActive,
   getEngineTelemetry,
@@ -1103,6 +1105,33 @@ app.post('/api/admin/orders/:id/legs/:legId/retry', requireAdmin, async (req, re
   }
 });
 
+app.post('/api/admin/orders/:id/legs/:legId/build-cart', requireAdmin, async (req, res) => {
+  try {
+    const out = await buildCartForLeg(req.params.id, req.params.legId, {
+      accountId: req.body?.accountId || null,
+      applyDefaultPromo: Boolean(req.body?.applyDefaultPromo),
+      promoCode: req.body?.promoCode || ''
+    });
+    res.status(out.ok ? 200 : 400).json(out);
+  } catch (err) {
+    res.status(err.code === 'SESSION_REQUIRED' ? 401 : 400).json({ error: err.message, code: err.code || 'CART_BUILD_ERR' });
+  }
+});
+
+app.post('/api/admin/orders/:id/legs/:legId/apply-gift-card-manual', requireAdmin, async (req, res) => {
+  try {
+    const out = await applyManualGiftCardToLeg(req.params.id, req.params.legId, {
+      giftCardId: req.body?.giftCardId || null,
+      appliedAmount: req.body?.appliedAmount,
+      placeRemaining: Boolean(req.body?.placeRemaining),
+      paymentMode: req.body?.paymentMode || 'UPI'
+    });
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.patch('/api/admin/orders/:id/tracking', requireAdmin, (req, res) => {
   const order = store.state.orders.find((o) => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
@@ -1671,9 +1700,37 @@ app.post('/api/admin/gift-cards/:id/check-balance', requireAdmin, async (req, re
   if (!gc) return res.status(404).json({ error: 'Gift card not found.' });
   const resp = await runGiftCardAdapter({ action: 'balance', code: gc.code, pin: gc.pin });
   gc.lastCheckedAt = new Date().toISOString();
-  gc.history.unshift({ at: gc.lastCheckedAt, event: resp.ok ? 'BALANCE_CHECK_OK' : 'BALANCE_CHECK_ERR', note: resp.message || `HTTP ${resp.status}` });
+  if (resp.ok && typeof resp.parsedBalance === 'number' && Number.isFinite(resp.parsedBalance)) {
+    gc.balance = Math.max(0, Math.round(resp.parsedBalance * 100) / 100);
+    if (gc.balance <= 0) gc.status = 'depleted';
+    else if (gc.status === 'depleted') gc.status = 'available';
+  }
+  gc.history.unshift({
+    at: gc.lastCheckedAt,
+    event: resp.ok ? 'BALANCE_CHECK_OK' : 'BALANCE_CHECK_ERR',
+    note: resp.message || `HTTP ${resp.status || 'ERR'}`
+  });
   store.save();
   res.json({ ...resp, giftCard: store.sanitizeGiftCardForAdmin(gc) });
+});
+app.get('/api/admin/gift-cards/:id/reveal-pin', requireAdmin, (req, res) => {
+  const gc = store.state.giftCards.find((g) => g.id === req.params.id);
+  if (!gc) return res.status(404).json({ error: 'Gift card not found.' });
+  res.json({ ok: true, id: gc.id, code: gc.code, pin: gc.pin || '', balance: gc.balance });
+});
+app.post('/api/admin/gift-cards/test-adapter', requireAdmin, async (req, res) => {
+  const { action, code, pin, amount, cartId, storeId, accountId } = req.body || {};
+  const acc = accountId ? store.state.accounts.find((a) => a.id === accountId) : null;
+  const resp = await runGiftCardAdapter({
+    action: action === 'apply' ? 'apply' : 'balance',
+    code: String(code || '').trim(),
+    pin: String(pin || '').trim(),
+    amount: amount !== undefined && amount !== '' ? Number(amount) : undefined,
+    cartId: String(cartId || acc?.cartId || '').trim(),
+    storeId: String(storeId || acc?.selectedStore?.storeId || '').trim(),
+    sessionToken: acc?.sessionToken || ''
+  });
+  res.status(resp.ok ? 200 : resp.status && resp.status >= 400 ? resp.status : 400).json(resp);
 });
 app.delete('/api/admin/gift-cards/:id', requireAdmin, (req, res) => {
   store.state.giftCards = store.state.giftCards.filter((g) => g.id !== req.params.id);
@@ -1836,7 +1893,24 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       sessionStrategy: ['least_used', 'round_robin', 'category_priority'].includes(b.bulkDefaults.sessionStrategy) ? b.bulkDefaults.sessionStrategy : 'least_used'
     };
   }
-  if (b.webAdapters) s.webAdapters = { ...s.webAdapters, ...b.webAdapters };
+  if (b.webAdapters) {
+    const wa = { ...s.webAdapters, ...b.webAdapters };
+    if (wa.giftCardMethod) {
+      const m = String(wa.giftCardMethod).toUpperCase();
+      wa.giftCardMethod = ['GET', 'POST', 'PUT'].includes(m) ? m : 'POST';
+    }
+    if (wa.giftCardHeadersJson !== undefined && String(wa.giftCardHeadersJson).trim()) {
+      try {
+        const parsed = JSON.parse(wa.giftCardHeadersJson);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Must be a JSON object');
+        }
+      } catch (err) {
+        return res.status(400).json({ error: `Invalid Gift Card Headers JSON: ${err.message}` });
+      }
+    }
+    s.webAdapters = wa;
+  }
   resetProxyAgent();
   closeMcpTransportSession();
   store.save();

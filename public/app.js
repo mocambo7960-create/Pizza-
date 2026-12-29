@@ -2708,8 +2708,12 @@
 
   async function loadAdminOrders() {
     try {
-      const data = await api('/api/admin/orders');
+      const [data, gcData] = await Promise.all([
+        api('/api/admin/orders'),
+        api('/api/admin/gift-cards').catch(() => ({ giftCards: [] }))
+      ]);
       const orders = data.orders || [];
+      const availGcs = (gcData.giftCards || []).filter((g) => g.status === 'available' && g.balance > 0);
       if (!orders.length) {
         $('adminOrdersList').innerHTML =
           '<div class="surface"><p class="muted">No orders yet. Customer orders and Profile bulk orders appear here for payment approval &amp; live dispatch.</p></div>';
@@ -2753,8 +2757,16 @@
           </div>
           <div class="legs-grid">
             ${(o.legs || [])
-              .map(
-                (l) => `
+              .map((l) => {
+                const canMutate = !l.dominosOrderId && !['DELIVERED', 'CANCELLED'].includes(l.status);
+                const cs = l.cartSummary || null;
+                const gcOpts = availGcs
+                  .map(
+                    (g) =>
+                      `<option value="${esc(g.id)}" data-bal="${esc(g.balance)}">****${esc(String(g.code).slice(-4))} (₹${Number(g.balance).toFixed(0)})</option>`
+                  )
+                  .join('');
+                return `
               <div class="leg-card">
                 <div class="row-between"><strong>${esc(l.label)}</strong>${statusBadge(l.status)}</div>
                 ${stepProgressBar(l.status)}
@@ -2762,12 +2774,43 @@
                 <div class="secret-box">
                   SESSION: ${esc(l.assignedAccountLabel || 'unassigned')} [${esc(l.assignedAccountCategory || l.preferredCategory)}]<br/>
                   PROMO: ${esc(l.hiddenPromoCode || 'none')} (-${inr(l.hiddenPromoDiscount || 0)}) · GC: ${l.hiddenGiftCardCode ? `****${esc(l.hiddenGiftCardCode.slice(-4))} (${inr(l.hiddenGiftCardAmount)})` : 'none'}
+                  ${
+                    l.dominosCartId
+                      ? `<br/>CART: <code>${esc(l.dominosCartId)}</code> · Live Total: <strong>${inr2(l.liveCartGrandTotal || 0)}</strong>${cs?.subTotal != null ? ` (Sub ${inr2(cs.subTotal)}` : ''}${cs?.tax != null ? ` · Tax ${inr2(cs.tax)}` : ''}${cs?.discount ? ` · Disc -${inr2(cs.discount)}` : ''}${cs?.subTotal != null ? ')' : ''}${cs?.appliedPromo ? ` · Promo ${esc(cs.appliedPromo)}` : ''}`
+                      : ''
+                  }
+                  ${cs?.storeBindWarning ? `<br/><span style="color:#b45309">Store bind note: ${esc(cs.storeBindWarning)}</span>` : ''}
+                  ${l.cartError ? `<br/><span style="color:#b91c1c">Cart error: ${esc(l.cartError)}</span>` : ''}
                 </div>
                 ${l.dominosOrderId ? `<div>Domino's ID: <code>#${esc(l.dominosOrderId)}</code></div>` : ''}
                 ${l.riderPhone ? `<div class="rider-card"><span>${esc(l.riderName || 'Rider')}</span><span>${esc(l.riderPhone)}</span></div>` : ''}
-                <button class="btn btn-outline btn-sm" data-retry-order="${esc(o.id)}" data-retry-leg="${esc(l.id)}" type="button" ${l.dominosOrderId || ['DELIVERED', 'CANCELLED'].includes(l.status) ? 'disabled' : ''}>Retry w/ Fresh Session</button>
-              </div>`
-              )
+                <div class="btn-row mt-8">
+                  <button class="btn btn-cobalt btn-sm" data-build-cart-order="${esc(o.id)}" data-build-cart-leg="${esc(l.id)}" type="button" ${canMutate ? '' : 'disabled'}>Build Cart Only</button>
+                  <button class="btn btn-outline btn-sm" data-retry-order="${esc(o.id)}" data-retry-leg="${esc(l.id)}" type="button" ${canMutate ? '' : 'disabled'}>Retry w/ Fresh Session</button>
+                </div>
+                ${
+                  canMutate && (l.dominosCartId || l.awaitingManualGiftCard) && availGcs.length
+                    ? `<div class="addr-editor mt-8" style="padding:10px">
+                        <small class="muted"><strong>Manual Gift Card Apply</strong> (no HAR URL needed)</small>
+                        <div class="inline-row mt-8" style="flex-wrap:wrap">
+                          <select data-mgc-card="${esc(l.id)}" style="min-width:140px">${gcOpts}</select>
+                          <input data-mgc-amt="${esc(l.id)}" type="number" min="1" step="0.01" placeholder="Amt ₹" value="${esc(Math.min(Number(l.liveCartGrandTotal || availGcs[0].balance), availGcs[0].balance))}" style="width:92px" />
+                          <select data-mgc-mode="${esc(l.id)}" title="Remainder payment mode">
+                            <option value="UPI">Rem: UPI</option>
+                            <option value="CASH">Rem: CASH/COD</option>
+                            <option value="WALLET_ONLY">Full: Wallet/GC</option>
+                          </select>
+                        </div>
+                        <div class="btn-row mt-8">
+                          <button class="btn btn-outline btn-sm" data-mgc-copy="${esc(l.id)}" type="button">Copy Card/PIN</button>
+                          <button class="btn btn-outline btn-sm" data-mgc-save="${esc(l.id)}" data-mgc-order="${esc(o.id)}" type="button">Record GC</button>
+                          <button class="btn btn-emerald btn-sm" data-mgc-place="${esc(l.id)}" data-mgc-order="${esc(o.id)}" type="button">Apply GC &amp; Place</button>
+                        </div>
+                      </div>`
+                    : ''
+                }
+              </div>`;
+              })
               .join('')}
           </div>
         </div>`;
@@ -2817,6 +2860,79 @@
             }
           })
         );
+      $('adminOrdersList')
+        .querySelectorAll('[data-build-cart-leg]')
+        .forEach((b) =>
+          b.addEventListener('click', async () => {
+            try {
+              b.disabled = true;
+              const r = await api(`/api/admin/orders/${b.dataset.buildCartOrder}/legs/${b.dataset.buildCartLeg}/build-cart`, {
+                method: 'POST',
+                body: { applyDefaultPromo: false }
+              });
+              toast(
+                r.ok
+                  ? `Live cart built! ID: ${r.cartSummary?.cartId || 'ok'} · ₹${r.cartSummary?.grandTotal || 0}`
+                  : r.error || 'Cart build failed.',
+                r.ok ? 'success' : 'error'
+              );
+              loadAdminOrders();
+            } catch (err) {
+              toast(err.message, 'error');
+              loadAdminOrders();
+            } finally {
+              b.disabled = false;
+            }
+          })
+        );
+      $('adminOrdersList')
+        .querySelectorAll('[data-mgc-copy]')
+        .forEach((b) =>
+          b.addEventListener('click', async () => {
+            const lid = b.dataset.mgcCopy;
+            const sel = document.querySelector(`[data-mgc-card="${lid}"]`);
+            if (!sel?.value) return;
+            try {
+              const r = await api(`/api/admin/gift-cards/${sel.value}/reveal-pin`);
+              const txt = `Card: ${r.code}${r.pin ? ` | PIN: ${r.pin}` : ''} | Bal: ₹${r.balance}`;
+              if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(txt);
+              toast('Card number & PIN copied to clipboard.', 'success');
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          })
+        );
+      const handleManualGc = async (btn, placeRemaining) => {
+        const lid = placeRemaining ? btn.dataset.mgcPlace : btn.dataset.mgcSave;
+        const oid = btn.dataset.mgcOrder;
+        const giftCardId = document.querySelector(`[data-mgc-card="${lid}"]`)?.value || '';
+        const appliedAmount = Number(document.querySelector(`[data-mgc-amt="${lid}"]`)?.value || 0);
+        const paymentMode = document.querySelector(`[data-mgc-mode="${lid}"]`)?.value || 'UPI';
+        if (!giftCardId || appliedAmount <= 0) return toast('Select a card and enter applied amount > ₹0.', 'error');
+        try {
+          btn.disabled = true;
+          const r = await api(`/api/admin/orders/${oid}/legs/${lid}/apply-gift-card-manual`, {
+            method: 'POST',
+            body: { giftCardId, appliedAmount, placeRemaining, paymentMode }
+          });
+          toast(
+            r.placed ? `Gift card recorded & order placed (#${r.dominosOrderId})!` : 'Manual gift card recorded on leg.',
+            'success'
+          );
+          loadAdminOrders();
+          loadAdminGiftCards();
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      };
+      $('adminOrdersList')
+        .querySelectorAll('[data-mgc-save]')
+        .forEach((b) => b.addEventListener('click', () => handleManualGc(b, false)));
+      $('adminOrdersList')
+        .querySelectorAll('[data-mgc-place]')
+        .forEach((b) => b.addEventListener('click', () => handleManualGc(b, true)));
       $('adminOrdersList')
         .querySelectorAll('[data-retry-leg]')
         .forEach((b) =>
@@ -2996,6 +3112,8 @@
       $('cfgGcBalUrl').value = s.webAdapters.giftCardBalanceUrl || '';
       $('cfgGcApplyUrl').value = s.webAdapters.giftCardApplyUrl || '';
       $('cfgLogoutUrl').value = s.webAdapters.logoutUrl || '';
+      if ($('cfgGcMethod')) $('cfgGcMethod').value = s.webAdapters.giftCardMethod || 'POST';
+      if ($('cfgGcHeadersJson')) $('cfgGcHeadersJson').value = s.webAdapters.giftCardHeadersJson || '{}';
 
       state.mcpTools = data.mcpTools || [];
       if ($('mcpCardTitle')) {
@@ -3126,6 +3244,7 @@
                 <td>${esc(g.assignedOrderId || '—')}</td>
                 <td>${esc(g.expiresAt)}</td>
                 <td><div class="btn-row">
+                  <button class="btn btn-outline btn-sm" data-gc-copy="${esc(g.id)}" type="button">Copy PIN</button>
                   <button class="btn btn-outline btn-sm" data-gc-check="${esc(g.id)}" type="button">Check</button>
                   <button class="btn btn-danger btn-sm" data-gc-del="${esc(g.id)}" type="button">&times;</button>
                 </div></td>
@@ -3133,6 +3252,20 @@
             )
             .join('')
         : '<tr><td colspan="7" class="muted">No gift cards added yet.</td></tr>';
+      $('adminGcBody')
+        .querySelectorAll('[data-gc-copy]')
+        .forEach((b) =>
+          b.addEventListener('click', async () => {
+            try {
+              const r = await api(`/api/admin/gift-cards/${b.dataset.gcCopy}/reveal-pin`);
+              const txt = `Card: ${r.code}${r.pin ? ` | PIN: ${r.pin}` : ''} | Bal: ₹${r.balance}`;
+              if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(txt);
+              toast('Card & PIN copied.', 'success');
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          })
+        );
       $('adminGcBody')
         .querySelectorAll('[data-gc-check]')
         .forEach((b) =>
@@ -4041,6 +4174,32 @@
       }
     });
 
+    $('gcTestForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const out = $('gcTestOutput');
+      if (out) {
+        out.classList.remove('hidden');
+        out.textContent = 'Running live gift card adapter test...';
+      }
+      try {
+        const res = await api('/api/admin/gift-cards/test-adapter', {
+          method: 'POST',
+          body: {
+            action: $('gcTestAction')?.value || 'balance',
+            code: $('gcTestCode')?.value.trim() || '',
+            pin: $('gcTestPin')?.value.trim() || '',
+            cartId: $('gcTestCartId')?.value.trim() || '',
+            amount: $('gcTestAmount')?.value ? Number($('gcTestAmount').value) : undefined
+          }
+        });
+        if (out) out.textContent = JSON.stringify(res, null, 2);
+        toast(res.message || 'Adapter test succeeded.', res.ok ? 'success' : 'error');
+      } catch (err) {
+        if (out) out.textContent = JSON.stringify({ ok: false, error: err.message }, null, 2);
+        toast(err.message, 'error');
+      }
+    });
+
     $('adminUpiForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
@@ -4057,6 +4216,15 @@
     $('adminSettingsForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const rawProxy = $('cfgProxyUrl').value.trim();
+      const rawGcHeaders = $('cfgGcHeadersJson') ? $('cfgGcHeadersJson').value.trim() || '{}' : '{}';
+      try {
+        const parsedHeaders = JSON.parse(rawGcHeaders);
+        if (!parsedHeaders || typeof parsedHeaders !== 'object' || Array.isArray(parsedHeaders)) {
+          throw new Error('Must be a JSON object');
+        }
+      } catch (hdrErr) {
+        return toast(`Invalid Gift Card Headers JSON: ${hdrErr.message}`, 'error');
+      }
       try {
         await api('/api/admin/settings', {
           method: 'PUT',
@@ -4084,6 +4252,8 @@
             webAdapters: {
               giftCardBalanceUrl: $('cfgGcBalUrl').value.trim(),
               giftCardApplyUrl: $('cfgGcApplyUrl').value.trim(),
+              giftCardMethod: $('cfgGcMethod') ? $('cfgGcMethod').value : 'POST',
+              giftCardHeadersJson: rawGcHeaders,
               logoutUrl: $('cfgLogoutUrl').value.trim()
             }
           }

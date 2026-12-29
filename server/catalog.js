@@ -103,8 +103,8 @@ export const MCP_TOOLS_SPEC = [
     category: 'Cart',
     safety: 'mutating',
     requiresSession: true,
-    description: 'Creates cart with skuId, quantity, sizeId, menuType (MAIN/LOYALTY/DYNAMIC_COMBO), optional promoCode, applyDefaultPromo, and useWallet.',
-    sampleArgs: { items: [{ skuId: '<skuId>', quantity: 1, sizeId: 2, menuType: 'MAIN' }], applyDefaultPromo: false, useWallet: false }
+    description: 'Creates cart with nested cartItems.cartItems[] (all 6 item fields required), string storeId/latitude/longitude, optional promoCode, applyDefaultPromo, and useWallet.',
+    sampleArgs: { storeId: '<storeId>', latitude: '<lat>', longitude: '<lng>', cartItems: { cartItems: [{ skuId: '<variantSkuId>', sizeId: '2', menuType: 'MAIN', quantity: 1, toppings: [], childItems: [] }] }, applyDefaultPromo: false, useWallet: false }
   },
   {
     name: 'place-order',

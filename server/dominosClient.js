@@ -1336,8 +1336,14 @@ async function obtainCartIdForSession(session, meta = {}) {
   // 4) Initialize a brand-new real cart using exact Domino's nested schema: { storeId, latitude, longitude, cartItems: { cartItems: [] } }
   const initArgs = buildInitArgs();
   if (initArgs.storeId && initArgs.latitude && initArgs.longitude) {
-    if ((await runProbe('initialize-shopping-cart', initArgs)).stopped) {
+    const preLen = probeLog.length;
+    const initRes = await runProbe('initialize-shopping-cart', initArgs);
+    if (initRes.stopped) {
       return { cartId: String(session.cartId || ''), sessionExpired, sessionExpiredMessage, probeLog };
+    }
+    const lastEntry = probeLog[preLen];
+    if (lastEntry && !lastEntry.cartIdFound && /empty|at least one|item.*required|cartItems/i.test(String(lastEntry.message || lastEntry.error || ''))) {
+      lastEntry.requiresRealItem = true;
     }
   } else {
     probeLog.push({
@@ -2222,39 +2228,109 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
   }
 }
 
-export async function runGiftCardAdapter({ action = 'balance', code, pin, amount, orderId }, userId = 'admin_bypass') {
+export async function runGiftCardAdapter(
+  { action = 'balance', code, pin, amount, orderId, cartId, storeId, sessionToken } = {},
+  userId = 'admin_bypass'
+) {
   const cfg = store.state.settings.webAdapters || {};
-  const url = action === 'apply' ? cfg.giftCardApplyUrl : cfg.giftCardBalanceUrl;
-  if (!url) {
+  const act = action === 'apply' ? 'apply' : 'balance';
+  const rawUrl = String(act === 'apply' ? cfg.giftCardApplyUrl || '' : cfg.giftCardBalanceUrl || '').trim();
+  if (!rawUrl) {
     return {
       ok: false,
       source: 'not_configured',
-      message: `Gift card ${action} REST endpoint is not configured yet. Set it in Admin → Connections & Proxy.`
+      message:
+        act === 'apply'
+          ? 'No Gift Card Apply REST endpoint is configured. Domino\'s India MCP has no gift-card tool — paste your sanitized HAR apply URL in Admin → Proxy & MCP Lab, or apply the card manually on Domino\'s checkout.'
+          : 'Gift card balance REST endpoint is not configured yet. Set it in Admin → Proxy & MCP Lab.'
     };
   }
-  let extraHeaders = {};
+  let parsedUrl;
   try {
-    extraHeaders = JSON.parse(cfg.giftCardHeadersJson || '{}');
-  } catch {
-    extraHeaders = {};
+    parsedUrl = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      throw new Error('URL must start with http:// or https://');
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      source: 'invalid_url',
+      message: `Invalid gift card ${act} URL: ${err.message}`
+    };
   }
-  const payload = { cardNumber: code, pin, amount, orderId, action };
+
+  let extraHeaders = {};
+  if (cfg.giftCardHeadersJson && String(cfg.giftCardHeadersJson).trim()) {
+    try {
+      const parsedHeaders = JSON.parse(cfg.giftCardHeadersJson);
+      if (parsedHeaders && typeof parsedHeaders === 'object' && !Array.isArray(parsedHeaders)) {
+        extraHeaders = parsedHeaders;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        source: 'invalid_headers_json',
+        message: `Invalid giftCardHeadersJson: ${err.message}`
+      };
+    }
+  }
+
+  const method = ['GET', 'POST', 'PUT'].includes(String(cfg.giftCardMethod || 'POST').toUpperCase())
+    ? String(cfg.giftCardMethod || 'POST').toUpperCase()
+    : 'POST';
+
+  const hasAuthHeader = Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'authorization');
+  const headers = {
+    Accept: 'application/json, text/plain, */*',
+    ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}),
+    ...(!hasAuthHeader && sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+    ...extraHeaders
+  };
+
+  const payload = {
+    action: act,
+    ...(code ? { cardNumber: String(code).replace(/\s+/g, ''), voucherCode: String(code).replace(/\s+/g, '') } : {}),
+    ...(pin ? { pin: String(pin).trim() } : {}),
+    ...(amount !== undefined && amount !== null && Number.isFinite(Number(amount)) ? { amount: Number(amount) } : {}),
+    ...(cartId ? { cartId: String(cartId) } : {}),
+    ...(storeId ? { storeId: String(storeId) } : {}),
+    ...(orderId ? { orderId: String(orderId) } : {})
+  };
+
+  if (method === 'GET') {
+    for (const [k, v] of Object.entries(payload)) {
+      if (k !== 'action' && v !== undefined && v !== null && v !== '') {
+        parsedUrl.searchParams.set(k, String(v));
+      }
+    }
+  }
+
+  const toFiniteNumber = (val) => {
+    if (val === undefined || val === null || val === '') return null;
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string') {
+      const cleaned = val.replace(/[₹,\s]/g, '');
+      if (cleaned !== '' && Number.isFinite(Number(cleaned))) return Number(cleaned);
+    }
+    return null;
+  };
+
   try {
     const res = await proxiedFetch(
-      url,
+      parsedUrl.toString(),
       {
-        method: cfg.giftCardMethod || 'POST',
-        headers: { 'Content-Type': 'application/json', ...extraHeaders },
-        body: (cfg.giftCardMethod || 'POST').toUpperCase() === 'GET' ? undefined : JSON.stringify(payload)
+        method,
+        headers,
+        body: method === 'GET' ? undefined : JSON.stringify(payload)
       },
-      { userId, endpoint: `adapter:giftcard-${action}` }
+      { userId, endpoint: `adapter:giftcard-${act}` }
     );
     if (res.status === 403) {
       return {
         ok: false,
         source: 'cloudfront_blocked',
         status: 403,
-        message: 'CloudFront HTTP 403 on gift card endpoint. Configure an Indian egress proxy URL.'
+        message: 'CloudFront HTTP 403 on gift card endpoint. Configure an Indian egress proxy URL in Proxy & MCP Lab.'
       };
     }
     if (res.status === 407) {
@@ -2265,18 +2341,82 @@ export async function runGiftCardAdapter({ action = 'balance', code, pin, amount
         message: 'Proxy authentication failed (HTTP 407). Check proxy credentials.'
       };
     }
+
+    const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+    const rawText = res.text() || '';
+    const looksHtml = contentType.includes('text/html') || /^\s*<!doctype html|<html/i.test(rawText);
+    if (looksHtml) {
+      return {
+        ok: false,
+        status: res.status,
+        source: 'html_page_not_api',
+        url: parsedUrl.toString(),
+        message:
+          act === 'balance'
+            ? 'This URL returned an HTML web page (e.g. Domino\'s public balance enquiry page), not a JSON REST API. Open it directly in your browser to check balance, or paste the XHR/JSON endpoint URL from DevTools/HAR.'
+            : 'This URL returned an HTML page instead of a JSON REST API response. Paste the exact JSON apply endpoint URL + headers from a sanitized HAR.'
+      };
+    }
+
     let json = null;
     try {
-      json = JSON.parse(res.text());
+      json = JSON.parse(rawText);
     } catch {
-      json = { raw: res.text().slice(0, 500) };
+      return {
+        ok: false,
+        status: res.status,
+        source: 'non_json_response',
+        message: `Gift card endpoint returned HTTP ${res.status} with non-JSON body.`,
+        data: { rawPreview: rawText.slice(0, 400) }
+      };
     }
+
+    const explicitFail =
+      json?.ok === false ||
+      json?.success === false ||
+      ['error', 'fail', 'failed', 'invalid'].includes(String(json?.status || '').toLowerCase()) ||
+      Boolean(json?.error && typeof json.error === 'string');
+
+    const ok = res.ok && !explicitFail;
+    const rawBalance =
+      act === 'balance'
+        ? toFiniteNumber(
+            deepFindValue(json, ['availableBalance', 'cardBalance', 'remainingBalance', 'giftCardBalance', 'balance', 'amount'], 4)
+          )
+        : null;
+    const rawApplied =
+      act === 'apply'
+        ? toFiniteNumber(
+            deepFindValue(json, ['appliedAmount', 'giftCardAmount', 'voucherDiscount', 'discountAmount', 'discount', 'amountApplied'], 4)
+          )
+        : null;
+    const rawRemaining =
+      act === 'apply'
+        ? toFiniteNumber(
+            deepFindValue(json, ['remainingAmount', 'payableAmount', 'grandTotal', 'balancePayable', 'netPayable'], 4)
+          )
+        : null;
+
+    const apiMsg = extractReadableText(json);
     return {
-      ok: res.ok,
+      ok,
       status: res.status,
       source: 'live_adapter',
-      message: res.ok ? `Gift card ${action} succeeded.` : `Gift card endpoint returned HTTP ${res.status}.`,
-      data: json
+      method,
+      endpoint: `${parsedUrl.origin}${parsedUrl.pathname}`,
+      ...(rawBalance !== null ? { parsedBalance: rawBalance } : {}),
+      ...(rawApplied !== null ? { appliedAmount: rawApplied } : {}),
+      ...(rawRemaining !== null ? { remainingAmount: rawRemaining } : {}),
+      message:
+        apiMsg ||
+        (ok
+          ? act === 'balance'
+            ? rawBalance !== null
+              ? `Live balance fetched: ₹${rawBalance}`
+              : 'Gift card balance endpoint responded (check raw JSON for balance key).'
+            : `Gift card ${act} succeeded.`
+          : `Gift card endpoint returned HTTP ${res.status}.`),
+      data: maskSensitive(json)
     };
   } catch (err) {
     return {

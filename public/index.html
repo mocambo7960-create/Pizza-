@@ -774,23 +774,35 @@
                     <h4>Web REST Adapters</h4>
                     <span class="pill-tag">Optional HAR</span>
                   </div>
-                  <p class="muted small">Attach Domino's web REST endpoints for actions outside the MCP schema. Leave blank to keep MCP-only mode.</p>
+                  <p class="muted small">Attach Domino's web REST endpoints for actions outside the 18 live MCP tools (no MCP gift-card tool exists). Paste sanitized HAR details for automated apply, or use Manual Gift Card Apply on any built order cart.</p>
                   <div class="adapter-grid mt-8">
                     <div class="adapter-card">
-                      <div class="adapter-card-hd"><span class="adapter-method get">POST/GET</span><strong>Gift Card Balance</strong></div>
-                      <input id="cfgGcBalUrl" type="text" placeholder="https://pizzaonline.dominos.co.in/..." />
-                      <small class="muted">Checks voucher balance before checkout</small>
+                      <div class="adapter-card-hd"><span class="adapter-method get">GET/POST</span><strong>Gift Card Balance</strong></div>
+                      <input id="cfgGcBalUrl" type="text" placeholder="JSON balance API URL (public page is HTML)" />
+                      <small class="muted">Public enquiry page is HTML, not a JSON API</small>
                     </div>
                     <div class="adapter-card">
                       <div class="adapter-card-hd"><span class="adapter-method post">POST</span><strong>Gift Card Apply</strong></div>
-                      <input id="cfgGcApplyUrl" type="text" placeholder="Paste endpoint from sanitized HAR" />
-                      <small class="muted">Applies vault voucher to active cart</small>
+                      <input id="cfgGcApplyUrl" type="text" placeholder="Paste JSON apply endpoint from sanitized HAR" />
+                      <small class="muted">Receives cardNumber, pin, amount, cartId, storeId + Bearer token</small>
                     </div>
                     <div class="adapter-card">
                       <div class="adapter-card-hd"><span class="adapter-method post">POST</span><strong>Web Logout</strong></div>
                       <input id="cfgLogoutUrl" type="text" placeholder="Optional logout endpoint" />
                       <small class="muted">Invalidates upstream token on Logout</small>
                     </div>
+                  </div>
+                  <div class="two-col-gap mt-8">
+                    <label>Gift Card HTTP Method
+                      <select id="cfgGcMethod">
+                        <option value="POST">POST</option>
+                        <option value="GET">GET</option>
+                        <option value="PUT">PUT</option>
+                      </select>
+                    </label>
+                    <label>Gift Card Headers JSON (from HAR)
+                      <textarea id="cfgGcHeadersJson" rows="2" spellcheck="false" placeholder='{"X-Custom-Header":"value"}'></textarea>
+                    </label>
                   </div>
                   <div class="btn-row mt-8">
                     <button class="btn btn-primary" type="submit">Save Settings</button>
@@ -894,7 +906,17 @@
           <!-- Admin: Gift Cards -->
           <div class="atab-pane" id="atabGiftcards">
             <div class="surface">
-              <h3>Gift Card Vault</h3>
+              <div class="row-between">
+                <h3>Gift Card Vault</h3>
+                <a class="btn btn-outline btn-sm" href="https://m.dominos.co.in/jfl-discovery-payment/en/dt/giftcard-balance" target="_blank" rel="noopener">Open Official Balance Page</a>
+              </div>
+              <div class="mono-box mt-12">
+                <strong>Domino's Gift Card Endpoint Status (Zero-Mock):</strong><br/>
+                • Official Domino's India MCP (18 tools) has <strong>no gift card tool</strong>; <code>place-order</code> only accepts <code>CASH</code>, <code>UPI</code>, or <code>WALLET_ONLY</code>.<br/>
+                • Public balance page (HTML, not JSON API): <code>https://m.dominos.co.in/jfl-discovery-payment/en/dt/giftcard-balance</code>.<br/>
+                • No public unauthenticated REST apply endpoint exists. Configure your sanitized HAR apply URL + headers in <strong>Proxy &amp; MCP Lab</strong>, or apply manually on any built cart inside <strong>Orders &amp; Dispatch</strong>.<br/>
+                • <strong>Domino's T&amp;C:</strong> Max 1 gift card/order · Cannot combine with EDV/CRM/combo discounts · Remaining balance typically COD.
+              </div>
               <form id="adminAddGcForm" class="grid-5 mt-12">
                 <input id="gcCode" type="text" placeholder="Card / Voucher Number" required />
                 <input id="gcPin" type="password" placeholder="PIN" />
@@ -908,6 +930,22 @@
                   <tbody id="adminGcBody"></tbody>
                 </table>
               </div>
+            </div>
+            <div class="surface mt-16">
+              <h3>Test Gift Card Adapter (Live Endpoint Check)</h3>
+              <p class="muted small">Tests your configured Gift Card Balance / Apply REST URL from <strong>Proxy &amp; MCP Lab</strong> and displays the redacted HTTP response.</p>
+              <form id="gcTestForm" class="grid-5 mt-12">
+                <select id="gcTestAction">
+                  <option value="balance">Test Balance</option>
+                  <option value="apply">Test Apply</option>
+                </select>
+                <input id="gcTestCode" type="text" placeholder="Card number" />
+                <input id="gcTestPin" type="password" placeholder="PIN" />
+                <input id="gcTestCartId" type="text" placeholder="cartId (for apply)" />
+                <input id="gcTestAmount" type="number" min="1" step="0.01" placeholder="Amount ₹ (for apply)" />
+                <button class="btn btn-cobalt" type="submit">Run Adapter Test</button>
+              </form>
+              <pre class="console-out hidden mt-12" id="gcTestOutput"></pre>
             </div>
           </div>
 
