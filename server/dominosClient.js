@@ -597,7 +597,7 @@ export function extractStoreFromPayload(payload, geo = null, session = null) {
     return { kind: 'error', message: text || 'Domino\'s store lookup returned an error.' };
   }
 
-  // Extract store object whether flat or nested (falling back to session.selectedStore if Domino's kept it server-side)
+  // Extract store object strictly from THIS location's live response (never stale session.selectedStore!)
   const storeObj =
     raw.store ||
     raw.selectedStore ||
@@ -610,15 +610,11 @@ export function extractStoreFromPayload(payload, geo = null, session = null) {
     raw.data?.selectedStore ||
     raw.response ||
     raw.data ||
-    session?.selectedStore ||
     raw;
 
   let storeId = deepFindValue(storeObj, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
   if (!storeId && storeObj !== raw) {
     storeId = deepFindValue(raw, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 7);
-  }
-  if (!storeId && session?.selectedStore) {
-    storeId = deepFindValue(session.selectedStore, ['storeId', 'storeCode', 'store_id', 'store_code', 'outletId', 'branchId'], 5);
   }
   if (!storeId && storeObj?.id && (storeObj?.storeName || storeObj?.address || storeObj?.city || storeObj?.etaMinutes || storeObj?.isOpen !== undefined)) {
     storeId = storeObj.id;
@@ -656,12 +652,14 @@ export function extractStoreFromPayload(payload, geo = null, session = null) {
     : Boolean(storeId) || deliverableFlag === true || actionsReady;
 
   const cleanStoreId = storeId ? String(storeId) : '';
+  const hasGeoCoords = geo?.lat !== null && geo?.lat !== undefined && geo?.lng !== null && geo?.lng !== undefined && Number.isFinite(Number(geo.lat)) && Number.isFinite(Number(geo.lng));
+  const geoKey = hasGeoCoords ? `geo_${Number(geo.lat).toFixed(3)}_${Number(geo.lng).toFixed(3)}` : '';
   const cacheKey =
     cleanStoreId ||
-    (geo?.pincode ? `pin_${String(geo.pincode).replace(/\D/g, '').slice(0, 6)}` : session?.id ? `sess_${session.id}` : 'live_store');
+    geoKey ||
+    (geo?.pincode ? `pin_${String(geo.pincode).replace(/\D/g, '').slice(0, 6)}` : 'live_store');
   const resolvedName = String(
     deepFindValue(storeObj, ['storeName', 'outletName', 'branchName', 'name']) ||
-      (session?.selectedStore && deepFindValue(session.selectedStore, ['storeName', 'outletName', 'branchName', 'name'])) ||
       (deliverable
         ? cleanStoreId
           ? `Domino's Store ${cleanStoreId}`
@@ -790,7 +788,7 @@ export function extractCartIdFromPayload(payload) {
   return '';
 }
 
-function captureSessionContext(account, payload) {
+function captureSessionContext(account, payload, meta = {}) {
   if (!account || !payload || typeof payload !== 'object') return;
   if (account.id && !store.state.accounts.some((a) => a.id === account.id)) return;
   const cid = extractCartIdFromPayload(payload);
@@ -798,15 +796,17 @@ function captureSessionContext(account, payload) {
     account.cartId = cid;
     store.saveSoon();
   }
-  const selStore = deepFindValue(payload, ['selectedStore', 'selected_store']);
-  if (selStore && typeof selStore === 'object') {
-    account.selectedStore = selStore;
-    store.saveSoon();
-  }
-  const selAddr = deepFindValue(payload, ['selectedAddress', 'selected_address']);
-  if (selAddr && typeof selAddr === 'object') {
-    account.selectedAddress = selAddr;
-    store.saveSoon();
+  if (!meta.skipStoreCapture) {
+    const selStore = deepFindValue(payload, ['selectedStore', 'selected_store']);
+    if (selStore && typeof selStore === 'object') {
+      account.selectedStore = selStore;
+      store.saveSoon();
+    }
+    const selAddr = deepFindValue(payload, ['selectedAddress', 'selected_address']);
+    if (selAddr && typeof selAddr === 'object') {
+      account.selectedAddress = selAddr;
+      store.saveSoon();
+    }
   }
 }
 
@@ -848,7 +848,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       meta
     );
     const unwrapped = unwrapToolPayload(result);
-    captureSessionContext(account, unwrapped);
+    captureSessionContext(account, unwrapped, meta);
     recordMcpDebug({
       tool: toolName,
       ok: result?.isError !== true,
@@ -1442,10 +1442,10 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId, forceRe
 
       try {
         routerMetrics.liveFetches += 1;
-        let resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true });
+        let resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true, skipStoreCapture: true });
         let inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || resp.data.message || '') : '';
         if (/cartid.*required/i.test(inlineErr) && session) {
-          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo });
+          const discovered = await obtainCartIdForSession(session, { userId, highLoadBoost: true, geo, skipStoreCapture: true });
           cartProbeLog = discovered.probeLog;
           if (discovered.sessionExpired) {
             const expErr = new Error(discovered.sessionExpiredMessage || 'Domino\'s session expired. Re-verify OTP in Admin → Sessions & Live OTP.');
@@ -1578,16 +1578,24 @@ export function normalizeIndianMobile(raw) {
 }
 
 export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, userId = 'guest' } = {}) {
-  const key = storeInfo?.storeId || storeInfo?.cacheKey || (storeInfo?.pincode ? `pin_${String(storeInfo.pincode).replace(/\D/g, '').slice(0, 6)}` : 'live_store');
   if (!storeInfo) throw new Error('Valid live Domino\'s store info is required to sync menu.');
+  const reqSid = String(storeInfo?.storeId || '').trim();
+  const hasCoords = storeInfo?.lat !== null && storeInfo?.lat !== undefined && storeInfo?.lng !== null && storeInfo?.lng !== undefined && Number.isFinite(Number(storeInfo.lat)) && Number.isFinite(Number(storeInfo.lng));
+  const geoKey = hasCoords ? `geo_${Number(storeInfo.lat).toFixed(3)}_${Number(storeInfo.lng).toFixed(3)}` : '';
+  const key = reqSid || storeInfo?.cacheKey || geoKey || (storeInfo?.pincode ? `pin_${String(storeInfo.pincode).replace(/\D/g, '').slice(0, 6)}` : 'live_store');
 
   const cached = store.state.menuCache[key];
   const ttlMs = (store.state.settings.menuTtlSeconds || 180) * 1000;
-  if (!forceRefresh && cached && cached.items?.length && Date.now() - Date.parse(cached.syncedAt) < ttlMs) {
+  const cachedStoreMatches =
+    cached &&
+    (!reqSid || String(cached.store?.storeId || '') === reqSid) &&
+    (reqSid || !hasCoords || !cached.store?.lat || (Math.abs(Number(cached.store.lat) - Number(storeInfo.lat)) < 0.015 && Math.abs(Number(cached.store.lng) - Number(storeInfo.lng)) < 0.015));
+
+  if (!forceRefresh && cachedStoreMatches && cached.items?.length && Date.now() - Date.parse(cached.syncedAt) < ttlMs) {
     return { ...cached, fromCache: true };
   }
 
-  // Coalesce concurrent requests for the same store into a SINGLE live Domino's MCP fetch
+  // Coalesce concurrent requests for the SAME store only (different stores run independently in parallel!)
   if (inFlightMenuSync.has(key)) {
     return await inFlightMenuSync.get(key);
   }
@@ -1595,7 +1603,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
   const job = (async () => {
     const session = acquireMenuSession();
     try {
-      const prevPrices = new Map((cached?.items || []).map((i) => [i.skuId, i.basePrice]));
+      const prevPrices = new Map((cachedStoreMatches ? cached?.items || [] : []).map((i) => [i.skuId, i.basePrice]));
     const allProducts = [];
     const attempts = [];
     const sampleKeys = {};
@@ -1624,20 +1632,10 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
 
     const buildBaseStoreArgs = () => {
       const base = {};
-      const sid =
-        storeInfo?.storeId ||
-        deepFindValue(session?.selectedStore, ['storeId', 'storeCode', 'store_id', 'store_code'], 4) ||
-        '';
-      const lat =
-        storeInfo?.lat ??
-        deepFindValue(session?.selectedStore, ['latitude', 'lat'], 4) ??
-        deepFindValue(session?.selectedAddress, ['latitude', 'lat'], 4) ??
-        null;
-      const lng =
-        storeInfo?.lng ??
-        deepFindValue(session?.selectedStore, ['longitude', 'lng', 'lon'], 4) ??
-        deepFindValue(session?.selectedAddress, ['longitude', 'lng', 'lon'], 4) ??
-        null;
+      const hasOwnCoords = storeInfo?.lat !== null && storeInfo?.lat !== undefined && storeInfo?.lng !== null && storeInfo?.lng !== undefined;
+      const sid = storeInfo?.storeId || (!hasOwnCoords ? deepFindValue(session?.selectedStore, ['storeId', 'storeCode', 'store_id', 'store_code'], 4) : '') || '';
+      const lat = storeInfo?.lat ?? deepFindValue(session?.selectedStore, ['latitude', 'lat'], 4) ?? deepFindValue(session?.selectedAddress, ['latitude', 'lat'], 4) ?? null;
+      const lng = storeInfo?.lng ?? deepFindValue(session?.selectedStore, ['longitude', 'lng', 'lon'], 4) ?? deepFindValue(session?.selectedAddress, ['longitude', 'lng', 'lon'], 4) ?? null;
       if (sid) base.storeId = String(sid);
       if (lat !== null && lat !== undefined && String(lat).trim() !== '') base.latitude = String(lat);
       if (lng !== null && lng !== undefined && String(lng).trim() !== '') base.longitude = String(lng);
@@ -1658,7 +1656,7 @@ export async function syncLiveMenuForStore(storeInfo, { forceRefresh = false, us
           mergedArgs[k] = v;
         }
       }
-      const metaOpts = { userId, skipUserLimit: true };
+      const metaOpts = { userId, skipUserLimit: true, skipStoreCapture: true };
       const extractInlineErr = (data) => {
         if (!data || typeof data !== 'object') return '';
         if (typeof data.error === 'string' && data.error.trim()) return data.error.trim();

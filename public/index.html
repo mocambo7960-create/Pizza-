@@ -320,9 +320,12 @@
       <div class="view-head">
         <div>
           <h2>Orders &amp; Live Tracking</h2>
-          <p class="muted">Follow every order from confirmation to doorstep delivery, including rider phone numbers and cancellations.</p>
+          <p class="muted">Follow active orders in real time with automatic updates, exact customizations, and rider mobile numbers.</p>
         </div>
-        <button class="btn btn-outline btn-sm" id="refreshOrdersBtn" type="button">Refresh</button>
+        <div class="btn-row">
+          <span class="sync-chip hidden" id="ordersAutoRefreshChip"><span class="pulse-dot"></span><span id="ordersAutoRefreshText">Auto-refresh 15s</span></span>
+          <button class="btn btn-outline btn-sm" id="refreshOrdersBtn" type="button">↻ Refresh Now</button>
+        </div>
       </div>
       <div class="orders-list" id="userOrdersList"></div>
     </section>
@@ -1079,37 +1082,44 @@
           <p class="muted small mt-12">Adjust item quantities inline above — totals and 5% GST recalculate immediately.</p>
         </div>
         <div>
-          <span class="step-kicker">STEP 2</span>
-          <h4 class="mt-8">Delivery Address</h4>
+          <div class="row-between">
+            <div>
+              <span class="step-kicker">STEP 2</span>
+              <h4 class="mt-8">Delivery Address</h4>
+            </div>
+            <button class="btn btn-outline btn-sm hidden" id="checkoutNewAddrBtn" type="button">+ New Address</button>
+          </div>
           <p class="muted small">Area and store resolve automatically from your detected location.</p>
           <div class="saved-addr-wrap hidden mt-8" id="checkoutSavedAddrWrap">
             <small class="muted"><strong>Saved addresses — tap to autofill</strong></small>
             <div class="saved-addr-picker mt-8" id="checkoutSavedAddrPicker"></div>
           </div>
 
-          <div class="mt-8">
-            <span class="field-label">Save As</span>
-            <div class="type-pills type-pills-3 mt-8" id="checkoutAddrTypePills" role="group" aria-label="Delivery address type">
-              <button class="type-pill active" data-type-val="Home" type="button">Home</button>
-              <button class="type-pill" data-type-val="Work" type="button">Work</button>
-              <button class="type-pill" data-type-val="Other" type="button">Other</button>
+          <div class="checkout-addr-card mt-8">
+            <div>
+              <span class="field-label">Save As</span>
+              <div class="type-pills type-pills-3 mt-8" id="checkoutAddrTypePills" role="group" aria-label="Delivery address type">
+                <button class="type-pill active" data-type-val="Home" type="button">Home</button>
+                <button class="type-pill" data-type-val="Work" type="button">Work</button>
+                <button class="type-pill" data-type-val="Other" type="button">Other</button>
+              </div>
+              <select id="addrType" class="hidden" aria-hidden="true"><option value="Home">Home</option><option value="Work">Work</option><option value="Other">Other</option></select>
             </div>
-            <select id="addrType" class="hidden" aria-hidden="true"><option value="Home">Home</option><option value="Work">Work</option><option value="Other">Other</option></select>
-          </div>
 
-          <div class="field-wrap mt-8">
-            <label>Flat / House / Floor No <span class="req-star">*</span>
-              <input id="addrHouse" type="text" maxlength="120" placeholder="e.g. 12B, 3rd Floor" />
-            </label>
-            <span class="field-err" data-err-for="addrHouse"></span>
+            <div class="field-wrap mt-8">
+              <label>Flat / House / Floor No <span class="req-star">*</span>
+                <input id="addrHouse" type="text" maxlength="120" placeholder="e.g. 12B, 3rd Floor" />
+              </label>
+              <span class="field-err" data-err-for="addrHouse"></span>
+            </div>
+            <div class="field-wrap mt-8">
+              <label>Landmark / Area <span class="req-star">*</span>
+                <input id="addrLandmark" type="text" maxlength="140" placeholder="e.g. Near City Park, Gate 2" />
+              </label>
+              <span class="field-err" data-err-for="addrLandmark"></span>
+            </div>
+            <label class="check-line mt-8" id="saveNewAddrRow"><input id="saveNewAddrCheck" type="checkbox" /> Save to My Addresses</label>
           </div>
-          <div class="field-wrap mt-8">
-            <label>Landmark / Area <span class="req-star">*</span>
-              <input id="addrLandmark" type="text" maxlength="140" placeholder="e.g. Near City Park, Gate 2" />
-            </label>
-            <span class="field-err" data-err-for="addrLandmark"></span>
-          </div>
-          <label class="check-line mt-8" id="saveNewAddrRow"><input id="saveNewAddrCheck" type="checkbox" /> Save to My Addresses</label>
 
           <span class="step-kicker mt-16">STEP 3</span>
           <h4 class="mt-8">Receiver Details</h4>

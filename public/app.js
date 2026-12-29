@@ -22,6 +22,9 @@
     custCrustIdx: 0,
     custToppings: new Set(),
     custComboPicks: {},
+    editingCartIndex: null,
+    ordersPollTimer: null,
+    ordersPollCountdown: 15,
     activeThreadId: null,
     adminActiveThreadId: null,
     mcpTools: [],
@@ -100,6 +103,7 @@
   }
   function closeModal(id) {
     $(id)?.classList.add('hidden');
+    if (id === 'customizeModal') state.editingCartIndex = null;
   }
 
   function statusBadge(s) {
@@ -1143,17 +1147,35 @@
     updateCustomizerPrice();
   }
 
-  function openCustomizer(skuId) {
+  function openCustomizer(skuId, editIdx = null) {
     const item = (state.menu?.items || []).find((i) => String(i.skuId) === String(skuId));
     if (!item) return;
     state.customItem = item;
-    state.custSizeIdx = 0;
-    state.custCrustIdx = 0;
-    state.custToppings = new Set();
-    state.custComboPicks = {};
-    for (const g of item.comboGroups || []) {
-      if (g.options?.[0]?.skuId) state.custComboPicks[g.groupId] = String(g.options[0].skuId);
+    state.editingCartIndex = editIdx !== null && state.cart[editIdx] ? editIdx : null;
+    const existing = state.editingCartIndex !== null ? state.cart[state.editingCartIndex] : null;
+
+    if (existing) {
+      const szIdx = (item.sizes || []).findIndex((s) => String(s.sizeId) === String(existing.sizeId));
+      state.custSizeIdx = szIdx >= 0 ? szIdx : 0;
+      const crusts = getActiveCustomizerCrusts();
+      const crIdx = crusts.findIndex((c) => getCrustName(c) === existing.crust);
+      state.custCrustIdx = crIdx >= 0 ? crIdx : 0;
+      state.custToppings = new Set((existing.toppings || []).map((t) => String(t.skuId)));
+      state.custComboPicks = {};
+      for (const ch of existing.childItems || []) state.custComboPicks[ch.groupId] = String(ch.skuId);
+      for (const g of item.comboGroups || []) {
+        if (!state.custComboPicks[g.groupId] && g.options?.[0]?.skuId) state.custComboPicks[g.groupId] = String(g.options[0].skuId);
+      }
+    } else {
+      state.custSizeIdx = 0;
+      state.custCrustIdx = 0;
+      state.custToppings = new Set();
+      state.custComboPicks = {};
+      for (const g of item.comboGroups || []) {
+        if (g.options?.[0]?.skuId) state.custComboPicks[g.groupId] = String(g.options[0].skuId);
+      }
     }
+
     $('custItemName').textContent = item.name;
     if ($('custVegDot')) {
       $('custVegDot').className = `veg-dot inline ${item.isVeg ? '' : 'nv'}`;
@@ -1167,8 +1189,9 @@
       $('custItemImg').src = '/images/logo.jpg';
     };
     $('custItemDesc').textContent = item.description || '';
-    $('custQtyInput').value = 1;
-    if ($('custQtyDisplay')) $('custQtyDisplay').textContent = '1';
+    const initQty = existing ? Math.max(1, Math.min(20, Number(existing.quantity || 1))) : 1;
+    $('custQtyInput').value = String(initQty);
+    if ($('custQtyDisplay')) $('custQtyDisplay').textContent = String(initQty);
     renderCustomizerControls();
     openModal('customizeModal');
   }
@@ -1229,8 +1252,14 @@
     $('custBdSaveRow').classList.toggle('hidden', totalSave <= 0);
     $('custBdSave').textContent = `-${inr(totalSave)}`;
 
-    $('custComputedPrice').textContent = inr(totalSell);
-    if ($('custQtyDisplay')) $('custQtyDisplay').textContent = String(c.qty);
+    const ctaPrefix = state.editingCartIndex !== null ? 'Update Item' : 'Add to Cart';
+    $('custAddBtn').innerHTML = `${ctaPrefix} · <span id="custComputedPrice">${inr(totalSell)}</span>`;
+    if ($('custQtyDisplay')) {
+      $('custQtyDisplay').textContent = String(c.qty);
+      $('custQtyDisplay').classList.remove('qty-pop');
+      void $('custQtyDisplay').offsetWidth;
+      $('custQtyDisplay').classList.add('qty-pop');
+    }
   }
 
   function addCustomizedItemToCart() {
@@ -1242,13 +1271,12 @@
       }
     }
     const variantSkuId = String((typeof c.cr === 'object' && c.cr?.skuId) || c.sz?.skuId || c.item.skuId);
-    state.bulkDraftLegs = null;
-    state.cart.push({
+    const lineObj = {
       skuId: c.item.skuId,
       variantSkuId,
       name: c.item.name,
       menuType: c.item.menuType || 'MAIN',
-      sizeId: c.sz?.sizeId || '',
+      sizeId: (typeof c.cr === 'object' && c.cr?.sizeId) || c.sz?.sizeId || '',
       sizeName: c.sz?.name || 'Standard',
       crust: getCrustName(c.cr),
       crustPrice: c.crustExtra,
@@ -1258,18 +1286,36 @@
       unitPrice: c.unitPrice,
       unitMrp: c.unitMrp,
       image: c.item.image
-    });
-    updateCartBadge();
+    };
+    state.bulkDraftLegs = null;
+    const wasEditing = state.editingCartIndex !== null && state.cart[state.editingCartIndex];
+    if (wasEditing) {
+      state.cart[state.editingCartIndex] = lineObj;
+      state.editingCartIndex = null;
+    } else {
+      state.cart.push(lineObj);
+    }
+    updateCartBadge(true);
     if (state.store?.deliverable) renderStoreAndMenu();
     closeModal('customizeModal');
-    toast(`Added ${c.qty}× ${c.item.name} to cart`, 'success');
+    if (wasEditing && !$('checkoutModal')?.classList.contains('hidden')) {
+      renderCheckoutModal();
+      toast(`Updated ${c.item.name}`, 'success');
+    } else {
+      toast(`Added ${c.qty}× ${c.item.name} to cart`, 'success');
+    }
   }
 
-  function updateCartBadge() {
+  function updateCartBadge(bump = false) {
     const count = state.cart.reduce((s, i) => s + i.quantity, 0);
     const total = state.cart.reduce((s, i) => s + i.unitPrice * i.quantity, 0);
     $('cartCountLabel').textContent = String(count);
     $('openCartBtn').disabled = !state.store?.deliverable && count === 0;
+    if (bump) {
+      $('openCartBtn').classList.remove('badge-bump');
+      void $('openCartBtn').offsetWidth;
+      $('openCartBtn').classList.add('badge-bump');
+    }
     const fc = $('floatingCartBar');
     if (fc) {
       const onAdmin = $('viewAdmin')?.classList.contains('active');
@@ -1577,14 +1623,17 @@
   function renderCheckoutSavedAddresses() {
     const wrap = $('checkoutSavedAddrWrap');
     const picker = $('checkoutSavedAddrPicker');
+    const newBtn = $('checkoutNewAddrBtn');
     if (!wrap || !picker) return;
     const addrs = state.addresses || [];
     if (!state.user || !addrs.length) {
       wrap.classList.add('hidden');
+      if (newBtn) newBtn.classList.add('hidden');
       picker.innerHTML = '';
       return;
     }
     wrap.classList.remove('hidden');
+    if (newBtn) newBtn.classList.remove('hidden');
     picker.innerHTML = addrs
       .map((a) => {
         const isActive = state.selectedCheckoutAddrId === a.id;
@@ -1753,6 +1802,7 @@
                 <strong>${esc(it.name)}</strong>
                 <small class="muted">${esc(it.sizeName)}${it.crust && it.crust !== 'Standard' ? ` · ${esc(it.crust)}` : ''} (${inr(it.unitPrice)} ea)</small>
                 ${topLine}${comboLine}
+                <button class="edit-cart-btn" data-edit-cart="${idx}" type="button">✎ Edit customization</button>
               </div>
               <div class="cart-line-right">
                 <div class="cart-line-stepper" aria-label="Change quantity">
@@ -1772,10 +1822,17 @@
         : '<div class="slot-card"><p class="muted small">Your cart is empty. Add items from the Order tab.</p></div>';
 
       const syncCartViews = () => {
-        updateCartBadge();
+        updateCartBadge(true);
         if (state.store?.deliverable) renderStoreAndMenu();
         renderCheckoutModal();
       };
+      $('checkoutSlotsContainer').querySelectorAll('[data-edit-cart]').forEach((b) =>
+        b.addEventListener('click', () => {
+          const i = Number(b.dataset.editCart);
+          if (!state.cart[i]) return;
+          openCustomizer(state.cart[i].skuId, i);
+        })
+      );
       $('checkoutSlotsContainer').querySelectorAll('[data-cart-dec]').forEach((b) =>
         b.addEventListener('click', () => {
           const i = Number(b.dataset.cartDec);
@@ -1994,41 +2051,62 @@
     }
   }
 
-  // ---------- Track Orders ----------
-  async function loadUserOrders() {
-    if (!state.user) {
-      $('userOrdersList').innerHTML =
-        '<div class="surface"><p class="muted">Sign in with Google to track your live orders and rider contact numbers.</p></div>';
+  // ---------- Track Orders (Active Order Hero + 15s Auto-Refresh + Rider Card) ----------
+  const ACTIVE_ORDER_STATUSES = new Set(['PENDING_PAYMENT', 'PAYMENT_CONFIRMED', 'PROCESSING', 'AWAITING_CONFIRMATION', 'ORDER_PLACED', 'PREPARING', 'OUT_FOR_DELIVERY', 'PARTIAL_ATTENTION']);
+
+  function stopOrdersAutoPoll() {
+    if (state.ordersPollTimer) {
+      clearInterval(state.ordersPollTimer);
+      state.ordersPollTimer = null;
+    }
+    $('ordersAutoRefreshChip')?.classList.add('hidden');
+  }
+
+  function ensureOrdersAutoPoll(activeOrders) {
+    const onOrdersView = $('viewOrders')?.classList.contains('active');
+    if (!onOrdersView || !activeOrders.length || !state.user) {
+      stopOrdersAutoPoll();
       return;
     }
-    try {
-      const data = await api('/api/orders/my');
-      const orders = data.orders || [];
-      if (!orders.length) {
-        $('userOrdersList').innerHTML =
-          '<div class="surface"><p class="muted">No orders yet. Pick your delivery location on the <strong>Order</strong> tab to begin.</p></div>';
+    $('ordersAutoRefreshChip')?.classList.remove('hidden');
+    if (state.ordersPollTimer) return;
+    state.ordersPollCountdown = 15;
+    if ($('ordersAutoRefreshText')) $('ordersAutoRefreshText').textContent = `Auto-refresh ${state.ordersPollCountdown}s`;
+    state.ordersPollTimer = setInterval(async () => {
+      if (!$('viewOrders')?.classList.contains('active') || !state.user) {
+        stopOrdersAutoPoll();
         return;
       }
-      $('userOrdersList').innerHTML = orders
-        .map(
-          (o) => `
-        <div class="order-card">
+      state.ordersPollCountdown -= 1;
+      if (state.ordersPollCountdown <= 0) {
+        state.ordersPollCountdown = 15;
+        await loadUserOrders({ triggerLiveSync: true, silent: true });
+      }
+      if ($('ordersAutoRefreshText')) $('ordersAutoRefreshText').textContent = `Auto-refresh ${state.ordersPollCountdown}s`;
+    }, 1000);
+  }
+
+  function renderOrderCardHtml(o, isActive) {
+    const addrText = [o.address?.houseNo, o.address?.floorTower, o.address?.landmark].filter(Boolean).join(', ');
+    return `
+        <div class="order-card${isActive ? ' active-order-hero' : ''}">
           <div class="row-between">
             <div>
-              <strong style="font-size:15px">${esc(o.orderCode)}</strong>
+              <strong style="font-size:15.5px">${isActive ? '<span class="pulse-dot"></span>' : ''}${esc(o.orderCode)}</strong>
               ${o.type === 'bulk' ? `<span class="badge b-dark">BULK · ${o.bundleCount || o.batchSize}</span>` : ''}
               ${statusBadge(o.status)}
-              <div class="muted small mt-8">${fmtTime(o.createdAt)} · ${esc(o.store?.name || '')}</div>
+              <div class="muted small mt-8">${fmtTime(o.createdAt)} · ${esc(o.store?.name || 'Domino\'s Store')}</div>
             </div>
             <div style="text-align:right">
               <div class="price">${inr2(o.grandTotal)}</div>
-              <small class="muted">Payment: ${esc(o.paymentStatus)}</small>
+              ${Number(o.totalSavings || 0) > 0 ? `<span class="save-pill">Saved ${inr(o.totalSavings)}</span>` : ''}
+              <div><small class="muted">Payment: ${esc(o.paymentStatus)}</small></div>
             </div>
           </div>
           <div class="order-meta">
-            <div><strong>Deliver To</strong><br/>${esc(o.address.houseNo)} ${esc(o.address.floorTower)}, ${esc(o.address.landmark)}, ${esc(o.address.city)} - ${esc(o.address.pincode)}</div>
-            <div><strong>Receiver</strong><br/>${esc(o.receiver.name)} · ${esc(o.receiver.phone)} ${o.receiver.forSomeoneElse ? '<span class="badge b-blue">Someone Else</span>' : ''}</div>
-            <div><strong>Status</strong><br/>${o.cancellationReason ? `<span style="color:var(--red);font-weight:700">Cancelled: ${esc(o.cancellationReason)}</span>` : o.etaMinutes ? `ETA ${o.etaMinutes} min` : esc(o.status)}</div>
+            <div><strong>Deliver To (${esc(o.address?.addressType || 'Home')})</strong><br/>${esc(addrText || o.address?.formattedAddress || '')}</div>
+            <div><strong>Receiver</strong><br/>${esc(o.receiver?.name || '')} · ${esc(o.receiver?.phone || '')} ${o.receiver?.forSomeoneElse ? '<span class="badge b-blue">Someone Else</span>' : ''}</div>
+            <div><strong>Live Status</strong><br/>${o.cancellationReason ? `<span style="color:var(--red);font-weight:700">Cancelled: ${esc(o.cancellationReason)}</span>` : o.etaMinutes ? `<strong>ETA ${o.etaMinutes} min</strong>` : esc(o.status.replace(/_/g, ' '))}</div>
           </div>
           <div class="legs-grid">
             ${(o.legs || [])
@@ -2037,20 +2115,81 @@
               <div class="leg-card">
                 <div class="row-between"><strong>${esc(l.label)}</strong>${statusBadge(l.status)}</div>
                 ${stepProgressBar(l.status)}
-                <div class="muted">${esc((l.items || []).map((i) => `${i.quantity}× ${i.name}`).join(', '))}</div>
-                <div>${esc(l.stepLabel || '')}</div>
-                ${l.dominosOrderId ? `<div>Order #: <code>#${esc(l.dominosOrderId)}</code></div>` : ''}
-                ${l.riderPhone ? `<div class="rider-card"><span>${esc(l.riderName || 'Delivery Partner')}</span><a href="tel:${esc(l.riderPhone)}">${esc(l.riderPhone)}</a></div>` : ''}
-                ${l.mapUrl ? `<a class="btn btn-outline btn-sm" href="${esc(l.mapUrl)}" target="_blank" rel="noopener">Live Map Tracking</a>` : ''}
+                <div class="order-item-pills">
+                  ${(l.items || [])
+                    .map((i) => {
+                      const opts = [i.sizeName, i.crust && i.crust !== 'Standard' ? i.crust : ''].filter(Boolean).join(' · ');
+                      const tops = (i.toppings || []).length ? `+ ${(i.toppings || []).map((t) => t.name).join(', ')}` : '';
+                      const chs = (i.childItems || []).length ? `Combo: ${(i.childItems || []).map((c) => c.name).join(', ')}` : '';
+                      return `<div><strong>${i.quantity}× ${esc(i.name)}</strong>${opts ? ` <small>(${esc(opts)})</small>` : ''}${tops ? `<small style="display:block">${esc(tops)}</small>` : ''}${chs ? `<small style="display:block">${esc(chs)}</small>` : ''}</div>`;
+                    })
+                    .join('')}
+                </div>
+                <div class="muted small">${esc(l.stepLabel || '')}</div>
+                ${l.dominosOrderId ? `<div>Domino's Order #: <code>#${esc(l.dominosOrderId)}</code></div>` : ''}
+                ${l.riderPhone ? `<div class="rider-card-pro"><div><small>Delivery Partner</small><strong>${esc(l.riderName || 'Domino\'s Rider')} · ${esc(l.riderPhone)}</strong></div><div class="rider-actions"><a class="rider-call-btn" href="tel:${esc(l.riderPhone)}">Call Rider</a><button class="rider-copy-btn" data-copy-rider="${esc(l.riderPhone)}" type="button">Copy</button></div></div>` : ''}
+                ${l.mapUrl ? `<a class="btn btn-outline btn-sm mt-8" href="${esc(l.mapUrl)}" target="_blank" rel="noopener">Open Live Map Tracking →</a>` : ''}
               </div>`
               )
               .join('')}
           </div>
-        </div>`
-        )
-        .join('');
+        </div>`;
+  }
+
+  async function loadUserOrders({ triggerLiveSync = false, silent = false } = {}) {
+    if (!state.user) {
+      stopOrdersAutoPoll();
+      $('userOrdersList').innerHTML =
+        '<div class="surface"><p class="muted">Sign in with Google to track your live orders and rider contact numbers.</p></div>';
+      return;
+    }
+    try {
+      const data = await api('/api/orders/my');
+      let orders = data.orders || [];
+      if (triggerLiveSync) {
+        const placedActive = orders.filter((o) =>
+          (o.legs || []).some((l) => l.dominosOrderId && !['DELIVERED', 'CANCELLED'].includes(l.status))
+        );
+        for (const ao of placedActive.slice(0, 3)) {
+          try {
+            const syncRes = await api(`/api/orders/${ao.id}/sync-tracking`, { method: 'POST' });
+            if (syncRes.order) {
+              orders = orders.map((x) => (x.id === ao.id ? syncRes.order : x));
+            }
+          } catch {}
+        }
+      }
+      if (!orders.length) {
+        stopOrdersAutoPoll();
+        $('userOrdersList').innerHTML =
+          '<div class="surface"><p class="muted">No orders yet. Pick your delivery location on the <strong>Order</strong> tab to begin.</p></div>';
+        return;
+      }
+      const activeOrders = orders.filter((o) => ACTIVE_ORDER_STATUSES.has(o.status));
+      const pastOrders = orders.filter((o) => !ACTIVE_ORDER_STATUSES.has(o.status));
+      const sections = [];
+      if (activeOrders.length) {
+        sections.push(`<div class="orders-section-label">Active Orders (${activeOrders.length})</div>`);
+        sections.push(activeOrders.map((o) => renderOrderCardHtml(o, true)).join(''));
+      }
+      if (pastOrders.length) {
+        sections.push(`<div class="orders-section-label mt-12">Order History (${pastOrders.length})</div>`);
+        sections.push(pastOrders.map((o) => renderOrderCardHtml(o, false)).join(''));
+      }
+      $('userOrdersList').innerHTML = sections.join('');
+      $('userOrdersList').querySelectorAll('[data-copy-rider]').forEach((b) =>
+        b.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(b.dataset.copyRider);
+            toast(`Copied rider mobile ${b.dataset.copyRider}`, 'success');
+          } catch {
+            toast(`Rider mobile: ${b.dataset.copyRider}`, 'info');
+          }
+        })
+      );
+      ensureOrdersAutoPoll(activeOrders);
     } catch (err) {
-      toast(err.message, 'error');
+      if (!silent) toast(err.message, 'error');
     }
   }
 
@@ -3284,7 +3423,31 @@
     });
 
     // Track
-    $('refreshOrdersBtn').addEventListener('click', loadUserOrders);
+    $('refreshOrdersBtn').addEventListener('click', async () => {
+      const btn = $('refreshOrdersBtn');
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Syncing…';
+      try {
+        await loadUserOrders({ triggerLiveSync: true });
+        state.ordersPollCountdown = 15;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+    $('checkoutNewAddrBtn')?.addEventListener('click', () => {
+      state.selectedCheckoutAddrId = '';
+      $('addrHouse').value = '';
+      $('addrLandmark').value = '';
+      if ($('saveNewAddrCheck')) $('saveNewAddrCheck').checked = true;
+      syncTypePills('checkoutAddrTypePills', 'addrType', 'Home');
+      clearFieldErrors(['addrHouse', 'addrLandmark']);
+      renderCheckoutSavedAddresses();
+      updateAddressPreview('checkout');
+      $('addrHouse').focus();
+      toast('Enter your new delivery address.', 'info');
+    });
 
     // Profile, My Addresses Book & Checkout Address Formatting/Validation (Required-Only)
     const profAddrIdMap = {

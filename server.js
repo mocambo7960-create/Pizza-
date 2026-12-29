@@ -933,6 +933,25 @@ app.post('/api/orders/:id/payment-proof', requireAuth, upload.single('proof'), (
   res.json({ ok: true, order: store.sanitizeOrderForUser(order) });
 });
 
+const customerTrackCooldown = new Map();
+app.post('/api/orders/:id/sync-tracking', requireAuth, async (req, res) => {
+  const order = store.state.orders.find((o) => o.id === req.params.id && o.userId === req.user.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const now = Date.now();
+  const last = customerTrackCooldown.get(order.id) || 0;
+  if (now - last < 15_000) {
+    return res.json({ ok: true, throttled: true, order: store.sanitizeOrderForUser(order) });
+  }
+  customerTrackCooldown.set(order.id, now);
+  try {
+    const hasPlacedLegs = (order.legs || []).some((l) => l.dominosOrderId && !['DELIVERED', 'CANCELLED'].includes(l.status));
+    if (hasPlacedLegs) await syncLiveOrderTracking(order.id);
+    res.json({ ok: true, throttled: false, order: store.sanitizeOrderForUser(order) });
+  } catch (err) {
+    res.json({ ok: false, error: err.message, order: store.sanitizeOrderForUser(order) });
+  }
+});
+
 app.get('/api/orders/my', requireAuth, (req, res) => {
   res.json({ orders: store.state.orders.filter((o) => o.userId === req.user.id).map((o) => store.sanitizeOrderForUser(o)) });
 });

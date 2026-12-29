@@ -426,17 +426,31 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       : Array.isArray(raw.options)
       ? raw.options
       : [];
-    const sizes = rawSizes
+    const splitSizeAndCrust = (rawObj, fallbackLabel = '') => {
+      const explicitSize = String(rawObj.sizeName || rawObj.size || rawObj.defaultSize?.name || '').trim();
+      const explicitCrust = String(rawObj.crustName || rawObj.crustType || rawObj.baseName || rawObj.base || rawObj.crust?.name || (typeof rawObj.crust === 'string' ? rawObj.crust : '') || '').trim();
+      if (explicitSize || explicitCrust) {
+        return { sizeLabel: explicitSize || fallbackLabel || 'Standard', crustLabel: explicitCrust };
+      }
+      const combined = String(rawObj.name || rawObj.title || rawObj.label || fallbackLabel || '').trim();
+      const dashMatch = combined.match(/^(Regular|Medium|Large|Personal|Small|Giant|Big|Single|Serves\s*\d+)\s*[-–|/:]\s*(.+)$/i);
+      if (dashMatch) return { sizeLabel: dashMatch[1].trim(), crustLabel: dashMatch[2].trim() };
+      const parenMatch = combined.match(/^(Regular|Medium|Large|Personal|Small|Giant)\s*\(([^)]+)\)$/i);
+      if (parenMatch) return { sizeLabel: parenMatch[1].trim(), crustLabel: parenMatch[2].trim() };
+      return { sizeLabel: combined || fallbackLabel || 'Standard', crustLabel: '' };
+    };
+
+    const rawSizesList = rawSizes
       .map((s, idx) => {
         const sp = resolvePricePair(s, raw);
         if (sp.price <= 0) return null;
-        const sizeLabel = String(s.name || s.sizeName || s.label || s.crustName || `Option ${idx + 1}`).trim();
-        const sizeCrusts = normalizeCrusts(s.crusts || s.crustOptions, s);
+        const { sizeLabel, crustLabel } = splitSizeAndCrust(s, `Option ${idx + 1}`);
+        const sizeCrusts = normalizeCrusts(s.crusts || s.crustOptions || s.bases, s);
         return {
           sizeId: s.sizeId ?? s.size_id ?? s.id ?? idx + 1,
           ...(s.skuId || s.sku_id ? { skuId: String(s.skuId || s.sku_id) } : {}),
           name: sizeLabel,
-          ...(s.crustName ? { crustName: String(s.crustName) } : {}),
+          crustLabel,
           price: sp.price,
           mrp: sp.mrp,
           hasDiscount: sp.hasDiscount,
@@ -446,6 +460,51 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
         };
       })
       .filter(Boolean);
+
+    // Group flat variants that share the same sizeName with distinct crustLabel (e.g. Medium + Hand Tossed / Cheese Burst)
+    // so Size cards and Crust chips map 1-to-1 to Domino's EXACT variant skuId and live price!
+    const hasGroupedCrusts =
+      rawSizesList.length > 1 &&
+      rawSizesList.every((v) => Boolean(v.crustLabel) && !v.crusts) &&
+      new Set(rawSizesList.map((v) => v.name.toLowerCase())).size < rawSizesList.length;
+
+    let sizes;
+    if (hasGroupedCrusts) {
+      const bySize = new Map();
+      for (const v of rawSizesList) {
+        const k = v.name.toLowerCase();
+        if (!bySize.has(k)) bySize.set(k, []);
+        bySize.get(k).push(v);
+      }
+      sizes = [...bySize.values()].map((variants) => {
+        const cheapest = [...variants].sort((a, b) => a.price - b.price)[0];
+        const nestedCrusts = variants.map((v) => ({
+          name: v.crustLabel,
+          price: Math.max(0, Math.round((v.price - cheapest.price) * 100) / 100),
+          mrpDelta: Math.max(0, Math.round((v.mrp - cheapest.mrp) * 100) / 100),
+          absolutePrice: v.price,
+          absoluteMrp: v.mrp,
+          skuId: v.skuId || null,
+          sizeId: String(v.sizeId)
+        }));
+        return {
+          sizeId: cheapest.sizeId,
+          ...(cheapest.skuId ? { skuId: cheapest.skuId } : {}),
+          name: cheapest.name,
+          price: cheapest.price,
+          mrp: cheapest.mrp,
+          hasDiscount: cheapest.hasDiscount,
+          discountAmount: cheapest.discountAmount,
+          discountPercent: cheapest.discountPercent,
+          crusts: nestedCrusts
+        };
+      });
+    } else {
+      sizes = rawSizesList.map(({ crustLabel, ...rest }) => ({
+        ...rest,
+        ...(crustLabel ? { crustName: crustLabel } : {})
+      }));
+    }
 
     const defaultSizeLabel = String(raw.sizeName || raw.size || raw.defaultSize?.name || raw.defaultSize || 'Standard').trim() || 'Standard';
     const finalSizes = sizes.length

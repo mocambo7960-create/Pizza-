@@ -461,6 +461,26 @@ label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-w
 .cust-chip.active small { color: #be123c; }
 .cust-combo-group { border: 1px solid var(--line); border-radius: 12px; padding: 10px; background: #faf9f6; }
 .cust-combo-group-hd { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 800; margin-bottom: 8px; }
+.cust-opt-card:active, .cust-chip:active { transform: scale(0.96); }
+.checkout-addr-card { border: 1px solid var(--line); background: #faf9f6; border-radius: 14px; padding: 12px; }
+.edit-cart-btn { border: 0; background: #eff6ff; color: #1d4ed8; font-size: 11px; font-weight: 800; padding: 3px 8px; border-radius: 999px; cursor: pointer; margin-top: 4px; width: fit-content; }
+.edit-cart-btn:hover { background: #dbeafe; }
+@keyframes qtyPop { 0% { transform: scale(0.8); } 55% { transform: scale(1.22); } 100% { transform: scale(1); } }
+.qty-pop { animation: qtyPop .22s var(--ease); }
+@keyframes badgeBump { 0% { transform: scale(1); } 40% { transform: scale(1.12); } 100% { transform: scale(1); } }
+.badge-bump { animation: badgeBump .28s var(--ease); }
+@keyframes pulseLive { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(1.3); } }
+.pulse-dot { width: 8px; height: 8px; border-radius: 999px; background: #10b981; display: inline-block; margin-right: 6px; animation: pulseLive 1.6s infinite ease-in-out; }
+.order-card.active-order-hero { border: 1.5px solid #10b981; background: linear-gradient(180deg, #ffffff 0%, #f4fcf8 100%); box-shadow: 0 10px 28px rgba(16, 185, 129, 0.12); }
+.orders-section-label { font-size: 11.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 4px 0 2px; }
+.rider-card-pro { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: #0b1220; color: #fff; border-radius: 12px; padding: 10px 12px; margin-top: 6px; }
+.rider-card-pro small { display: block; opacity: 0.72; font-size: 11px; }
+.rider-card-pro strong { font-size: 13.5px; }
+.rider-actions { display: flex; align-items: center; gap: 6px; }
+.rider-call-btn { background: #10b981; color: #fff; font-weight: 800; font-size: 12px; padding: 6px 11px; border-radius: 999px; text-decoration: none; }
+.rider-copy-btn { background: rgba(255,255,255,0.14); color: #fff; border: 0; font-weight: 700; font-size: 11.5px; padding: 6px 10px; border-radius: 999px; cursor: pointer; }
+.order-item-pills { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.order-item-pills small { color: var(--muted); font-size: 11.5px; }
 .cust-breakdown { background: var(--soft); border-radius: 12px; padding: 11px 12px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
 .cust-breakdown > div { display: flex; justify-content: space-between; gap: 8px; }
 .save-line { color: #047857; font-weight: 700; }

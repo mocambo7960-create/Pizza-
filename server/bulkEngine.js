@@ -229,18 +229,37 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
     recomputeParentStatus(order);
     emitOrderUpdate(order, 'leg_update');
 
-    // 1. Live store resolution
+    // 1. Live store resolution (strictly using order's own coordinates/address, never stale session store!)
     pushLegLog(leg, 'RESOLVING_STORE', `Calling live resolve-delivery-store`, 'Confirming store availability & pricing');
     emitOrderUpdate(order, 'leg_update');
+    const orderLat = order.address?.lat ?? order.store?.lat ?? null;
+    const orderLng = order.address?.lng ?? order.store?.lng ?? null;
     const storeResp = await callDominosTool(
       'resolve-delivery-store',
-      order.store?.lat != null && order.store?.lng != null
-        ? { latitude: order.store.lat, longitude: order.store.lng }
+      orderLat != null && orderLng != null
+        ? {
+            latitude: String(orderLat),
+            longitude: String(orderLng),
+            ...(order.store?.storeId ? { storeId: String(order.store.storeId) } : {})
+          }
         : { searchQuery: order.address?.landmark || order.address?.city },
       account,
-      { userId: 'admin_bypass', highLoadBoost: true }
+      { userId: 'admin_bypass', highLoadBoost: true, skipStoreCapture: true }
     );
-    if (storeResp.data?.storeId) leg.resolvedStoreId = String(storeResp.data.storeId);
+    const resolvedSid =
+      storeResp.data?.storeId ||
+      storeResp.data?.selectedStore?.storeId ||
+      storeResp.data?.response?.selectedStore?.storeId ||
+      order.store?.storeId ||
+      '';
+    if (resolvedSid) leg.resolvedStoreId = String(resolvedSid);
+    leg.deliverySnapshot = {
+      formattedAddress: order.address?.formattedAddress || `${order.address?.houseNo || ''}, ${order.address?.landmark || ''}`,
+      addressType: order.address?.addressType || 'Home',
+      receiverName: order.receiver?.name || '',
+      receiverPhone: order.receiver?.phone || '',
+      forSomeoneElse: Boolean(order.receiver?.forSomeoneElse)
+    };
 
     // 2. Hidden promo rule lookup (internal only)
     let appliedPromo = null;
@@ -254,18 +273,8 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
       }
     }
 
-    if (!leg.resolvedStoreId) {
-      const foundStoreId =
-        storeResp.data?.storeId ||
-        storeResp.data?.selectedStore?.storeId ||
-        storeResp.data?.response?.selectedStore?.storeId ||
-        order.store?.storeId ||
-        '';
-      if (foundStoreId) leg.resolvedStoreId = String(foundStoreId);
-    }
-
     // 3. Live cart initialization (exact Domino's India MCP schema!)
-    pushLegLog(leg, 'BUILDING_CART', `Calling live initialize-shopping-cart`, 'Building your order');
+    pushLegLog(leg, 'BUILDING_CART', `Calling live initialize-shopping-cart (${leg.items.length} customized item(s))`, 'Building your customized cart');
     emitOrderUpdate(order, 'leg_update');
     const resolvedLat = order.address?.lat ?? order.store?.lat ?? '';
     const resolvedLng = order.address?.lng ?? order.store?.lng ?? '';
@@ -297,7 +306,7 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
         useWallet: false
       },
       account,
-      { userId: 'admin_bypass' }
+      { userId: 'admin_bypass', skipStoreCapture: true }
     );
     const cd = cartResp.data || {};
     const liveTotal = Number(
@@ -352,7 +361,7 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
       }
     }
 
-    // 5. Live place-order call
+    // 5. Live place-order call (forwards address/receiver fields ONLY when accepted by Domino's schema!)
     const gcApplied = reservedGC?.applyAmount || 0;
     const remainingToPay = Math.max(0, Math.round((leg.liveCartGrandTotal - gcApplied) * 100) / 100);
     pushLegLog(leg, 'PLACING_ORDER', 'Calling live place-order on Domino\'s India MCP', 'Confirming order with store');
@@ -361,10 +370,14 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
       'place-order',
       {
         paymentMode: remainingToPay <= 0 ? 'WALLET_ONLY' : 'UPI',
-        price: remainingToPay > 0 ? remainingToPay : leg.liveCartGrandTotal
+        price: remainingToPay > 0 ? remainingToPay : leg.liveCartGrandTotal,
+        ...(leg.dominosCartId ? { cartId: leg.dominosCartId } : {}),
+        ...(order.receiver?.name ? { customerName: order.receiver.name, receiverName: order.receiver.name } : {}),
+        ...(order.receiver?.phone ? { customerMobile: order.receiver.phone, receiverMobile: order.receiver.phone, mobile: order.receiver.phone } : {}),
+        ...(order.address?.formattedAddress ? { address: order.address.formattedAddress } : {})
       },
       account,
-      { userId: 'admin_bypass' }
+      { userId: 'admin_bypass', skipStoreCapture: true }
     );
     const d = placeResp.data || {};
     if (d.otpRequired || d.verificationRequired) {
@@ -380,8 +393,8 @@ async function executeSingleLeg(order, leg, usedAccountIds) {
 
     leg.dominosOrderId = realOrderId;
     leg.paymentQrUrl = d.publicUrl || d.qrUrl || null;
-    leg.etaMinutes = Number(d.etaMinutes || order.store?.etaMinutes || 0) || null;
-    leg.mapUrl = d.mapUrl || null;
+    leg.etaMinutes = Number(d.etaMinutes || d.eta || order.store?.etaMinutes || 0) || null;
+    leg.mapUrl = d.mapUrl || d.trackingUrl || d.liveTrackingUrl || null;
     if (appliedPromo?.promo) appliedPromo.promo.usesCount += 1;
     if (reservedGC?.card) finalizeGiftCard(reservedGC.card, reservedGC.applyAmount, order.id, leg.id);
     account.ordersToday = (account.ordersToday || 0) + 1;
@@ -436,28 +449,49 @@ export async function syncLiveOrderTracking(orderId) {
   const results = [];
   for (const leg of order.legs) {
     if (!leg.dominosOrderId || !leg.assignedAccountId) continue;
+    if (['DELIVERED', 'CANCELLED'].includes(leg.status)) continue;
     const acc = store.state.accounts.find((a) => a.id === leg.assignedAccountId);
     if (!acc?.sessionToken) {
       results.push({ legId: leg.id, ok: false, error: 'Assigned account has no active sessionToken' });
       continue;
     }
     try {
-      const resp = await callDominosTool('track-live-order', {}, acc, { userId: 'admin_bypass' });
+      const resp = await callDominosTool('track-live-order', { orderId: String(leg.dominosOrderId) }, acc, { userId: 'admin_bypass', skipStoreCapture: true });
       const d = resp.data || {};
-      const mapped = normalizeTrackingStatus(d.status);
-      if (mapped) leg.status = mapped;
-      if (d.etaMinutes) leg.etaMinutes = Number(d.etaMinutes);
-      if (d.riderName) leg.riderName = String(d.riderName);
-      if (d.riderPhone || d.riderNumber) leg.riderPhone = String(d.riderPhone || d.riderNumber);
-      if (d.mapUrl) leg.mapUrl = String(d.mapUrl);
-      if (d.cancellationReason) leg.cancellationReason = String(d.cancellationReason);
+      const nested = d.tracking || d.data || d.order || d;
+      const mapped = normalizeTrackingStatus(nested.status || d.status || nested.orderStatus);
+      if (mapped) {
+        leg.status = mapped;
+        leg.stepLabel =
+          mapped === 'PREPARING'
+            ? 'Preparing your order at Domino\'s store'
+            : mapped === 'OUT_FOR_DELIVERY'
+            ? 'Rider is on the way to your address'
+            : mapped === 'DELIVERED'
+            ? 'Delivered successfully'
+            : mapped === 'CANCELLED'
+            ? 'Order cancelled by store'
+            : `Order confirmed (#${leg.dominosOrderId})`;
+      }
+      const eta = Number(nested.etaMinutes ?? nested.eta ?? d.etaMinutes ?? d.eta ?? 0);
+      if (eta > 0) leg.etaMinutes = eta;
+      const rName = nested.riderName || nested.rider?.name || nested.deliveryPartner?.name || d.riderName;
+      const rPhone = nested.riderPhone || nested.riderNumber || nested.riderMobile || nested.rider?.phone || nested.rider?.mobile || nested.deliveryPartner?.phone || d.riderPhone || d.riderNumber;
+      const mUrl = nested.mapUrl || nested.trackingUrl || nested.liveTrackingUrl || d.mapUrl || d.trackingUrl;
+      const cReason = nested.cancellationReason || nested.cancelReason || d.cancellationReason;
+      if (rName) leg.riderName = String(rName);
+      if (rPhone) leg.riderPhone = String(rPhone).replace(/\s+/g, '');
+      if (mUrl) leg.mapUrl = String(mUrl);
+      if (cReason) leg.cancellationReason = String(cReason);
       leg.updatedAt = new Date().toISOString();
+      leg.lastTrackedAt = leg.updatedAt;
       results.push({ legId: leg.id, ok: true, status: leg.status, riderPhone: leg.riderPhone || null });
     } catch (err) {
       results.push({ legId: leg.id, ok: false, error: err.message });
     }
   }
   recomputeParentStatus(order);
+  order.updatedAt = new Date().toISOString();
   emitOrderUpdate(order, 'tracking_update');
   return results;
 }
