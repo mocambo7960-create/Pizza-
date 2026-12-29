@@ -184,6 +184,13 @@
           <button class="btn btn-primary" id="liveStateRetryBtn" type="button">Retry Live Check</button>
           <button class="btn btn-dark hidden" id="liveStateAdminBtn" type="button">Open Proxy &amp; OTP Setup</button>
         </div>
+        <div class="live-debug-wrap hidden mt-16" id="liveStateDebugWrap" style="text-align:left;max-width:720px;margin-left:auto;margin-right:auto">
+          <div class="row-between">
+            <small class="muted"><strong>Live Store Schema &amp; Response (Admin)</strong></small>
+            <button class="btn btn-outline btn-sm" id="liveStateCopyJsonBtn" type="button">Copy JSON</button>
+          </div>
+          <pre class="console-out mt-8" id="liveStateDebugBox"></pre>
+        </div>
         <div class="optin-box hidden mt-16" id="quickProxyOptInBox">
           <div class="row-between">
             <strong>Test with Indian Proxy IP (Opt-In)</strong>

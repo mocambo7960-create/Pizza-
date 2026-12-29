@@ -73,12 +73,21 @@ export async function captureAndCacheMenuImages(menu, userId = 'system') {
   const overrides = store.state.settings.imageOverrides || {};
   let capturedCount = 0;
 
+  const normalizeImg = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.startsWith('//')) return `https:${s}`;
+    if (s.startsWith('/')) return `https://images.dominos.co.in${s}`;
+    return s;
+  };
+
+  const queue = [];
   for (const item of menu.items) {
     if (overrides[item.skuId]) {
       item.image = overrides[item.skuId];
       continue;
     }
-    const rawUrl = item.rawImageUrl;
+    const rawUrl = normalizeImg(item.rawImageUrl);
     if (!rawUrl || !isAllowedImageUrl(rawUrl)) continue;
     const safeSku = String(item.skuId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
     const existing = ['jpg', 'png', 'webp', 'gif']
@@ -88,25 +97,43 @@ export async function captureAndCacheMenuImages(menu, userId = 'system') {
       item.image = `/catalog-images/${path.basename(existing)}`;
       continue;
     }
-    try {
-      const resp = await proxiedFetch(rawUrl, { method: 'GET' }, {
-        userId,
-        endpoint: `image-capture:${safeSku}`,
-        timeoutMs: 10_000
-      });
-      const ct = resp.headers.get('content-type') || '';
-      if (resp.ok && ct.startsWith('image/') && resp.buffer.byteLength <= 5 * 1024 * 1024) {
-        const ext = mimeToExt(ct);
-        const filename = `${safeSku}.${ext}`;
-        fs.writeFileSync(path.join(CATALOG_IMG_DIR, filename), resp.buffer);
-        item.image = `/catalog-images/${filename}`;
-        item.imageCaptured = true;
-        capturedCount += 1;
-      }
-    } catch {
-      // Keep proxied image URL if local capture fails
-    }
+    queue.push({ item, rawUrl, safeSku });
   }
+
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    while (cursor < queue.length) {
+      const task = queue[cursor++];
+      if (!task) break;
+      try {
+        const resp = await proxiedFetch(
+          task.rawUrl,
+          {
+            method: 'GET',
+            headers: {
+              Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+              Referer: 'https://pizzaonline.dominos.co.in/',
+              'User-Agent': 's-dominos-ordering/1.2'
+            }
+          },
+          { userId, endpoint: `image-capture:${task.safeSku}`, timeoutMs: 10_000 }
+        );
+        const ct = resp.headers.get('content-type') || '';
+        if (resp.ok && ct.startsWith('image/') && resp.buffer.byteLength <= 5 * 1024 * 1024) {
+          const ext = mimeToExt(ct);
+          const filename = `${task.safeSku}.${ext}`;
+          fs.writeFileSync(path.join(CATALOG_IMG_DIR, filename), resp.buffer);
+          task.item.image = `/catalog-images/${filename}`;
+          task.item.imageCaptured = true;
+          capturedCount += 1;
+        }
+      } catch {
+        // Keep proxied image URL if local capture fails
+      }
+    }
+  });
+  await Promise.all(workers);
+
   menu.capturedImagesCount = capturedCount;
   return menu;
 }
@@ -365,7 +392,8 @@ const ALIAS_GROUPS = [
   ['sessionToken', 'session_token', 'token', 'authToken'],
   ['searchQuery', 'query', 'search', 'address', 'landmark', 'location'],
   ['placeId', 'place_id'],
-  ['address_id', 'addressId']
+  ['address_id', 'addressId'],
+  ['cartId', 'cart_id', 'activeCartId']
 ];
 
 function coerceValueForSpec(val, spec) {
@@ -694,6 +722,33 @@ function assertToolNotError(result, toolName) {
   throw err;
 }
 
+function captureSessionContext(account, payload) {
+  if (!account || !payload || typeof payload !== 'object') return;
+  const cid = deepFindValue(payload, ['cartId', 'cart_id', 'activeCartId']);
+  if (cid && String(cid) !== String(account.cartId || '')) {
+    account.cartId = String(cid);
+    store.saveSoon();
+  }
+  const selStore = deepFindValue(payload, ['selectedStore', 'selected_store']);
+  if (selStore && typeof selStore === 'object') {
+    account.selectedStore = selStore;
+    store.saveSoon();
+  }
+  const selAddr = deepFindValue(payload, ['selectedAddress', 'selected_address']);
+  if (selAddr && typeof selAddr === 'object') {
+    account.selectedAddress = selAddr;
+    store.saveSoon();
+  }
+}
+
+function schemaAcceptsCartId(toolName) {
+  const schema = liveToolsMap.get(toolName)?.inputSchema;
+  if (!schema?.properties) return false;
+  if (schema.properties.cartId || schema.properties.cart_id) return true;
+  const reqProps = schema.properties.request?.properties;
+  return Boolean(reqProps && (reqProps.cartId || reqProps.cart_id));
+}
+
 export async function callDominosTool(toolName, args = {}, account = null, meta = {}) {
   await ensureMcpInitialized(meta);
   if (!liveToolsList.length && !meta._skipSchemaRefresh) {
@@ -702,6 +757,9 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
   const rawWithSession = { ...args };
   if (account?.sessionToken && toolName !== 'manage-auth-otp') {
     rawWithSession.sessionToken = account.sessionToken;
+  }
+  if (account?.cartId && toolName !== 'manage-auth-otp' && rawWithSession.cartId === undefined && schemaAcceptsCartId(toolName)) {
+    rawWithSession.cartId = account.cartId;
   }
   const finalArgs = meta._rawArgs ? rawWithSession : adaptArgsToSchema(toolName, rawWithSession);
 
@@ -712,6 +770,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
       meta
     );
     const unwrapped = unwrapToolPayload(result);
+    captureSessionContext(account, unwrapped);
     recordMcpDebug({
       tool: toolName,
       ok: result?.isError !== true,
@@ -724,6 +783,7 @@ export async function callDominosTool(toolName, args = {}, account = null, meta 
     return { ok: true, data: unwrapped, argsSent: maskSensitive(finalArgs), latencyMs, viaProxy, source: 'live_mcp' };
   } catch (err) {
     err.argsSent = err.argsSent || maskSensitive(finalArgs);
+    err.toolSchemaInfo = err.toolSchemaInfo || getToolDebugInfo(toolName);
     recordMcpDebug({
       tool: toolName,
       ok: false,
@@ -1005,7 +1065,17 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId }, userI
     : { searchQuery: geo?.pincode || geo?.name || searchQuery };
 
   try {
-    const resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true });
+    let resp = await callDominosTool('resolve-delivery-store', mcpArgs, session, { userId, highLoadBoost: true });
+    const inlineErr = resp.data && typeof resp.data === 'object' ? String(resp.data.error || '') : '';
+    if (/cartid.*required/i.test(inlineErr) && session && !session.cartId) {
+      for (const helperTool of ['get-saved-addresses', 'get-wallet-and-loyalty-balance']) {
+        try { await callDominosTool(helperTool, {}, session, { userId, highLoadBoost: true }); } catch {}
+        if (session.cartId) break;
+      }
+      if (session.cartId) {
+        resp = await callDominosTool('resolve-delivery-store', { ...mcpArgs, cartId: session.cartId }, session, { userId, highLoadBoost: true });
+      }
+    }
     const parsed = extractStoreFromPayload(resp.data, geo);
     if (parsed.kind === 'session_required') {
       const err = new Error(parsed.message);
@@ -1013,19 +1083,40 @@ export async function resolveStoreLive({ searchQuery, lat, lng, placeId }, userI
       err.status = 401;
       err.geo = geo;
       err.rawData = resp.data;
+      err.argsSent = resp.argsSent;
+      err.toolSchemaInfo = getToolDebugInfo('resolve-delivery-store');
       throw err;
     }
     if (parsed.kind === 'error') {
       const err = new Error(parsed.message);
-      err.code = 'MCP_RPC_ERROR';
-      err.status = 502;
+      err.code = 'TOOL_ERROR';
+      err.status = 400;
       err.geo = geo;
       err.rawData = resp.data;
+      err.argsSent = resp.argsSent;
+      err.toolSchemaInfo = getToolDebugInfo('resolve-delivery-store');
       throw err;
     }
     return { source: 'live_mcp', geo, store: parsed.store };
   } catch (err) {
+    if (/cartid.*required/i.test(err.message || '') && session && !session.cartId && !err._retriedCartId) {
+      for (const helperTool of ['get-saved-addresses', 'get-wallet-and-loyalty-balance']) {
+        try { await callDominosTool(helperTool, {}, session, { userId, highLoadBoost: true }); } catch {}
+        if (session.cartId) break;
+      }
+      if (session.cartId) {
+        try {
+          const retry = await callDominosTool('resolve-delivery-store', { ...mcpArgs, cartId: session.cartId }, session, { userId, highLoadBoost: true });
+          const parsedRetry = extractStoreFromPayload(retry.data, geo);
+          if (parsedRetry.kind === 'store') return { source: 'live_mcp', geo, store: parsedRetry.store };
+        } catch (retryErr) {
+          retryErr._retriedCartId = true;
+          err = retryErr;
+        }
+      }
+    }
     err.geo = geo;
+    err.toolSchemaInfo = err.toolSchemaInfo || getToolDebugInfo('resolve-delivery-store');
     if (!session && (err.code === 'MCP_RPC_ERROR' || /sessionToken|unauthoriz|login/i.test(err.message || ''))) {
       err.code = 'SESSION_REQUIRED';
       err.status = 401;

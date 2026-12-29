@@ -434,7 +434,7 @@
     badge.textContent = text;
   }
 
-  function renderLiveConnectionError(msg, geo, code) {
+  function renderLiveConnectionError(msg, geo, code, debug = null) {
     $('menuGrid').innerHTML = '';
     $('menuFilterBar').classList.add('hidden');
     $('unserviceableBox').classList.add('hidden');
@@ -443,21 +443,31 @@
     $('liveConnectState').classList.remove('hidden');
 
     const isCf = code === 'CLOUDFRONT_BLOCKED' || String(msg || '').includes('403');
+    const isToolErr = code === 'TOOL_ERROR' || /cartid.*required|missing|required/i.test(String(msg || ''));
+    const isSessionErr = code === 'SESSION_REQUIRED' || code === 'SESSION_EXPIRED';
+
     $('syncLed').className = isCf ? 'status-led err' : 'status-led warn';
     $('syncChip').className = 'sync-chip warn';
-    $('syncChip').textContent = isCf ? '403 · Add Proxy' : 'Offline';
+    $('syncChip').textContent = isCf ? '403 · Add Proxy' : isSessionErr ? 'Add Session' : isToolErr ? 'Check Schema' : 'Offline';
     $('syncStoreTitle').textContent = geo
       ? `Coordinates resolved (${geo.city || geo.name})`
       : "Live Domino's connection pending";
     $('syncStoreDetail').textContent = msg;
 
-    $('liveStateBadge').textContent = isCf ? 'CLOUDFRONT HTTP 403' : code === 'SESSION_REQUIRED' ? 'SESSION REQUIRED' : 'CONNECTION REQUIRED';
-    $('liveStateTitle').textContent =
-      code === 'SESSION_REQUIRED'
-        ? "Domino's Session Required"
-        : isCf
-        ? "Domino's CloudFront Blocked Direct Request (HTTP 403)"
-        : "Could Not Reach Live Domino's Store";
+    $('liveStateBadge').textContent = isCf
+      ? 'CLOUDFRONT HTTP 403'
+      : isSessionErr
+      ? 'SESSION REQUIRED'
+      : isToolErr
+      ? 'STORE LOOKUP ERROR'
+      : 'CONNECTION REQUIRED';
+    $('liveStateTitle').textContent = isSessionErr
+      ? "Domino's Session Required"
+      : isCf
+      ? "Domino's CloudFront Blocked Direct Request (HTTP 403)"
+      : isToolErr
+      ? "Domino's Store Check Returned an Error"
+      : "Could Not Reach Live Domino's Store";
     $('liveStateMsg').textContent = msg;
 
     if (geo) {
@@ -467,16 +477,27 @@
       $('liveStateGeoChip').classList.remove('hidden');
       showGeoReadout(geo);
       $('headerStoreName').textContent = geo.name || geo.city || 'Location Resolved';
-      $('headerStoreMeta').textContent = isCf ? 'CloudFront 403 · Add proxy or run in India' : 'Store lookup pending';
+      $('headerStoreMeta').textContent = isCf ? 'CloudFront 403 · Add proxy or run in India' : isToolErr ? 'Store check returned error' : 'Store lookup pending';
     } else {
       $('liveStateGeoChip').classList.add('hidden');
     }
 
-    $('liveStateAdminBtn').classList.toggle('hidden', !state.user?.isAdmin);
-    $('quickProxyOptInBox')?.classList.toggle('hidden', !state.user?.isAdmin);
-    if (state.user?.isAdmin) refreshEgressPill();
+    const isAdmin = Boolean(state.user?.isAdmin);
+    $('liveStateAdminBtn').classList.toggle('hidden', !isAdmin);
+    $('quickProxyOptInBox')?.classList.toggle('hidden', !isAdmin || (isToolErr && !isCf));
+    const dbgWrap = $('liveStateDebugWrap');
+    const dbgBox = $('liveStateDebugBox');
+    if (dbgWrap && dbgBox) {
+      if (isAdmin && debug && (debug.argsSent || debug.toolSchemaInfo || debug.rawData)) {
+        dbgBox.textContent = JSON.stringify({ error: msg, code, ...debug }, null, 2);
+        dbgWrap.classList.remove('hidden');
+      } else {
+        dbgWrap.classList.add('hidden');
+      }
+    }
+    if (isAdmin) refreshEgressPill();
     $('openCartBtn').disabled = true;
-    setConnBadge(isCf ? '403 · PROXY' : 'OFFLINE', false);
+    setConnBadge(isCf ? '403 · PROXY' : isToolErr ? 'STORE ERR' : 'OFFLINE', false);
   }
 
   function saveLastLocation(payload, geo) {
@@ -575,7 +596,7 @@
       const geo = err.data?.geo || null;
       const code = err.data?.code || (String(err.message).includes('403') ? 'CLOUDFRONT_BLOCKED' : 'OFFLINE');
       saveLastLocation(payload, geo);
-      renderLiveConnectionError(err.message, geo, code);
+      renderLiveConnectionError(err.message, geo, code, err.data?.debug || null);
       if (!forceRefresh) toast(err.message, 'error');
     }
   }
@@ -805,7 +826,7 @@
         return `
       <article class="menu-card">
         <div class="mc-img">
-          <img src="${esc(it.image || '/images/margherita.jpg')}" alt="${esc(it.name)}" loading="lazy" onerror="this.src='/images/margherita.jpg'" />
+          <img src="${esc(it.image || '/images/margherita.jpg')}" alt="${esc(it.name)}" loading="lazy" onerror="this.onerror=null;this.src='/images/margherita.jpg'" />
           <span class="veg-dot ${it.isVeg ? '' : 'nv'}" title="${it.isVeg ? 'Veg' : 'Non-Veg'}"></span>
           ${it.isBestseller ? '<span class="best-tag">Bestseller</span>' : ''}
           ${sizeCount > 1 ? `<span class="size-pill">${sizeCount} sizes</span>` : ''}
@@ -2184,6 +2205,16 @@
     $('liveStateAdminBtn').addEventListener('click', () => {
       switchView('admin');
       switchAdminTab('accounts');
+    });
+    $('liveStateCopyJsonBtn')?.addEventListener('click', async () => {
+      const txt = $('liveStateDebugBox')?.textContent || '';
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast('Store debug JSON copied!', 'success');
+      } catch {
+        toast('Long-press inside the black box to copy.', 'info');
+      }
     });
     async function runQuickProxyOptIn(mode) {
       const box = $('quickProxyResult');

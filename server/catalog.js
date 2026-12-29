@@ -181,13 +181,25 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
   const removedUnavailable = [];
   const seen = new Set();
 
-  const proxyImage = (url) => {
-    if (!url || typeof url !== 'string') return null;
-    if (url.startsWith('/catalog-images/')) return url;
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      return `/api/image-proxy?url=${encodeURIComponent(url)}`;
+  const normalizeDominosImageUrl = (raw) => {
+    if (!raw) return '';
+    let url = typeof raw === 'string' ? raw.trim() : typeof raw === 'object' ? String(raw.url || raw.src || raw.imageUrl || '').trim() : '';
+    if (!url) return '';
+    if (url.startsWith('/catalog-images/') || url.startsWith('/images/')) return url;
+    if (url.startsWith('//')) return `https:${url}`;
+    if (url.startsWith('/')) return `https://images.dominos.co.in${url}`;
+    if (/^https?:\/\//i.test(url)) return url;
+    if (/^[\w.-]+\.(jpg|jpeg|png|webp|gif)$/i.test(url) || url.startsWith('nextgen-catalog/')) {
+      return `https://images.dominos.co.in/${url.replace(/^\/+/, '')}`;
     }
-    return null;
+    return '';
+  };
+
+  const proxyImage = (raw) => {
+    const url = normalizeDominosImageUrl(raw);
+    if (!url) return null;
+    if (url.startsWith('/catalog-images/') || url.startsWith('/images/')) return url;
+    return `/api/image-proxy?url=${encodeURIComponent(url)}`;
   };
 
   const toNum = (v) => {
@@ -247,7 +259,25 @@ export function normalizeLiveMcpMenu({ store, rawProducts = [], rawCombos = [], 
       return;
     }
 
-    const rawImg = raw.image || raw.imageUrl || raw.image_url || raw.imgUrl || raw.thumbnail || raw.mediaUrl || raw.img || raw.productImage || '';
+    const rawImgCandidate =
+      raw.image ||
+      raw.imageUrl ||
+      raw.image_url ||
+      raw.imgUrl ||
+      raw.thumbnail ||
+      raw.mediaUrl ||
+      raw.media ||
+      raw.img ||
+      raw.productImage ||
+      raw.defaultImage ||
+      raw.mobileImage ||
+      raw.desktopImage ||
+      raw.imageLink ||
+      raw.bannerUrl ||
+      raw.photo ||
+      raw.pic ||
+      '';
+    const rawImg = normalizeDominosImageUrl(rawImgCandidate);
     const isVeg =
       typeof raw.isVeg === 'boolean'
         ? raw.isVeg

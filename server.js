@@ -236,21 +236,30 @@ app.get('/api/stream', (req, res) => {
 
 // ---------- SSRF-Safe Image Proxy ----------
 app.get('/api/image-proxy', async (req, res) => {
-  const rawUrl = String(req.query.url || '');
+  let rawUrl = String(req.query.url || '').trim();
+  if (rawUrl.startsWith('//')) rawUrl = `https:${rawUrl}`;
+  else if (rawUrl.startsWith('/')) rawUrl = `https://images.dominos.co.in${rawUrl}`;
   if (!isAllowedImageUrl(rawUrl)) return res.status(400).json({ error: 'Image domain not allowed.' });
   const user = getAuthUser(req);
   try {
-    const resp = await proxiedFetch(rawUrl, { method: 'GET' }, {
-      userId: user?.id || req.ip || 'anon',
-      endpoint: 'image-proxy',
-      timeoutMs: 10_000
-    });
+    const resp = await proxiedFetch(
+      rawUrl,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          Referer: 'https://pizzaonline.dominos.co.in/',
+          'User-Agent': 's-dominos-ordering/1.2'
+        }
+      },
+      { userId: user?.id || req.ip || 'anon', endpoint: 'image-proxy', timeoutMs: 10_000 }
+    );
     const ct = resp.headers.get('content-type') || '';
     if (!resp.ok || !ct.startsWith('image/') || resp.buffer.byteLength > 5 * 1024 * 1024) {
       return res.status(502).end();
     }
     res.setHeader('Content-Type', ct);
-    res.setHeader('Cache-Control', 'public, max-age=600');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(resp.buffer);
   } catch {
     res.status(502).end();
@@ -371,11 +380,13 @@ app.post('/api/location/resolve', async (req, res) => {
   } catch (err) {
     // Return REAL geocoded coordinates/address alongside the exact honest upstream error (ZERO fake store/menu data).
     const status = err.code === 'LOCATION_NOT_FOUND' ? 404 : err.code === 'LOCATION_REQUIRED' ? 400 : err.status || 502;
+    const isAdmin = Boolean(user && isUserAdmin(user));
     res.status(status).json({
       connected: false,
       error: err.message,
       code: err.code || 'UPSTREAM_ERROR',
       geo: err.geo || null,
+      ...(isAdmin ? { debug: { argsSent: err.argsSent || null, toolSchemaInfo: err.toolSchemaInfo || null, rawData: err.rawData || null } } : {}),
       rateLimit: getRateLimitSnapshot(user?.id)
     });
   }

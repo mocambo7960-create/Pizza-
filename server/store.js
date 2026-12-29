@@ -68,8 +68,14 @@ function defaultState() {
       imageProxyAllowedDomains: [
         'dominos.co.in',
         'images.dominos.co.in',
+        'static.dominos.co.in',
         'api.dominos.co.in',
-        'cloudfront.net'
+        'cloudfront.net',
+        'amazonaws.com',
+        'jubilantfoodworks.com',
+        'jfl.co.in',
+        'akamaized.net',
+        'imgix.net'
       ],
       imageOverrides: {}
     },

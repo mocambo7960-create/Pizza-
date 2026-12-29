@@ -491,15 +491,29 @@ export async function proxiedFetch(url, options = {}, meta = {}) {
   }
 }
 
+const BUILTIN_IMG_DOMAINS = [
+  'dominos.co.in',
+  'images.dominos.co.in',
+  'static.dominos.co.in',
+  'api.dominos.co.in',
+  'cloudfront.net',
+  'amazonaws.com',
+  'jubilantfoodworks.com',
+  'jfl.co.in',
+  'akamaized.net',
+  'imgix.net'
+];
+
 export function isAllowedImageUrl(rawUrl) {
   try {
-    const u = new URL(rawUrl);
+    const normalized = String(rawUrl || '').startsWith('//') ? `https:${rawUrl}` : rawUrl;
+    const u = new URL(normalized);
     if (!['https:', 'http:'].includes(u.protocol)) return false;
     const host = u.hostname.toLowerCase();
     if (host === 'localhost' || host.endsWith('.local') || net.isIP(host)) return false;
-    const allow = store.state.settings.imageProxyAllowedDomains || ['dominos.co.in', 'cloudfront.net'];
+    const allow = [...new Set([...BUILTIN_IMG_DOMAINS, ...(store.state.settings.imageProxyAllowedDomains || [])])];
     return allow.some((d) => {
-      const dom = d.toLowerCase().trim();
+      const dom = String(d).toLowerCase().trim();
       return dom && (host === dom || host.endsWith('.' + dom));
     });
   } catch {
